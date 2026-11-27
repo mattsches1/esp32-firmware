@@ -30,6 +30,7 @@
 
 #define MAX_WEB_SOCKET_CLIENTS 5
 #define MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE 32
+#define MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES (32 * 1024)
 
 struct ws_work_item {
     int unicast_fd;
@@ -94,7 +95,8 @@ private:
     void receivedPong(int fd);
 
     void cleanUpQueue();
-    bool queueFull();
+    bool queueFull(size_t incoming_payload_len = 0);
+    void releaseWorkItemPayload(size_t payload_len);
 
     [[nodiscard]] bool send_ws_item_direct(int fd, httpd_ws_frame *ws_pkt);
     bool send_ws_work_item(const ws_work_item *wi);
@@ -123,6 +125,7 @@ private:
 
     std::recursive_mutex work_queue_mutex;
     std::deque<ws_work_item> work_queue;
+    size_t work_queue_payload_bytes = 0;
     ws_pending_close pending_closes[MAX_WEB_SOCKET_CLIENTS]; // Guarded by work_queue_mutex. Drained on the HTTP thread.
     size_t pending_close_count = 0;
 

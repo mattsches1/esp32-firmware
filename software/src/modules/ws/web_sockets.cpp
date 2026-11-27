@@ -147,6 +147,7 @@ void WebSockets::cleanUpQueue()
         if (wi->unicast_fd != -1) {
             return;
         }
+        work_queue_payload_bytes -= wi->payload_len;
         clear_ws_work_item(wi);
         // unicast_fd was -1.
         work_queue.pop_front();
@@ -154,16 +155,31 @@ void WebSockets::cleanUpQueue()
 }
 
 // Called by any thread.
-bool WebSockets::queueFull()
+bool WebSockets::queueFull(size_t incoming_payload_len)
 {
     std::lock_guard<std::recursive_mutex> lock{work_queue_mutex};
-    if (work_queue.size() < MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE) {
+    if (incoming_payload_len <= MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES &&
+        work_queue_payload_bytes <= MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES - incoming_payload_len &&
+        work_queue.size() < MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE) {
         return false;
     }
 
     cleanUpQueue();
 
-    if (work_queue.size() >= MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE) {
+    if (incoming_payload_len > MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES ||
+        work_queue_payload_bytes > MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES - incoming_payload_len ||
+        work_queue.size() >= MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE) {
+        static std::atomic<uint64_t> last_queue_rejection_log_us{0};
+        const uint64_t now = now_us().as<uint64_t>();
+        uint64_t previous = last_queue_rejection_log_us.load(std::memory_order_relaxed);
+        if (previous == 0 || now - previous >= 10'000'000) {
+            if (last_queue_rejection_log_us.compare_exchange_strong(previous, now, std::memory_order_relaxed)) {
+                printf("web_sockets: rejected work item (%zu bytes); queue has %zu items and %zu payload bytes.\n",
+                       incoming_payload_len,
+                       work_queue.size(),
+                       work_queue_payload_bytes);
+            }
+        }
         return true;
     }
     // Print only to the console because printing to the event log
@@ -171,6 +187,12 @@ bool WebSockets::queueFull()
     printf("web_sockets: Work queue was full but %u items were cleaned.\n", MAX_WEB_SOCKET_WORK_ITEMS_IN_QUEUE - work_queue.size());
 
     return false;
+}
+
+void WebSockets::releaseWorkItemPayload(size_t payload_len)
+{
+    std::lock_guard<std::recursive_mutex> lock{work_queue_mutex};
+    work_queue_payload_bytes -= payload_len;
 }
 
 // Send a payload to a single destination. If a write fails, return false and let the callers handle session closing.
@@ -339,6 +361,7 @@ void WebSockets::work(void *arg)
     while (ws->haveWork(&wi)) {
         ws->send_ws_work_item(&wi);
         clear_ws_work_item(&wi);
+        ws->releaseWorkItemPayload(wi.payload_len);
         ++work_item_count;
     }
 
@@ -520,7 +543,6 @@ void WebSockets::keepAliveCloseDead_async(int fd, void *expected_session_ctx)
 {
     uint64_t last_pong_age_ms = 0;
     const bool last_pong_known = this->getLastPongAgeMs(fd, &last_pong_age_ms);
-    this->keepAliveRemove(fd);
 
     logger.tracefln(server.get_trace_buffer_index(), "closeDead async %i", fd);
 
@@ -529,11 +551,30 @@ void WebSockets::keepAliveCloseDead_async(int fd, void *expected_session_ctx)
     // be called from non-HTTP threads because they access httpd's internal
     // sock_db without synchronization. The HTTP thread will perform these
     // checks in processPendingCloses_HTTPThread() before actually closing.
+    bool queue_full = false;
     {
         std::lock_guard<std::recursive_mutex> lock{work_queue_mutex};
-        if (pending_close_count < MAX_WEB_SOCKET_CLIENTS) {
-            pending_closes[pending_close_count++] = {fd, last_pong_age_ms, last_pong_known, expected_session_ctx};
+        bool already_pending = false;
+        for (size_t i = 0; i < pending_close_count; ++i) {
+            if (pending_closes[i].fd == fd &&
+                pending_closes[i].expected_session_ctx == expected_session_ctx) {
+                already_pending = true;
+                break;
+            }
         }
+
+        if (already_pending) {
+            this->keepAliveRemove(fd);
+        } else if (pending_close_count < MAX_WEB_SOCKET_CLIENTS) {
+            pending_closes[pending_close_count++] = {fd, last_pong_age_ms, last_pong_known, expected_session_ctx};
+            this->keepAliveRemove(fd);
+        } else {
+            queue_full = true;
+        }
+    }
+
+    if (queue_full && should_log_websocket_anomaly()) {
+        logger.printfln("WebSocket pending-close queue full; retaining fd %i for retry", fd);
     }
 }
 
@@ -753,6 +794,11 @@ void WebSockets::fakeReceivedPongAll()
 // Called by main thread.
 bool WebSockets::sendToClient(const char *payload, size_t payload_len, int fd, httpd_ws_type_t ws_type)
 {
+    if (payload_len > MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES) {
+        queueFull(payload_len);
+        return false;
+    }
+
     char *payload_copy = static_cast<char *>(malloc(payload_len * sizeof(char)));
     if (payload_copy == nullptr) {
         return false;
@@ -767,12 +813,13 @@ bool WebSockets::sendToClient(const char *payload, size_t payload_len, int fd, h
 bool WebSockets::sendToClientOwned(char *payload, size_t payload_len, int fd, httpd_ws_type_t ws_type)
 {
     std::lock_guard<std::recursive_mutex> lock{work_queue_mutex};
-    if (queueFull()) {
+    if (queueFull(payload_len)) {
         free(payload);
         return false;
     }
 
     work_queue.push_back({fd, payload, payload_len, ws_type});
+    work_queue_payload_bytes += payload_len;
     return true;
 }
 
@@ -823,6 +870,11 @@ bool WebSockets::sendToAll(const char *payload, size_t payload_len, httpd_ws_typ
         return true;
     }
 
+    if (payload_len > MAX_WEB_SOCKET_WORK_QUEUE_PAYLOAD_BYTES) {
+        queueFull(payload_len);
+        return false;
+    }
+
     char *payload_copy = static_cast<char *>(malloc(payload_len * sizeof(char)));
     if (payload_copy == nullptr) {
         return false;
@@ -847,11 +899,12 @@ bool WebSockets::sendToAllOwned(char *payload, size_t payload_len, httpd_ws_type
 bool WebSockets::sendToAllOwnedInternal(char *payload, size_t payload_len, httpd_ws_type_t ws_type)
 {
     std::lock_guard<std::recursive_mutex> lock{work_queue_mutex};
-    if (queueFull()) {
+    if (queueFull(payload_len)) {
         free(payload);
         return false;
     }
     work_queue.push_back({BROADCAST_FD, payload, payload_len, ws_type});
+    work_queue_payload_bytes += payload_len;
     return true;
 }
 
