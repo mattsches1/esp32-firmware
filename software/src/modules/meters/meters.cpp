@@ -357,7 +357,7 @@ void Meters::setup()
         bool valid_samples[OPTIONS_METERS_MAX_SLOTS()];
         const bool have_ws_client = ws.haveActiveClient();
 #endif
-        StringBuilder sb;
+
 
         for (uint32_t slot = 0; slot < OPTIONS_METERS_MAX_SLOTS(); slot++) {
             MeterSlot &meter_slot = this->meter_slots[slot];
@@ -383,8 +383,10 @@ void Meters::setup()
         ++samples_this_interval;
 
 #if MODULE_WS_AVAILABLE()
-        if (have_ws_client && sb.setCapacity(OPTIONS_METERS_MAX_SLOTS() * HISTORY_CHARS_PER_VALUE + 100)) {
-            sb.printf("{\"topic\":\"meters/live_samples\",\"payload\":{\"samples_per_second\":%f,\"samples\":[", static_cast<double>(live_samples_per_second()));
+        StringBuilder sb;
+        if (constexpr const char * const path = "meters/live_samples";
+                have_ws_client && ws.pushRawStateUpdateBegin(&sb, OPTIONS_METERS_MAX_SLOTS() * HISTORY_CHARS_PER_VALUE + 100, path, constexpr_strlen(path))) {
+            sb.printf("{\"samples_per_second\":%f,\"samples\":[", static_cast<double>(live_samples_per_second()));
 
             for (uint32_t slot = 0; slot < OPTIONS_METERS_MAX_SLOTS() && sb.getRemainingLength() > 0; slot++) {
                 if (!valid_samples[slot]) {
@@ -398,12 +400,9 @@ void Meters::setup()
                 }
             }
 
-            sb.puts("]}}\n");
+            sb.puts("]}");
 
-            size_t len = sb.getLength();
-            char *buf = sb.take();
-
-            ws.web_sockets.sendToAllOwned(buf, len);
+            ws.pushRawStateUpdateEnd(&sb);
         }
 #endif
 
@@ -418,8 +417,9 @@ void Meters::setup()
             end_this_interval = 0_us;
 
 #if MODULE_WS_AVAILABLE()
-            if (have_ws_client && sb.setCapacity(OPTIONS_METERS_MAX_SLOTS() * HISTORY_CHARS_PER_VALUE + 100)) {
-                sb.puts("{\"topic\":\"meters/history_samples\",\"payload\":{\"samples\":[");
+            if (constexpr const char * const path = "meters/history_samples";
+                    have_ws_client && ws.pushRawStateUpdateBegin(&sb, OPTIONS_METERS_MAX_SLOTS() * HISTORY_CHARS_PER_VALUE + 100, path, constexpr_strlen(path))) {
+                sb.puts("{\"samples\":[");
 
                 for (uint32_t slot = 0; slot < OPTIONS_METERS_MAX_SLOTS() && sb.getRemainingLength() > 0; slot++) {
                     if (!valid_samples[slot]) {
@@ -433,12 +433,9 @@ void Meters::setup()
                     }
                 }
 
-                sb.puts("]}}\n");
+                sb.puts("]}");
 
-                size_t len = sb.getLength();
-                char *buf = sb.take();
-
-                ws.web_sockets.sendToAllOwned(buf, len);
+                ws.pushRawStateUpdateEnd(&sb);
             }
 #endif
         }
@@ -1033,27 +1030,33 @@ void Meters::apply_filters(MeterSlot &meter_slot, size_t base_value_count, const
     }
 }
 
-void Meters::update_value(uint32_t slot, uint32_t index, float new_value)
+bool Meters::update_value(uint32_t slot, uint32_t index, float new_value, bool silent)
 {
     if (isnan(new_value))
-        return;
+        return true;
 
     if (slot >= OPTIONS_METERS_MAX_SLOTS()) {
-        logger.printfln_meter("Tried to update value %lu for non-existent slot", index);
-        return;
+        if (!silent) {
+            logger.printfln_meter("Tried to update value at %lu for non-existent slot", index);
+        }
+        return false;
     }
 
     if (index == UINT32_MAX) {
-        logger.printfln_meter("Tried to update a value that is known to not exist (index = UINT32_MAX)");
-        return;
+        if (!silent) {
+            logger.printfln_meter("Tried to update a value that is known to not exist (index == UINT32_MAX)");
+        }
+        return false;
     }
 
     MeterSlot &meter_slot = meter_slots[slot];
     Config &values = meter_slot.values;
 
     if (index >= values.count()) {
-        logger.printfln_meter("Tried to update value %lu that is known to not exist (index >= %zu)", index, values.count());
-        return;
+        if (!silent) {
+            logger.printfln_meter("Tried to update value at %lu that is known to not exist (index >= %zu)", index, values.count());
+        }
+        return false;
     }
 
     Config *conf_val = static_cast<Config *>(values.get(index));
@@ -1073,6 +1076,8 @@ void Meters::update_value(uint32_t slot, uint32_t index, float new_value)
 
         apply_filters(meter_slot, base_value_count, base_values);
     }
+
+    return true;
 }
 
 void Meters::update_batch_values(uint32_t slot, size_t count, const uint32_t *indices, const float *new_values)
@@ -1101,10 +1106,10 @@ void Meters::update_batch_values(uint32_t slot, size_t count, const uint32_t *in
 
             if (index >= base_value_count) {
                 if (index == UINT32_MAX) {
-                    logger.printfln_meter("Tried to update a value that is known to not exist (index = UINT32_MAX)");
+                    logger.printfln_meter("Tried to batch update a value that is known to not exist (index == UINT32_MAX)");
                     continue;
                 } else {
-                    logger.printfln_meter("Tried to update value %lu that is known to not exist (index >= %zu)", index, base_value_count);
+                    logger.printfln_meter("Tried to batch update value at %lu that is known to not exist (index >= %zu)", index, base_value_count);
                     continue;
                 }
             }
@@ -1220,6 +1225,12 @@ void Meters::declare_value_ids(uint32_t slot, const MeterValueID new_value_ids[]
     if (value_id_count <= 0) {
         logger.printfln_meter("Cannot declare zero value IDs for meter");
         return;
+    }
+
+    if (value_id_count > OPTIONS_METERS_MAX_VALUES_PER_METER()) {
+        logger.printfln_meter("Meter tries to declare too many values IDs, truncating %lu to %d value IDs", value_id_count, OPTIONS_METERS_MAX_VALUES_PER_METER());
+
+        value_id_count = OPTIONS_METERS_MAX_VALUES_PER_METER();
     }
 
     MeterValueID total_value_ids[OPTIONS_METERS_MAX_VALUES_PER_METER()];

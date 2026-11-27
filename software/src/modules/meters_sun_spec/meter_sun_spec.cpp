@@ -25,10 +25,11 @@
 #include "tools/semantic_version.h"
 #include "tools/hexdump.h"
 
+#include "options.h"
 #include "gcc_warnings.h"
 
 #define RESOLVE_TIMEOUT 1_min
-#define SUCCESSFUL_PARSE_TIMEOUT 1_min
+#define UPDATE_TIMEOUT 1_min
 
 #define trace(fmt, ...) \
     do { \
@@ -124,8 +125,8 @@ void MeterSunSpec::setup(Config *ephemeral_config)
         if (read_allowed) {
             read_allowed = false;
 
-            if (deadline_elapsed(last_successful_parse + SUCCESSFUL_PARSE_TIMEOUT)) {
-                logger.printfln("Last successful parse occurred too long ago, reconnecting to %s:%u", host.c_str(), port);
+            if (deadline_elapsed(last_update + UPDATE_TIMEOUT)) {
+                logger.printfln("Last update occurred too long ago, reconnecting to %s:%u", host.c_str(), port);
                 force_reconnect();
                 return;
             }
@@ -169,7 +170,12 @@ void MeterSunSpec::connect_callback(TFGenericTCPClientConnectResult result, TFGe
     }
 
     last_connect = now_us();
-    last_successful_parse = now_us();
+    last_update = now_us();
+
+    if (phase_voltage_check_state != PhaseVoltageCheckState::Disabled) {
+        logger.printfln_meter("Checking phase voltages for float-is-le32 quirk again");
+        phase_voltage_check_state = PhaseVoltageCheckState::Pending;
+    }
 
     resolve_start();
 }
@@ -188,68 +194,25 @@ void MeterSunSpec::disconnect_callback(TFGenericTCPClientDisconnectReason reason
         resolver = nullptr;
     }
 
-    free(generic_read_request.data[0]);
-
-    generic_read_request.data[0] = nullptr;
-    generic_read_request.data[1] = nullptr;
+    free(generic_read_request.data);
+    generic_read_request.data = nullptr;
 }
 
 bool MeterSunSpec::alloc_read_buffer(size_t model_regcount)
 {
-    free(generic_read_request.data[0]);
+    free(generic_read_request.data);
+    generic_read_request.data = nullptr;
 
-    generic_read_request.data[0] = nullptr;
-    generic_read_request.data[1] = nullptr;
-
-    bool read_twice = model_parser->must_read_twice();
-    size_t buffer_regcount = read_twice ? model_regcount * 2 : model_regcount;
-    uint16_t *buffer = static_cast<uint16_t *>(malloc(sizeof(uint16_t) * buffer_regcount));
+    uint16_t *buffer = static_cast<uint16_t *>(malloc(sizeof(uint16_t) * model_regcount));
 
     if (buffer == nullptr) {
         logger.printfln_meter("Cannot alloc read buffer");
         return false;
     }
 
-    generic_read_request.data[0] = buffer;
-
-    if (read_twice) {
-        generic_read_request.data[1] = buffer + model_regcount;
-    }
-
-    generic_read_request.read_twice = read_twice;
+    generic_read_request.data = buffer;
 
     return true;
-}
-
-void MeterSunSpec::trace_response()
-{
-    if (generic_read_request.result != TFModbusTCPClientTransactionResult::Success) {
-        trace("m%lu a%zu c%zu e%lu",
-              slot,
-              generic_read_request.start_address,
-              generic_read_request.register_count,
-              static_cast<uint32_t>(generic_read_request.result));
-    }
-    else {
-        char data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
-        size_t data_buf_used;
-
-        for (size_t i = 0; i < 2; ++i) {
-            if (generic_read_request.data[i] != nullptr) {
-                trace("m%lu a%zu c%zu d%zu",
-                      slot,
-                      generic_read_request.start_address,
-                      generic_read_request.register_count,
-                      i);
-
-                data_buf_used = hexdump(generic_read_request.data[i], generic_read_request.register_count, data_buf, ARRAY_SIZE(data_buf), HexdumpCase::Lower);
-                data_buf[data_buf_used] = '\n';
-                ++data_buf_used;
-
-                logger.trace_plain(meters_sun_spec.trace_buffer_index, data_buf, data_buf_used);
-            }
-        }
-    }
 }
 
 void MeterSunSpec::read_start(size_t start_address, size_t model_regcount)
@@ -270,9 +233,13 @@ void MeterSunSpec::read_done()
 {
     read_allowed = true;
 
-    trace_response();
-
     if (generic_read_request.result != TFModbusTCPClientTransactionResult::Success) {
+        trace("m%lu a%zu c%zu e%lu",
+              slot,
+              generic_read_request.start_address,
+              generic_read_request.register_count,
+              static_cast<uint32_t>(generic_read_request.result));
+
         if (generic_read_request.result == TFModbusTCPClientTransactionResult::Aborted) {
             // an abort is triggered before a connection close or before a forced
             // reconnect, stop reading. in both cases the reading will be restarted
@@ -286,26 +253,30 @@ void MeterSunSpec::read_done()
         return;
     }
 
+    trace("m%lu a%zu c%zu",
+          slot,
+          generic_read_request.start_address,
+          generic_read_request.register_count);
+
+    char data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
+    size_t data_buf_used = hexdump(generic_read_request.data, generic_read_request.register_count, data_buf, ARRAY_SIZE(data_buf), HexdumpCase::Lower);
+    data_buf[data_buf_used] = '\n';
+    ++data_buf_used;
+
+    logger.trace_plain(meters_sun_spec.trace_buffer_index, data_buf, data_buf_used);
+
     if (!values_declared) {
         size_t registers_to_read = generic_read_request.register_count;
 
-        if (!model_parser->detect_values(generic_read_request.data, quirks, &registers_to_read)) {
+        if (!model_parser->detect_values(slot, generic_read_request.data, quirks, &registers_to_read, phase_voltage_indices)) {
             logger.printfln_meter("Detecting values of model %hu failed", model_id);
             return;
         }
 
-        MeterValueID phase_voltage_ids[3] = {
-            MeterValueID::VoltageL1N,
-            MeterValueID::VoltageL2N,
-            MeterValueID::VoltageL3N,
-        };
-
-        meters.fill_index_cache(slot, ARRAY_SIZE(phase_voltage_ids), phase_voltage_ids, phase_voltage_index_cache);
-
-        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_index_cache); ++i) {
-            if (phase_voltage_index_cache[i] != UINT32_MAX) {
+        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_indices); ++i) {
+            if (phase_voltage_indices[i] != UINT32_MAX) {
                 logger.printfln_meter("Checking phase voltages for float-is-le32 quirk");
-                check_phase_voltages = true;
+                phase_voltage_check_state = PhaseVoltageCheckState::Pending;
                 break;
             }
         }
@@ -325,26 +296,23 @@ void MeterSunSpec::read_done()
         }
     }
 
-    if (!model_parser->parse_values(generic_read_request.data, quirks)) {
+    float values[OPTIONS_METERS_MAX_VALUES_PER_METER()];
+
+    if (!model_parser->parse_values(values, generic_read_request.data, quirks)) {
         auto inconsistency = errors->get("inconsistency");
         inconsistency->updateUint(inconsistency->asUint() + 1);
         return;
     }
-    else {
-        last_successful_parse = now_us();
-    }
 
-    if (check_phase_voltages) {
+    if (phase_voltage_check_state == PhaseVoltageCheckState::Pending) {
         bool parse_again = false;
 
-        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_index_cache); ++i) {
-            if (phase_voltage_index_cache[i] == UINT32_MAX) {
+        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_indices); ++i) {
+            if (phase_voltage_indices[i] == UINT32_MAX) {
                 continue;
             }
 
-            float value = 0;
-
-            meters.get_value_by_index(slot, phase_voltage_index_cache[i], &value);
+            float value = values[phase_voltage_indices[i]];
 
             if (value < -5 || value > 280) {
                 logger.printfln_meter("Enabling float-is-le32 quirk due to abnormal L%zu-N voltage value: %.1f V", i + 1, static_cast<double>(value));
@@ -358,20 +326,24 @@ void MeterSunSpec::read_done()
                 continue; // phase voltage in no-mans-land, cannot decide
             }
 
-            check_phase_voltages = false;
+            phase_voltage_check_state = PhaseVoltageCheckState::Finished;
             break;
         }
 
-        if (parse_again) {
-            if (!model_parser->parse_values(generic_read_request.data, quirks)) {
-                auto inconsistency = errors->get("inconsistency");
-                inconsistency->updateUint(inconsistency->asUint() + 1);
-            }
-            else {
-                last_successful_parse = now_us();
-            }
+        if (phase_voltage_check_state != PhaseVoltageCheckState::Finished) {
+            return;
+        }
+
+        if (parse_again && !model_parser->parse_values(values, generic_read_request.data, quirks)) {
+            auto inconsistency = errors->get("inconsistency");
+            inconsistency->updateUint(inconsistency->asUint() + 1);
+            return;
         }
     }
+
+    last_update = now_us();
+
+    meters.update_all_values(slot, values);
 }
 
 void MeterSunSpec::record_timeout()

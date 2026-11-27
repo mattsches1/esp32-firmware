@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Alpha ESS Hybrid Inverter',
-        'virtual_meter': ('Alpha ESS Hybrid Inverter', 'Inverter'),
+        'table_id': 'Alpha ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -108,7 +110,9 @@ specs = [
     },
     {
         'name': 'Alpha ESS Hybrid Inverter Grid',
-        'virtual_meter': ('Alpha ESS Hybrid Inverter', 'Grid'),
+        'table_id': 'Alpha ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -146,24 +150,24 @@ specs = [
             },
             {
                 'name': 'Current of A phase [0.1 A]',
-                'value_id': 'CurrentL1ImExDiff',
+                'value_id': 'CurrentL1ImExSum',
                 'start_address': 0x0017,
                 'value_type': 'S16',
-                'scale_factor': 0.1,  # FIXME: sign?
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Current of B phase [0.1 A]',
-                'value_id': 'CurrentL2ImExDiff',
+                'value_id': 'CurrentL2ImExSum',
                 'start_address': 0x0018,
                 'value_type': 'S16',
-                'scale_factor': 0.1,  # FIXME: sign?
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Current of C phase [0.1 A]',
-                'value_id': 'CurrentL3ImExDiff',
+                'value_id': 'CurrentL3ImExSum',
                 'start_address': 0x0019,
                 'value_type': 'S16',
-                'scale_factor': 0.1,  # FIXME: sign?
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Frequency [0.01 Hz]',
@@ -177,28 +181,24 @@ specs = [
                 'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 0x001B,
                 'value_type': 'S32BE',
-                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Active power of B phase [W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 0x001D,
                 'value_type': 'S32BE',
-                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Active power of C phase [W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 0x001F,
                 'value_type': 'S32BE',
-                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Total active power [W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 0x0021,
                 'value_type': 'S32BE',
-                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Reactive power of A phase [var]',
@@ -259,36 +259,38 @@ specs = [
             {
                 'name': 'Power factor of A phase [0.01]',
                 'value_id': 'PowerFactorL1Directional',
-                'start_address': 0x002B,
+                'start_address': 0x0033,
                 'value_type': 'S16',
-                'scale_factor': 0.01,  # FIXME: sign?
+                'scale_factor': 0.01,
             },
             {
                 'name': 'Power factor of B phase [0.01]',
                 'value_id': 'PowerFactorL2Directional',
-                'start_address': 0x002D,
+                'start_address': 0x0034,
                 'value_type': 'S16',
-                'scale_factor': 0.01,  # FIXME: sign?
+                'scale_factor': 0.01,
             },
             {
                 'name': 'Power factor of C phase [0.01]',
                 'value_id': 'PowerFactorL3Directional',
-                'start_address': 0x002F,
+                'start_address': 0x0035,
                 'value_type': 'S16',
-                'scale_factor': 0.01,  # FIXME: sign?
+                'scale_factor': 0.01,
             },
             {
                 'name': 'Total power factor [0.01]',
                 'value_id': 'PowerFactorLSumDirectional',
-                'start_address': 0x0031,
+                'start_address': 0x0036,
                 'value_type': 'S16',
-                'scale_factor': 0.01,  # FIXME: sign?
+                'scale_factor': 0.01,
             },
         ],
     },
     {
         'name': 'Alpha ESS Hybrid Inverter Battery',
-        'virtual_meter': ('Alpha ESS Hybrid Inverter', 'Battery'),
+        'table_id': 'Alpha ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -342,6 +344,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Battery energy charge from grid [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0124,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Battery power [W]',
                 'value_id': 'PowerDCChaDisDiff',
                 'start_address': 0x0126,
@@ -352,7 +361,9 @@ specs = [
     },
     {
         'name': 'Alpha ESS Hybrid Inverter PV',
-        'virtual_meter': ('Alpha ESS Hybrid Inverter', 'PV'),
+        'table_id': 'Alpha ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [

@@ -169,16 +169,20 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx);
 
 static void last_writer_step(BatteryModbusTCP::WriterContext *ctx, bool success)
 {
+    if (success && ctx->battery != nullptr) {
+        ctx->battery->set_state_mode(ctx->mode, ctx->table->effective_mode);
+    }
+
     if (ctx->destroy_requested) {
         delete ctx;
         return;
     }
 
-    if (success && ctx->battery != nullptr) {
-        ctx->battery->set_state_mode(ctx->mode, ctx->table->effective_mode);
+    if (success && (ctx->mode == BatteryMode::ForceCharge || ctx->mode == BatteryMode::ForceDischarge)) {
+        *ctx->last_force_mode = now_us().to<millis_t>();
     }
 
-    millis_t delay = success ? seconds_t{ctx->repeat_interval} : 5_s;
+    millis_t delay = success ? ctx->repeat_interval : 5_s;
 
     if (delay == 0_s) {
         return;
@@ -239,6 +243,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     const BatteryModbusTCP::RegisterBlockSpec *register_block = &ctx->table->register_blocks[ctx->index];
     TFModbusTCPFunctionCode function_code;
+    uint16_t start_address;
     uint16_t data_count;
     size_t buffer_len;
     const void *buffer;
@@ -247,10 +252,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
     void *buffer_to_free = nullptr;
     bool has_step2 = false;
     TFModbusTCPFunctionCode step2_function_code = TFModbusTCPFunctionCode::WriteSingleCoil; // initialize to silence the compiler about capturing an uninitialized value. will only be used if has_step2 is true
+    uint16_t step2_start_address = 0; // initialize to silence the compiler about capturing an uninitialized value. will only be used if has_step2 is true
 
     switch (register_block->function_code) {
     case ModbusFunctionCode::ReadCoils:
         function_code = TFModbusTCPFunctionCode::ReadCoils;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer_to_check = register_block->buffer;
@@ -269,6 +276,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::ReadDiscreteInputs:
         function_code = TFModbusTCPFunctionCode::ReadDiscreteInputs;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer_to_check = register_block->buffer;
@@ -287,6 +295,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::ReadHoldingRegisters:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_check = register_block->buffer;
@@ -305,6 +314,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::ReadInputRegisters:
         function_code = TFModbusTCPFunctionCode::ReadInputRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_check = register_block->buffer;
@@ -323,6 +333,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::WriteSingleCoil:
         function_code = TFModbusTCPFunctionCode::WriteSingleCoil;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer = register_block->buffer;
@@ -330,6 +341,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::WriteSingleRegister:
         function_code = TFModbusTCPFunctionCode::WriteSingleRegister;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer = register_block->buffer;
@@ -337,6 +349,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::WriteMultipleCoils:
         function_code = TFModbusTCPFunctionCode::WriteMultipleCoils;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer = register_block->buffer;
@@ -344,6 +357,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::WriteMultipleRegisters:
         function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer = register_block->buffer;
@@ -351,6 +365,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     case ModbusFunctionCode::MaskWriteRegister:
         function_code = TFModbusTCPFunctionCode::MaskWriteRegister;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer = register_block->buffer;
@@ -359,6 +374,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
     case ModbusFunctionCode::ReadMaskWriteSingleRegister:
     case ModbusFunctionCode::ReadMaskWriteMultipleRegisters:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count / 2;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_free = malloc(buffer_len);
@@ -381,10 +397,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
             step2_function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
         }
 
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentWriteSingleCoil:
         function_code = TFModbusTCPFunctionCode::ReadCoils;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer_to_compare = register_block->buffer;
@@ -401,10 +419,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
         has_step2 = true;
         step2_function_code = TFModbusTCPFunctionCode::WriteSingleCoil;
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentWriteSingleRegister:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_compare = register_block->buffer;
@@ -421,10 +441,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
         has_step2 = true;
         step2_function_code = TFModbusTCPFunctionCode::WriteSingleRegister;
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentWriteMultipleCoils:
         function_code = TFModbusTCPFunctionCode::ReadCoils;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = (data_count + 7u) / 8u;
         buffer_to_compare = register_block->buffer;
@@ -441,10 +463,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
         has_step2 = true;
         step2_function_code = TFModbusTCPFunctionCode::WriteMultipleCoils;
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentWriteMultipleRegisters:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_compare = register_block->buffer;
@@ -461,10 +485,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
         has_step2 = true;
         step2_function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentMaskWriteRegister:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count / 2;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_free = malloc(buffer_len);
@@ -480,11 +506,13 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
         has_step2 = true;
         step2_function_code = TFModbusTCPFunctionCode::MaskWriteRegister;
+        step2_start_address = register_block->start_address;
         break;
 
     case ModbusFunctionCode::IfDifferentReadMaskWriteSingleRegister:
     case ModbusFunctionCode::IfDifferentReadMaskWriteMultipleRegisters:
         function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = register_block->start_address;
         data_count = register_block->values_count / 2;
         buffer_len = sizeof(uint16_t) * data_count;
         buffer_to_free = malloc(buffer_len);
@@ -507,6 +535,175 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
             step2_function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
         }
 
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopySingleCoil:
+        function_code = TFModbusTCPFunctionCode::ReadCoils;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = (data_count + 7u) / 8u;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteSingleCoil;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopySingleDiscreteInput:
+        function_code = TFModbusTCPFunctionCode::ReadDiscreteInputs;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = (data_count + 7u) / 8u;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteSingleCoil;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopySingleHoldingRegister:
+        function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = sizeof(uint16_t) * data_count;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteSingleRegister;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopySingleInputRegister:
+        function_code = TFModbusTCPFunctionCode::ReadInputRegisters;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = sizeof(uint16_t) * data_count;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteSingleRegister;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopyMultipleCoils:
+        function_code = TFModbusTCPFunctionCode::ReadCoils;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = (data_count + 7u) / 8u;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteMultipleCoils;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopyMultipleDiscreteInputs:
+        function_code = TFModbusTCPFunctionCode::ReadDiscreteInputs;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = (data_count + 7u) / 8u;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteMultipleCoils;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopyMultipleHoldingRegisters:
+        function_code = TFModbusTCPFunctionCode::ReadHoldingRegisters;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = sizeof(uint16_t) * data_count;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
+        step2_start_address = register_block->start_address;
+        break;
+
+    case ModbusFunctionCode::CopyMultipleInputRegisters:
+        function_code = TFModbusTCPFunctionCode::ReadInputRegisters;
+        start_address = static_cast<uint16_t *>(register_block->buffer)[0];
+        data_count = static_cast<uint16_t *>(register_block->buffer)[1];
+        buffer_len = sizeof(uint16_t) * data_count;
+        buffer_to_free = malloc(buffer_len);
+        buffer = buffer_to_free;
+
+        if (buffer == nullptr) {
+            writer_logfln(true,
+                          "Could not allocate read buffer",
+                          "Konnte Lesepuffer nicht allokieren");
+            last_writer_step(ctx, false);
+            return;
+        }
+
+        has_step2 = true;
+        step2_function_code = TFModbusTCPFunctionCode::WriteMultipleRegisters;
+        step2_start_address = register_block->start_address;
         break;
 
     default:
@@ -522,12 +719,12 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 
     ctx->shared_client->transact(ctx->device_address,
                                  function_code,
-                                 register_block->start_address,
+                                 start_address,
                                  data_count,
                                  const_cast<void *>(buffer),
                                  2_s,
-    [ctx, register_block, function_code, data_count, buffer_len, buffer, buffer_to_check,
-     has_step2, step2_function_code, buffer_to_compare, buffer_to_free]
+    [ctx, register_block, function_code, start_address, data_count, buffer_len, buffer, buffer_to_check,
+     has_step2, step2_function_code, step2_start_address, buffer_to_compare, buffer_to_free]
     (TFModbusTCPClientTransactionResult result, const char *error_message) {
         if (ctx->destroy_requested) {
             free(buffer_to_free);
@@ -547,7 +744,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
                   ctx->table->register_blocks_count,
                   has_step2 ? " s1/2" : "",
                   static_cast<uint8_t>(function_code),
-                  register_block->start_address,
+                  start_address,
                   data_count,
                   static_cast<int>(result),
                   error_message != nullptr ? " / " : "",
@@ -582,7 +779,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
               ctx->table->register_blocks_count,
               has_step2 ? " s1/2" : "",
               static_cast<uint8_t>(function_code),
-              register_block->start_address,
+              start_address,
               data_count);
 
         char data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
@@ -611,13 +808,13 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
                         ctx->battery->set_state_checking(false);
                     }
 
-                    if (ctx->repeat_interval > 0) {
+                    if (ctx->repeat_interval > 0_s) {
                         writer_logfln(false,
-                                      "Setting mode %s (will repeat in %u second%s)",
-                                      "Setze Modus %s (Wiederholung in %u Sekunde%s)",
+                                      "Setting mode %s (will repeat in %lu second%s)",
+                                      "Setze Modus %s (Wiederholung in %lu Sekunde%s)",
                                       get_battery_mode_description(ctx->mode, ctx->table->effective_mode, ctx->language, description, std::size(description)),
-                                      ctx->repeat_interval,
-                                      ctx->repeat_interval > 1 ? (ctx->language == Language::English ? "s" : "n") : "");
+                                      ctx->repeat_interval.as<uint32_t>(),
+                                      ctx->repeat_interval > 1_s ? (ctx->language == Language::English ? "s" : "n") : "");
                     }
                     else {
                         writer_logfln(false,
@@ -709,6 +906,19 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
                     step2_buffer = buffer_to_free;
                 }
             }
+            else if (register_block->function_code == ModbusFunctionCode::CopySingleCoil
+                  || register_block->function_code == ModbusFunctionCode::CopySingleDiscreteInput
+                  || register_block->function_code == ModbusFunctionCode::CopySingleHoldingRegister
+                  || register_block->function_code == ModbusFunctionCode::CopySingleInputRegister
+                  || register_block->function_code == ModbusFunctionCode::CopyMultipleCoils
+                  || register_block->function_code == ModbusFunctionCode::CopyMultipleDiscreteInputs
+                  || register_block->function_code == ModbusFunctionCode::CopyMultipleHoldingRegisters
+                  || register_block->function_code == ModbusFunctionCode::CopyMultipleInputRegisters) {
+                skip_step2 = false;
+                step2_data_count = data_count;
+                step2_buffer_len = buffer_len;
+                step2_buffer = buffer_to_free;
+            }
             else {
                 esp_system_abortf<64>("Step 2 handling missing for Modbus function code %d", static_cast<int>(register_block->function_code));
             }
@@ -716,11 +926,11 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
             if (!skip_step2) {
                 ctx->shared_client->transact(ctx->device_address,
                                              step2_function_code,
-                                             register_block->start_address,
+                                             step2_start_address,
                                              step2_data_count,
                                              step2_buffer,
                                              2_s,
-                [ctx, register_block, buffer_to_free, step2_function_code, step2_data_count, step2_buffer_len, step2_buffer]
+                [ctx, register_block, buffer_to_free, step2_function_code, step2_start_address, step2_data_count, step2_buffer_len, step2_buffer]
                 (TFModbusTCPClientTransactionResult step2_result, const char *step2_error_message) {
                     if (ctx->destroy_requested) {
                         free(buffer_to_free);
@@ -737,7 +947,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
                               ctx->index + 1,
                               ctx->table->register_blocks_count,
                               static_cast<uint8_t>(step2_function_code),
-                              register_block->start_address,
+                              step2_start_address,
                               step2_data_count,
                               static_cast<int>(step2_result),
                               step2_error_message != nullptr ? " / " : "",
@@ -770,7 +980,7 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
                           ctx->index + 1,
                           ctx->table->register_blocks_count,
                           static_cast<uint8_t>(step2_function_code),
-                          register_block->start_address,
+                          step2_start_address,
                           step2_data_count);
 
                     char step2_data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
@@ -804,38 +1014,63 @@ static void next_writer_step(BatteryModbusTCP::WriterContext *ctx)
 BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTCP *battery,
                                                                  uint32_t slot,
                                                                  bool test,
+                                                                 millis_t *last_force_mode,
                                                                  TFModbusTCPSharedClient *shared_client,
                                                                  uint8_t device_address,
                                                                  uint16_t transaction_id_mask,
-                                                                 uint16_t repeat_interval, // seconds
+                                                                 seconds_t repeat_interval,
                                                                  BatteryMode mode,
                                                                  TableSpec *table,
+                                                                 seconds_t kostal_plenticore_g3_watchdog_timeout,
                                                                  const char *log_prefix,
                                                                  VLogFLnFunction &&vlogfln,
                                                                  WriterFailureFunction &&failure,
                                                                  Language language /*= Language::English*/)
 {
-    trace("b%lu t%d wc m%c em%c",
-          slot,
-          test ? 1 : 0,
-          get_battery_mode_as_char(mode),
-          get_battery_mode_as_char(table->effective_mode));
-
     WriterContext *ctx = new WriterContext;
 
     ctx->language = language;
     ctx->battery = battery;
     ctx->slot = slot;
+    ctx->last_force_mode = last_force_mode;
     ctx->shared_client = shared_client;
     ctx->device_address = device_address;
     ctx->transaction_id_mask = transaction_id_mask;
     ctx->repeat_interval = repeat_interval;
     ctx->mode = mode;
     ctx->table = table;
+    ctx->kostal_plenticore_g3_watchdog_timeout = kostal_plenticore_g3_watchdog_timeout;
     ctx->log_prefix = log_prefix;
     ctx->vlogfln = std::move(vlogfln);
     ctx->failure = std::move(failure);
     ctx->test = test;
+
+    millis_t remaining_kostal_plenticore_g3_watchdog_timeout = *ctx->last_force_mode + ctx->kostal_plenticore_g3_watchdog_timeout - now_us().to<millis_t>();
+    bool wait_for_kostal_plenticore_g3_watchdog = remaining_kostal_plenticore_g3_watchdog_timeout > 0_us &&
+                                                  (ctx->mode == BatteryMode::Normal ||
+                                                   ctx->mode == BatteryMode::BlockCharge ||
+                                                   ctx->mode == BatteryMode::BlockDischarge);
+
+    trace("b%lu t%d wc m%c em%c%s",
+          ctx->slot,
+          ctx->test ? 1 : 0,
+          get_battery_mode_as_char(ctx->mode),
+          get_battery_mode_as_char(ctx->table->effective_mode),
+          wait_for_kostal_plenticore_g3_watchdog ? " kww" : "");
+
+    if (wait_for_kostal_plenticore_g3_watchdog) {
+        char description[128];
+
+        if (ctx->battery != nullptr) {
+            ctx->battery->set_state_waiting(true);
+        }
+
+        writer_logfln(false,
+                      "Waiting for precondition for mode %s",
+                      "Warte auf Vorbedingung für Modus %s",
+                      get_battery_mode_description(ctx->mode, ctx->table->effective_mode, ctx->language, description, std::size(description)));
+    }
+
     ctx->task_id = task_scheduler.scheduleOnce([ctx]() {
         if (ctx->destroy_requested) {
             delete ctx;
@@ -849,7 +1084,7 @@ BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTC
               ctx->test ? 1 : 0,
               get_battery_mode_as_char(ctx->mode),
               get_battery_mode_as_char(ctx->table->effective_mode),
-              ctx->repeat_interval > 0 ? 'f' : 'o');
+              ctx->repeat_interval > 0_s ? 'f' : 'o');
 
         for (size_t i = 0; i < ctx->table->register_blocks_count; ++i) {
             const BatteryModbusTCP::RegisterBlockSpec *register_block = &ctx->table->register_blocks[i];
@@ -876,6 +1111,14 @@ BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTC
             case ModbusFunctionCode::IfDifferentMaskWriteRegister:
             case ModbusFunctionCode::IfDifferentReadMaskWriteSingleRegister:
             case ModbusFunctionCode::IfDifferentReadMaskWriteMultipleRegisters:
+            case ModbusFunctionCode::CopySingleCoil:
+            case ModbusFunctionCode::CopySingleDiscreteInput:
+            case ModbusFunctionCode::CopySingleHoldingRegister:
+            case ModbusFunctionCode::CopySingleInputRegister:
+            case ModbusFunctionCode::CopyMultipleCoils:
+            case ModbusFunctionCode::CopyMultipleDiscreteInputs:
+            case ModbusFunctionCode::CopyMultipleHoldingRegisters:
+            case ModbusFunctionCode::CopyMultipleInputRegisters:
                 break;
 
             default:
@@ -889,8 +1132,12 @@ BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTC
             }
         }
 
-        if (ctx->battery != nullptr && ctx->first_non_precondition_index != 0) {
-            ctx->battery->set_state_checking(true);
+        if (ctx->battery != nullptr) {
+            if (ctx->first_non_precondition_index != 0) {
+                ctx->battery->set_state_checking(true);
+            }
+
+            ctx->battery->set_state_waiting(false);
         }
 
         char description[128];
@@ -901,13 +1148,13 @@ BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTC
                           "Prüfe Vorbedingung für Modus %s",
                           get_battery_mode_description(ctx->mode, ctx->table->effective_mode, ctx->language, description, std::size(description)));
         }
-        else if (ctx->repeat_interval > 0) {
+        else if (ctx->repeat_interval > 0_s) {
             writer_logfln(false,
-                          "Setting mode %s (will repeat in %u second%s)",
-                          "Setze Modus %s (Wiederholung in %u Sekunde%s)",
+                          "Setting mode %s (will repeat in %lu second%s)",
+                          "Setze Modus %s (Wiederholung in %lu Sekunde%s)",
                           get_battery_mode_description(ctx->mode, ctx->table->effective_mode, ctx->language, description, std::size(description)),
-                          ctx->repeat_interval,
-                          ctx->repeat_interval > 1 ? (ctx->language == Language::English ? "s" : "n") : "");
+                          ctx->repeat_interval.as<uint32_t>(),
+                          ctx->repeat_interval > 1_s ? (ctx->language == Language::English ? "s" : "n") : "");
         }
         else {
             writer_logfln(false,
@@ -917,7 +1164,7 @@ BatteryModbusTCP::WriterContext *BatteryModbusTCP::create_writer(BatteryModbusTC
         }
 
         next_writer_step(ctx);
-    });
+    }, wait_for_kostal_plenticore_g3_watchdog ? remaining_kostal_plenticore_g3_watchdog_timeout : 0_ms);
 
     return ctx;
 }
@@ -934,8 +1181,9 @@ void BatteryModbusTCP::destroy_writer(BatteryModbusTCP::WriterContext *ctx)
           get_battery_mode_as_char(ctx->mode),
           get_battery_mode_as_char(ctx->table->effective_mode));
 
-    if (ctx->battery != nullptr && ctx->first_non_precondition_index != 0) {
+    if (ctx->battery != nullptr) {
         ctx->battery->set_state_checking(false);
+        ctx->battery->set_state_waiting(false);
     }
 
     if (ctx->transact_pending) {
@@ -1184,7 +1432,7 @@ void BatteryModbusTCP::setup(const Config &ephemeral_config)
     case BatteryModbusTCPTableID::Custom:
         device_address = table_config->get("device_address")->asUint8();
         transaction_id_mask = UINT16_MAX;
-        repeat_interval = table_config->get("repeat_interval")->asUint16();
+        repeat_interval = seconds_t{table_config->get("repeat_interval")->asUint16()};
         break;
 
 #include "generated/battery_modbus_tcp_setup.inc"
@@ -1194,8 +1442,11 @@ void BatteryModbusTCP::setup(const Config &ephemeral_config)
         break;
     }
 
-    if (table_id == BatteryModbusTCPTableID::KostalPlenticorePlusG2
-     || table_id == BatteryModbusTCPTableID::KostalPlenticoreG3) {
+    if (table_id == BatteryModbusTCPTableID::KostalPlenticorePlusG2) {
+        discover_table_config = new Config(*table_config);
+    }
+    else if (table_id == BatteryModbusTCPTableID::KostalPlenticoreG3) {
+        kostal_plenticore_g3_watchdog_timeout = seconds_t{table_config->get("watchdog_timeout")->asUint16()} + 5_s; // +5s to compensate for clock drift
         discover_table_config = new Config(*table_config);
     }
     else {
@@ -1269,6 +1520,11 @@ void BatteryModbusTCP::set_state_discovering(bool discovering)
 void BatteryModbusTCP::set_state_checking(bool checking)
 {
     state->get("checking")->updateBool(checking);
+}
+
+void BatteryModbusTCP::set_state_waiting(bool waiting)
+{
+    state->get("waiting")->updateBool(waiting);
 }
 
 void BatteryModbusTCP::connect_callback(TFGenericTCPClientConnectResult result, TFGenericTCPClientPoolShareLevel share_level)
@@ -1438,8 +1694,10 @@ void BatteryModbusTCP::update_pending_mode()
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsuggest-attribute=format"
 #endif
-        writer_ctx = create_writer(this, slot, false, static_cast<TFModbusTCPSharedClient *>(shared_client),
-                                   device_address, transaction_id_mask, repeat_interval, pending_mode, table, event_log_message_prefix,
+        writer_ctx = create_writer(this, slot, false, &last_force_mode[slot],
+                                   static_cast<TFModbusTCPSharedClient *>(shared_client),
+                                   device_address, transaction_id_mask, repeat_interval, pending_mode,
+                                   table, kostal_plenticore_g3_watchdog_timeout, event_log_message_prefix,
         [this](bool event_log, const char *fmt, va_list args) {
             if (!event_log) {
                 return;

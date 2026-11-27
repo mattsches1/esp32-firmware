@@ -118,6 +118,8 @@ protected:
     virtual int set_charging_slot_default(uint8_t slot, uint16_t current, bool enabled, bool clear_on_disconnect) = 0;
     // End: Pass through to bindings functions
 
+    virtual void write_persistent_config_to_evse() = 0;
+
     virtual void update_all_data() = 0;
 
     virtual void fetch_all_data() = 0;
@@ -156,10 +158,10 @@ public:
     void set_modbus_current(uint16_t);
     void set_modbus_enabled(bool);
 
-    uint32_t get_charger_meter();
+    uint32_t get_charger_meter() {return charger_meter_slot;}
     MeterValueAvailability get_charger_meter_power(float *power, micros_t max_age = 0_us);
     MeterValueAvailability get_charger_meter_energy(float *energy, micros_t max_age = 0_us);
-    bool get_use_imexsum();
+    bool get_use_imexsum() {return use_imexsum;}
 
     void set_require_meter_blocking(bool);
     void set_require_meter_enabled(bool);
@@ -167,7 +169,7 @@ public:
     bool get_require_meter_enabled();
 
     void set_central_user_management_enabled(bool);
-    bool get_central_user_management_enabled();
+    bool get_central_user_management_enabled() {return central_user_management_enabled;}
 
     void set_charge_limits_slot(uint16_t, bool);
 
@@ -190,9 +192,9 @@ public:
     bool apply_slot_default(uint8_t slot, uint16_t current, bool enabled, bool clear);
     bool apply_defaults();
 
-    ConfigRoot &get_state();
-    ConfigRoot &get_slots();
-    ConfigRoot &get_low_level_state();
+    ConfigRoot &get_state() {return state;}
+    ConfigRoot &get_slots() {return slots;}
+    ConfigRoot &get_low_level_state() {return low_level_state;}
     bool get_management_enabled();
     uint32_t get_evse_version();
 
@@ -205,10 +207,16 @@ public:
     micros_t last_current_update = 0_us;
     bool shutdown_logged = false;
 
+    // If this is false at the end of backend->update_all_data(),
+    // all EVSE configs are written into the ESP's flash.
+    // To be used for the first time when updating to a firmware
+    // that stores the EVSE configs as persistent config,
+    // or after a factory reset.
+    bool evse_configs_in_esp_flash = true;
+
 private:
     ConfigRoot low_level_state;
     ConfigRoot management_enabled;
-    ConfigRoot management_enabled_update;
     ConfigRoot state;
     ConfigRoot slots;
     ConfigRoot hardware_configuration;
@@ -219,30 +227,18 @@ private:
     ConfigRoot external_clear_on_disconnect;
     ConfigRoot external_clear_on_disconnect_update;
     ConfigRoot management_current;
-    ConfigRoot management_current_update;
     ConfigRoot boost_mode;
-    ConfigRoot boost_mode_update;
     ConfigRoot auto_start_charging;
-    ConfigRoot auto_start_charging_update;
     ConfigRoot global_current;
-    ConfigRoot global_current_update;
     ConfigRoot user_current;
     ConfigRoot user_enabled;
-    ConfigRoot user_enabled_update;
     ConfigRoot external_enabled;
-    ConfigRoot external_enabled_update;
     ConfigRoot external_defaults;
-    ConfigRoot external_defaults_update;
     ConfigRoot modbus_enabled;
-    ConfigRoot modbus_enabled_update;
     ConfigRoot ocpp_enabled;
-    ConfigRoot ocpp_enabled_update;
     ConfigRoot eebus_enabled;
-    ConfigRoot eebus_enabled_update;
     ConfigRoot p14a_enwg_enabled;
-    ConfigRoot p14a_enwg_enabled_update;
     ConfigRoot require_meter_enabled;
-    ConfigRoot require_meter_enabled_update;
     ConfigRoot automation_current;
     ConfigRoot automation_current_update;
     ConfigRoot management_state;

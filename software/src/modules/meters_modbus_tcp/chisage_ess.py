@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Chisage ESS Hybrid Inverter',
-        'virtual_meter': ('Chisage ESS Hybrid Inverter', 'Inverter'),
+        'table_id': 'Chisage ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -112,7 +114,9 @@ specs = [
     },
     {
         'name': 'Chisage ESS Hybrid Inverter Grid',
-        'virtual_meter': ('Chisage ESS Hybrid Inverter', 'Grid'),
+        'table_id': 'Chisage ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -209,6 +213,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Power Grid Sold Electricity [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 2077,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Total Power Grid Sold Electricity [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 2078,
@@ -219,7 +230,9 @@ specs = [
     },
     {
         'name': 'Chisage ESS Hybrid Inverter Battery',
-        'virtual_meter': ('Chisage ESS Hybrid Inverter', 'Battery'),
+        'table_id': 'Chisage ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -245,6 +258,18 @@ specs = [
                 'scale_factor': -1.0,
             },
             {
+                'name': 'PV1 Power [W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 2037,
+                'value_type': 'S16',
+            },
+            {
+                'name': 'PV2 Power [W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 2038,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Battery SOC [%]',
                 'value_id': 'StateOfCharge',
                 'start_address': 2039,
@@ -265,6 +290,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Battery Discharge [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 2071,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Total Battery Discharge [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 2072,
@@ -275,7 +307,9 @@ specs = [
     },
     {
         'name': 'Chisage ESS Hybrid Inverter Load',
-        'virtual_meter': ('Chisage ESS Hybrid Inverter', 'Load'),
+        'table_id': 'Chisage ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -350,7 +384,9 @@ specs = [
     },
     {
         'name': 'Chisage ESS Hybrid Inverter PV',
-        'virtual_meter': ('Chisage ESS Hybrid Inverter', 'PV'),
+        'table_id': 'Chisage ESS Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [

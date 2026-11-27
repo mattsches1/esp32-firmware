@@ -19,11 +19,6 @@ table_prototypes = [
     ('Fronius Verto Plus', ['device_address', 'virtual_meter']),
 ]
 
-table_lookup_extras = [
-    ('Fronius GEN24 Plus', 'fronius_gen24_plus.input_id_or_model_id = -1;'),
-    ('Fronius Verto Plus', 'fronius_verto_plus.input_id_or_model_id = -1;'),
-]
-
 default_device_addresses = [
     ('Fronius GEN24 Plus', 1),
     ('Fronius Verto Plus', 1),
@@ -73,10 +68,11 @@ battery_integer_values_gen24 = [
         'value_type': 'U16',  # SunSpec: uint16
     },
     {
-        'name': 'module/3/DCWH: Lifetime Charge Energy [Wh] | Charge DCWH',
+        'name': 'module/3/DCWH: Lifetime Charge Energy [0.001 kWh] | Charge DCWH',
         'value_id': 'VALUE_ID_META',
         'start_number': 40316,
         'value_type': 'U32BE',  # SunSpec: acc32
+        'scale_factor': 0.001,
     },
     {
         'name': 'module/4/DCA: DC Discharge Current [A] | Discharge DCA',
@@ -97,10 +93,11 @@ battery_integer_values_gen24 = [
         'value_type': 'U16',  # SunSpec: uint16
     },
     {
-        'name': 'module/4/DCWH: Lifetime Discharge Energy [Wh] | Discharge DCWH',
+        'name': 'module/4/DCWH: Lifetime Discharge Energy [0.001 kWh] | Discharge DCWH',
         'value_id': 'VALUE_ID_META',
         'start_number': 40336,
         'value_type': 'U32BE',  # SunSpec: acc32
+        'scale_factor': 0.001,
     },
     {
         'name': 'ChaState: Currently available energy as a percent of the capacity rating [%] | ChaState',
@@ -190,10 +187,11 @@ battery_integer_values_verto = [
         'value_type': 'U16',  # SunSpec: uint16
     },
     {
-        'name': 'module/4/DCWH: Lifetime Charge Energy [Wh] | Charge DCWH',
+        'name': 'module/4/DCWH: Lifetime Charge Energy [0.001 kWh] | Charge DCWH',
         'value_id': 'VALUE_ID_META',
         'start_number': 40336,
         'value_type': 'U32BE',  # SunSpec: acc32
+        'scale_factor': 0.001,
     },
     {
         'name': 'module/5/DCA: DC Discharge Current [A] | Discharge DCA',
@@ -214,10 +212,11 @@ battery_integer_values_verto = [
         'value_type': 'U16',  # SunSpec: uint16
     },
     {
-        'name': 'module/5/DCWH: Lifetime Discharge Energy [Wh] | Discharge DCWH',
+        'name': 'module/5/DCWH: Lifetime Discharge Energy [0.001 kWh] | Discharge DCWH',
         'value_id': 'VALUE_ID_META',
         'start_number': 40356,
         'value_type': 'U32BE',  # SunSpec: acc32
+        'scale_factor': 0.001,
     },
     {
         'name': 'ChaState: Currently available energy as a percent of the capacity rating [%] | ChaState',
@@ -263,6 +262,7 @@ battery_integer_values_verto = [
     },
 ]
 
+
 def make_battery_values(battery_integer_values, start_number_offset):
     battery_values = deepcopy(battery_integer_values)
 
@@ -272,10 +272,13 @@ def make_battery_values(battery_integer_values, start_number_offset):
 
     return battery_values
 
+
 specs = [
     {
         'name': 'Fronius GEN24 Plus Battery Type',
-        'virtual_meter': ('Fronius GEN24 Plus', 'Battery'),
+        'table_id': 'Fronius GEN24 Plus',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -289,19 +292,25 @@ specs = [
     },
     {
         'name': 'Fronius GEN24 Plus Battery Integer',
+        'table_id': 'Fronius GEN24 Plus',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': make_battery_values(battery_integer_values_gen24, 0),
     },
     {
         'name': 'Fronius GEN24 Plus Battery Float',
+        'table_id': 'Fronius GEN24 Plus',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': make_battery_values(battery_integer_values_gen24, 10),
     },
     {
         'name': 'Fronius Verto Plus Battery Type',
-        'virtual_meter': ('Fronius Verto Plus', 'Battery'),
+        'table_id': 'Fronius Verto Plus',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -315,12 +324,16 @@ specs = [
     },
     {
         'name': 'Fronius Verto Plus Battery Integer',
+        'table_id': 'Fronius Verto Plus',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': make_battery_values(battery_integer_values_verto, 0),
     },
     {
         'name': 'Fronius Verto Plus Battery Float',
+        'table_id': 'Fronius Verto Plus',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': make_battery_values(battery_integer_values_verto, 10),

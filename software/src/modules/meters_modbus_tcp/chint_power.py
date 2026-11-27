@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Chint Power Hybrid Inverter',
-        'virtual_meter': ('Chint Power Hybrid Inverter', 'Inverter'),
+        'table_id': 'Chint Power Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
         'values': [
@@ -63,49 +65,49 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
-                'name': 'Inverter active power L1 [0.01 kW]',
+                'name': 'Inverter active power L1 [10 W]',
                 'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 0x0832,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter active power L2 [0.01 kW]',
+                'name': 'Inverter active power L2 [10 W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 0x0833,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter active power L3 [0.01 kW]',
+                'name': 'Inverter active power L3 [10 W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 0x0834,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter apparent power L1 [0.01 kVA]',
+                'name': 'Inverter apparent power L1 [10 VA]',
                 'value_id': 'PowerApparentL1ImExDiff',
                 'start_address': 0x083B,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter apparent power L2 [0.01 kVA]',
+                'name': 'Inverter apparent power L2 [10 VA]',
                 'value_id': 'PowerApparentL2ImExDiff',
                 'start_address': 0x083C,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter apparent power L3 [0.01 kVA]',
+                'name': 'Inverter apparent power L3 [10 VA]',
                 'value_id': 'PowerApparentL3ImExDiff',
                 'start_address': 0x083D,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Inverter active power [0.01 kW]',
+                'name': 'Inverter active power [10 W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 0x083E,
                 'value_type': 'S16',
@@ -126,6 +128,20 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'PV side IGBT temperature  [0.1 °C]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0868,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Battery side IGBT temperature  [0.1 °C]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0869,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Control board temperature [0.1 °C]',
                 'value_id': 'TemperatureCabinet',
                 'start_address': 0x086A,
@@ -133,35 +149,42 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Inverter reactive power L1 [0.01 kvar]',
-                'value_id': 'PowerReactiveL1IndCapDiff',  # FIXME: sign?
+                'name': 'Inverter reactive power L1 [10 var]',
+                'value_id': 'PowerReactiveL1IndCapDiff',
                 'start_address': 0x089D,
                 'value_type': 'S16',
-                'scale_factor': 10.0,
+                'scale_factor': 10.0,  # FIXME: sign?
             },
             {
-                'name': 'Inverter reactive power L2 [0.01 kvar]',
-                'value_id': 'PowerReactiveL2IndCapDiff',  # FIXME: sign?
+                'name': 'Inverter reactive power L2 [10 var]',
+                'value_id': 'PowerReactiveL2IndCapDiff',
                 'start_address': 0x089E,
                 'value_type': 'S16',
-                'scale_factor': 10.0,
+                'scale_factor': 10.0,  # FIXME: sign?
             },
             {
-                'name': 'Inverter reactive power L3 [0.01 kvar]',
-                'value_id': 'PowerReactiveL3IndCapDiff',  # FIXME: sign?
+                'name': 'Inverter reactive power L3 [10 var]',
+                'value_id': 'PowerReactiveL3IndCapDiff',
                 'start_address': 0x089F,
                 'value_type': 'S16',
-                'scale_factor': 10.0,
+                'scale_factor': 10.0,  # FIXME: sign?
             },
             {
-                'name': 'Inverter reactive power [0.01 kvar]',
-                'value_id': 'PowerReactiveLSumIndCapDiff',  # FIXME: sign?
-                'start_address': 0x089F,
+                'name': 'Inverter reactive power [10 var]',
+                'value_id': 'PowerReactiveLSumIndCapDiff',
+                'start_address': 0x08A0,
                 'value_type': 'S16',
-                'scale_factor': 10.0,
+                'scale_factor': 10.0,  # FIXME: sign?
             },
             {
-                'name': 'Inverter apparent power [0.01 kVA]',
+                'name': 'Inverter power factor [0.001]',
+                'value_id': 'VALUE_ID_GAP_FILLER',  # FIXME: the reported power factor only jumps between 0.000, 0.999 and -0.999, ignore it
+                'start_address': 0x08A1,
+                'value_type': 'S16',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Inverter apparent power [10 VA]',
                 'value_id': 'PowerApparentLSumImExDiff',
                 'start_address': 0x08A2,
                 'value_type': 'S16',
@@ -177,7 +200,9 @@ specs = [
     },
     {
         'name': 'Chint Power Hybrid Inverter Grid',
-        'virtual_meter': ('Chint Power Hybrid Inverter', 'Grid'),
+        'table_id': 'Chint Power Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'InputRegister',
         'values': [
@@ -230,21 +255,39 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Grid active power L1 [0.01 kW]',
+                'name': 'Undocumented 1',  # this value is undocumented, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0826,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Undocumented 2',  # this value is undocumented, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0827,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Undocumented 3',  # this value is undocumented, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x0828,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Grid active power L1 [10 W]',
                 'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 0x0829,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'Grid active power L2 [0.01 kW]',
+                'name': 'Grid active power L2 [10 W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 0x082A,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'Grid active power L3 [0.01 kW]',
+                'name': 'Grid active power L3 [10 W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 0x082B,
                 'value_type': 'S16',
@@ -273,7 +316,9 @@ specs = [
     },
     {
         'name': 'Chint Power Hybrid Inverter Battery',
-        'virtual_meter': ('Chint Power Hybrid Inverter', 'Battery'),
+        'table_id': 'Chint Power Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
@@ -287,6 +332,34 @@ specs = [
                 'name': 'Battery side IGBT temperature  [0.1 °C]',
                 'value_id': 'TemperatureHeatSink',
                 'start_address': 0x0869,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Control board temperature [0.1 °C]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x086A,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x086B,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Positive half-bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x086C,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Negative half-bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x086D,
                 'value_type': 'S16',
                 'scale_factor': 0.1,
             },
@@ -305,14 +378,14 @@ specs = [
                 'scale_factor': -0.01,
             },
             {
-                'name': 'Battery power [0.01 kW]',
+                'name': 'Battery power [10 W]',
                 'value_id': 'PowerDCChaDisDiff',
                 'start_address': 0x0870,
                 'value_type': 'S16',
                 'scale_factor': -10.0,
             },
             {
-                'name': 'Battery Temperature [0.1 °C]',
+                'name': 'Battery temperature [0.1 °C]',
                 'value_id': 'Temperature',
                 'start_address': 0x0894,
                 'value_type': 'S16',
@@ -334,7 +407,9 @@ specs = [
     },
     {
         'name': 'Chint Power Hybrid Inverter Load',
-        'virtual_meter': ('Chint Power Hybrid Inverter', 'Load'),
+        'table_id': 'Chint Power Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'InputRegister',
         'values': [
@@ -345,21 +420,21 @@ specs = [
                 'value_type': 'S32BE',
             },
             {
-                'name': 'Load active power L1 [0.01 kW]',
+                'name': 'Load active power L1 [10 W]',
                 'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 0x084A,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'Load active power L2 [0.01 kW]',
+                'name': 'Load active power L2 [10 W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 0x084B,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'Load active power L3 [0.01 kW]',
+                'name': 'Load active power L3 [10 W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 0x084C,
                 'value_type': 'S16',
@@ -375,12 +450,14 @@ specs = [
     },
     {
         'name': 'Chint Power Hybrid Inverter PV',
-        'virtual_meter': ('Chint Power Hybrid Inverter', 'PV'),
+        'table_id': 'Chint Power Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'InputRegister',
         'values': [
             {
-                'name': 'PV power [0.1 W]',
+                'name': 'PV power [W]',
                 'value_id': 'PowerPVSumExport',
                 'start_address': 0x0708,
                 'value_type': 'S32BE',
@@ -459,28 +536,28 @@ specs = [
                 'calculate': True,
             },
             {
-                'name': 'PV1 power [0.01 kW]',
+                'name': 'PV1 power [10 W]',
                 'value_id': 'PowerPV1Export',
                 'start_address': 0x087C,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'PV2 power [0.01 kW]',
+                'name': 'PV2 power [10 W]',
                 'value_id': 'PowerPV2Export',
                 'start_address': 0x087D,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'PV3 power [0.01 kW]',
+                'name': 'PV3 power [10 W]',
                 'value_id': 'PowerPV3Export',
                 'start_address': 0x087E,
                 'value_type': 'S16',
                 'scale_factor': 10.0,
             },
             {
-                'name': 'PV4 power [0.01 kW]',
+                'name': 'PV4 power [10 W]',
                 'value_id': 'PowerPV4Export',
                 'start_address': 0x087F,
                 'value_type': 'S16',

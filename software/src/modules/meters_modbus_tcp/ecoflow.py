@@ -1,0 +1,495 @@
+def offset_to_address(offset):
+    return 40001 + offset
+
+
+display_names = [
+    ('Ecoflow Powerocean', {
+        'en': 'EcoFlow PowerOcean [Plus] / OCEAN 2',
+        'de': 'EcoFlow PowerOcean [Plus] / OCEAN 2',
+    }),
+    ('Ecoflow Stream 5000', {
+        'en': 'EcoFlow STREAM [AC] 5000',
+        'de': 'EcoFlow STREAM [AC] 5000',
+    }),
+]
+
+table_prototypes = [
+    ('Ecoflow Powerocean', ['device_address', 'virtual_meter']),
+    ('Ecoflow Stream 5000', ['device_address', 'virtual_meter']),
+]
+
+default_device_addresses = [
+    ('Ecoflow Powerocean', 1),
+    ('Ecoflow Stream 5000', 1),
+]
+
+specs = [
+    {
+        'name': 'Ecoflow Powerocean',
+        'table_id': 'Ecoflow Powerocean',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
+        'fixed_location': 'Inverter',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'Inverter output power [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': offset_to_address(0x0225),
+                'value_type': 'S32LE',
+            },
+            {
+                'name': 'Inverter phase A voltage [V]',
+                'value_id': 'VoltageL1N',
+                'start_address': offset_to_address(0x0243),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter phase B voltage [V]',
+                'value_id': 'VoltageL2N',
+                'start_address': offset_to_address(0x0245),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter phase C voltage [V]',
+                'value_id': 'VoltageL3N',
+                'start_address': offset_to_address(0x0247),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter phase A current [A]',
+                'value_id': 'CurrentL1ImExSum',
+                'start_address': offset_to_address(0x0249),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter phase B current [A]',
+                'value_id': 'CurrentL2ImExSum',
+                'start_address': offset_to_address(0x024B),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter phase C current [A]',
+                'value_id': 'CurrentL3ImExSum',
+                'start_address': offset_to_address(0x024D),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter temperature [°C]',
+                'value_id': 'Temperature',
+                'start_address': offset_to_address(0x024F),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter frequency [Hz]',
+                'value_id': 'FrequencyLAvg',
+                'start_address': offset_to_address(0x0251),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter charge energy total [kWh]',
+                'value_id': 'EnergyActiveLSumImport',
+                'start_address': offset_to_address(0x0890),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Inverter discharge energy total [kWh]',
+                'value_id': 'EnergyActiveLSumExport',
+                'start_address': offset_to_address(0x08A0),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Powerocean Grid',
+        'table_id': 'Ecoflow Powerocean',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
+        'fixed_location': 'Grid',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System grid power [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': offset_to_address(0x0208),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid phase A current [A]',
+                'value_id': 'CurrentL1ImExSum',
+                'start_address': offset_to_address(0x022E),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid phase B current [A]',
+                'value_id': 'CurrentL2ImExSum',
+                'start_address': offset_to_address(0x0230),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid phase C current [A]',
+                'value_id': 'CurrentL3ImExSum',
+                'start_address': offset_to_address(0x0232),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase A voltage [V]',
+                'value_id': 'VoltageL1N',
+                'start_address': offset_to_address(0x0234),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase B voltage [V]',
+                'value_id': 'VoltageL2N',
+                'start_address': offset_to_address(0x0236),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase C voltage [V]',
+                'value_id': 'VoltageL3N',
+                'start_address': offset_to_address(0x0238),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid import energy total [kWh]',
+                'value_id': 'EnergyActiveLSumImport',
+                'start_address': offset_to_address(0x0870),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid export energy total [kWh]',
+                'value_id': 'EnergyActiveLSumExport',
+                'start_address': offset_to_address(0x0880),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Powerocean Battery',
+        'table_id': 'Ecoflow Powerocean',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
+        'fixed_location': 'Battery',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System battery power [W]',
+                'value_id': 'PowerDCChaDisDiff',
+                'start_address': offset_to_address(0x020C),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'System SOC [%]',
+                'value_id': 'StateOfCharge',
+                'start_address': offset_to_address(0x020E),
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Battery full capacity [0.001 kWh]',
+                'value_id': 'Capacity',
+                'start_address': offset_to_address(0x0227),
+                'value_type': 'U32LE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Battery voltage [V]',
+                'value_id': 'VoltageDC',
+                'start_address': offset_to_address(0x023D),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Battery current [A]',
+                'value_id': 'CurrentDCChaDisDiff',
+                'start_address': offset_to_address(0x023F),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Battery temperature [°C]',
+                'value_id': 'Temperature',
+                'start_address': offset_to_address(0x0241),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Battery charge energy total [kWh]',
+                'value_id': 'EnergyDCCharge',
+                'start_address': offset_to_address(0x08B0),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Battery discharge energy total [kWh]',
+                'value_id': 'EnergyDCDischarge',
+                'start_address': offset_to_address(0x08C0),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Powerocean Load',
+        'table_id': 'Ecoflow Powerocean',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
+        'fixed_location': 'Load',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System consumption power [W]',
+                'value_id': 'PowerActiveLSumImport',
+                'start_address': offset_to_address(0x0206),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'System consumption power signed [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': offset_to_address(0x0206),
+                'value_type': 'F32LE',
+                'duplicate': True,
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Powerocean PV',
+        'table_id': 'Ecoflow Powerocean',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
+        'fixed_location': 'PV',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System PV power [W]',
+                'value_id': 'PowerPVSumExport',
+                'start_address': offset_to_address(0x020A),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV1 voltage [V]',
+                'value_id': 'VoltagePV1',
+                'start_address': offset_to_address(0x0253),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV2 voltage [V]',
+                'value_id': 'VoltagePV2',
+                'start_address': offset_to_address(0x0255),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV3 voltage [V]',
+                'value_id': 'VoltagePV3',
+                'start_address': offset_to_address(0x0257),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV1 current [A]',
+                'value_id': 'CurrentPV1Export',
+                'start_address': offset_to_address(0x0259),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV2 current [A]',
+                'value_id': 'CurrentPV2Export',
+                'start_address': offset_to_address(0x025B),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV3 current [A]',
+                'value_id': 'CurrentPV3Export',
+                'start_address': offset_to_address(0x025D),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Average PV voltage [V]',
+                'value_id': 'VoltagePVAvg',
+                'calculate': True,
+            },
+            {
+                'name': 'Total PV current [A]',
+                'value_id': 'CurrentPVSumExport',
+                'calculate': True,
+            },
+            {
+                'name': 'Solar energy total [kWh]',
+                'value_id': 'EnergyPVSumExport',
+                'start_address': offset_to_address(0x08D0),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Stream 5000',
+        'table_id': 'Ecoflow Stream 5000',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
+        'fixed_location': 'Inverter',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'Inverter frequency [Hz]',
+                'value_id': 'FrequencyLAvg',
+                'start_address': offset_to_address(0x0251),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Stream 5000 Grid',
+        'table_id': 'Ecoflow Stream 5000',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
+        'fixed_location': 'Grid',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System grid power [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': offset_to_address(0x0208),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid import energy total [kWh]',
+                'value_id': 'EnergyActiveLSumImport',
+                'start_address': offset_to_address(0x0870),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Grid export energy total [kWh]',
+                'value_id': 'EnergyActiveLSumExport',
+                'start_address': offset_to_address(0x0880),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase A active power [W]',
+                'value_id': 'PowerActiveL1ImExDiff',
+                'start_address': offset_to_address(0x1300),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase B active power [W]',
+                'value_id': 'PowerActiveL2ImExDiff',
+                'start_address': offset_to_address(0x1302),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase C active power [W]',
+                'value_id': 'PowerActiveL3ImExDiff',
+                'start_address': offset_to_address(0x1304),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Stream 5000 Battery',
+        'table_id': 'Ecoflow Stream 5000',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
+        'fixed_location': 'Battery',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System battery power [W]',
+                'value_id': 'PowerDCChaDisDiff',
+                'start_address': offset_to_address(0x020C),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'System SOC [%]',
+                'value_id': 'StateOfCharge',
+                'start_address': offset_to_address(0x020E),
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Battery full capacity [0.001 kWh]',
+                'value_id': 'Capacity',
+                'start_address': offset_to_address(0x0227),
+                'value_type': 'U32LE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Battery charge energy total [kWh]',
+                'value_id': 'EnergyDCCharge',
+                'start_address': offset_to_address(0x08B0),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Battery discharge energy total [kWh]',
+                'value_id': 'EnergyDCDischarge',
+                'start_address': offset_to_address(0x08C0),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Stream 5000 Load',
+        'table_id': 'Ecoflow Stream 5000',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
+        'fixed_location': 'Load',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System consumption power [W]',
+                'value_id': 'PowerActiveLSumImport',
+                'start_address': offset_to_address(0x0206),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'System consumption power signed [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': offset_to_address(0x0206),
+                'value_type': 'F32LE',
+                'duplicate': True,
+            },
+            {
+                'name': 'Home consumption total [kWh]',
+                'value_id': 'EnergyActiveLSumImport',
+                'start_address': offset_to_address(0x1200),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+    {
+        'name': 'Ecoflow Stream 5000 PV',
+        'table_id': 'Ecoflow Stream 5000',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
+        'fixed_location': 'PV',
+        'register_type': 'HoldingRegister',
+        'values': [
+            {
+                'name': 'System PV power [W]',
+                'value_id': 'PowerPVSumExport',
+                'start_address': offset_to_address(0x020A),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'Solar energy total [kWh]',
+                'value_id': 'EnergyPVSumExport',
+                'start_address': offset_to_address(0x08D0),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV1 power [W]',
+                'value_id': 'PowerPV1Export',
+                'start_address': offset_to_address(0x2104),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV2 power [W]',
+                'value_id': 'PowerPV2Export',
+                'start_address': offset_to_address(0x2106),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV3 power [W]',
+                'value_id': 'PowerPV3Export',
+                'start_address': offset_to_address(0x2108),
+                'value_type': 'F32LE',
+            },
+            {
+                'name': 'PV4 power [W]',
+                'value_id': 'PowerPV4Export',
+                'start_address': offset_to_address(0x210A),
+                'value_type': 'F32LE',
+            },
+        ],
+    },
+]

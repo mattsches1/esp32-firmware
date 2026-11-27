@@ -40,6 +40,7 @@
 #include "bindings/hal_common.h"
 
 #include "tools/freertos.h"
+#include "tools/malloc.h"
 #include "tools/string_builder.h"
 
 #include "gcc_warnings.h"
@@ -108,7 +109,7 @@ bool QCA700x::spi_init()
         return false;
     }
 
-    dma_scratch = static_cast<uint8_t *>(heap_caps_malloc(QCA700X_DMA_SCRATCH_SIZE + 4, MALLOC_CAP_DMA));
+    dma_scratch = static_cast<uint8_t *>(malloc_to(QCA700X_DMA_SCRATCH_SIZE + 4, DMA_CAPABLE));
     if (dma_scratch == nullptr) {
         iso15118.trace("QCA700x: Failed to allocate DMA scratch buffer");
         spi_bus_remove_device(spi_dev);
@@ -420,6 +421,10 @@ void QCA700x::write_burst(const uint8_t *data, const uint16_t length)
         return;
     }
 
+    if (!modem_detected) {
+        return;
+    }
+
     constexpr uint16_t max_payload = QCA700X_DMA_SCRATCH_SIZE - QCA700X_SEND_HEADER_SIZE - QCA700X_SEND_FOOTER_SIZE;
     if (length > max_payload) {
         iso15118.trace("QCA700x: write_burst frame too long: %u > %u", length, max_payload);
@@ -437,7 +442,7 @@ void QCA700x::write_burst(const uint8_t *data, const uint16_t length)
     // buffer, so everything goes out in a single transaction with CS
     // continuously asserted, as the QCA700x requires. The buffer is freed
     // by finish_burst_write() once the frame was sent.
-    uint8_t *buffer = static_cast<uint8_t *>(heap_caps_malloc(total_length, MALLOC_CAP_DMA));
+    uint8_t *buffer = static_cast<uint8_t *>(malloc_to(total_length, DMA_CAPABLE));
     if (buffer == nullptr) {
         iso15118.trace("QCA700x: Failed to allocate TX frame of %u bytes", total_length);
         return;
@@ -711,6 +716,29 @@ void QCA700x::link_down()
 
     if (esp_netif_is_netif_up(netif)) {
         esp_netif_action_stop(netif, nullptr, 0, nullptr);
+    }
+}
+
+// Called when the modem is held in hardware reset. Stops the netif, so that
+// lwIP stops sending (router solicitations, MLD reports, ...) into a modem
+// that can't take them, and drops all frames that are still queued.
+void QCA700x::disable()
+{
+    modem_detected = false;
+
+    if (netif != nullptr && esp_netif_is_netif_up(netif)) {
+        esp_netif_action_stop(netif, nullptr, 0, nullptr);
+    }
+
+    finish_burst_write(true);
+
+    while (tx_queue_count > 0) {
+        TxFrame *frame = &tx_queue[tx_queue_head];
+        free(frame->buffer);
+        frame->buffer = nullptr;
+        frame->total_length = 0;
+        tx_queue_head = (tx_queue_head + 1) % QCA700X_TX_QUEUE_LENGTH;
+        tx_queue_count--;
     }
 }
 

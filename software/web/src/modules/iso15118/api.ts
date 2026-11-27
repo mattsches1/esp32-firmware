@@ -1,5 +1,7 @@
 //#include "../../options.inc"
 
+import { ModemUpdateState } from "./generated/modem_update_state.enum";
+
 export interface config {
     autocharge: boolean;
     read_soc: boolean;
@@ -15,6 +17,8 @@ export interface config_experimental {
     nonegotiation_after_soc: boolean;
     ignore_soc_compatibility: boolean;
     prefer_din: boolean;
+    shutdown_omit_schedule: boolean;
+    shutdown_nonzero_pmax: boolean;
 }
 //#endif
 
@@ -74,4 +78,17 @@ export interface state_iso20 {
     soc: number;
     active_power: number;
     energy_capacity: number;
+}
+
+export interface modem_firmware {
+    available: boolean;
+    embedded_version: string;
+    modem_version: string;
+    state: ModemUpdateState;
+    progress: number; // [0..100]
+    error: string;
+}
+
+export interface modem_firmware_update {
+    force: boolean;
 }

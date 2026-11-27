@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Growatt Hybrid Inverter',
-        'virtual_meter': ('Growatt Hybrid Inverter', 'Inverter'),
+        'table_id': 'Growatt Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
         'values': [
@@ -57,10 +59,10 @@ specs = [
             },
             {
                 'name': 'Pac1: Three/single phase grid output power [0.1 VA]',  # FIXME: really VA? or W?
-                'value_id': 'PowerApparentL1ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL1ImExSum',
                 'start_address': 3028,
                 'value_type': 'U32BE',
-                'scale_factor': 0.1,
+                'scale_factor': 0.1,  # FIXME: sign?
             },
             {
                 'name': 'Vac2: Three phase grid voltage [0.1 V]',
@@ -78,10 +80,10 @@ specs = [
             },
             {
                 'name': 'Pac2: Three phase grid output power [0.1 VA]',  # FIXME: really VA? or W?
-                'value_id': 'PowerApparentL2ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL2ImExSum',
                 'start_address': 3032,
                 'value_type': 'U32BE',
-                'scale_factor': 0.1,
+                'scale_factor': 0.1,  # FIXME: sign?
             },
             {
                 'name': 'Vac3: Three phase grid voltage [0.1 V]',
@@ -99,27 +101,27 @@ specs = [
             },
             {
                 'name': 'Pac3: Three phase grid output power [0.1 VA]',  # FIXME: really VA? or W?
-                'value_id': 'PowerApparentL3ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL3ImExSum',
                 'start_address': 3036,
                 'value_type': 'U32BE',
-                'scale_factor': 0.1,
+                'scale_factor': 0.1,  # FIXME: sign?
             },
             {
-                'name': 'Vac_RS: Three phase grid voltage [0.1 V]',
+                'name': 'Vac RS: Three phase grid voltage [0.1 V]',
                 'value_id': 'VoltageL1L2',
                 'start_address': 3038,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Vac_ST: Three phase grid voltage [0.1 V]',
+                'name': 'Vac ST: Three phase grid voltage [0.1 V]',
                 'value_id': 'VoltageL2L3',
                 'start_address': 3039,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Vac_TR: Three phase grid voltage [0.1 V]',
+                'name': 'Vac TR: Three phase grid voltage [0.1 V]',
                 'value_id': 'VoltageL3L1',
                 'start_address': 3040,
                 'value_type': 'U16',
@@ -140,7 +142,7 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
-                'name': 'IPF [0..20000]',
+                'name': 'IPF [0.0001]',
                 'value_id': 'PowerFactorLSumDirectional',
                 'start_address': 3100,
                 'value_type': 'U16',
@@ -151,7 +153,9 @@ specs = [
     },
     {
         'name': 'Growatt Hybrid Inverter Grid',
-        'virtual_meter': ('Growatt Hybrid Inverter', 'Grid'),
+        'table_id': 'Growatt Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'InputRegister',
         'values': [
@@ -175,14 +179,21 @@ specs = [
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
-                'name': 'Etouser_total: Total energy to user [0.1 kWh]',
+                'name': 'Etouser total: Total energy to user [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumImport',
                 'start_address': 3069,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Etogrid_total: Total energy to grid [0.1 kWh]',
+                'name': 'Etogrid today: Today energy to grid [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3071,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Etogrid total: Total energy to grid [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 3073,
                 'value_type': 'U32BE',
@@ -199,19 +210,28 @@ specs = [
     },
     {
         'name': 'Growatt Hybrid Inverter Battery',
-        'virtual_meter': ('Growatt Hybrid Inverter', 'Battery'),
+        'table_id': 'Growatt Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
             {
-                'name': 'Edischr_total: Total discharge energy [0.1 kWh]',
+                'name': 'Edischr total: Total discharge energy [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 3127,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Echr_total: Charge energy total [0.1 kWh]',
+                'name': 'Echr today: Today charge energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3129,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Echr total: Charge energy total [0.1 kWh]',
                 'value_id': 'EnergyDCCharge',
                 'start_address': 3131,
                 'value_type': 'U32BE',
@@ -229,6 +249,7 @@ specs = [
                 'value_id': 'VALUE_ID_META',
                 'start_address': 3170,
                 'value_type': 'S16',
+                'drop_sign': True,  # battery current might be signed, but we drop it and copy the sign from the battery power
                 'scale_factor': 0.1,
             },
             {
@@ -238,9 +259,44 @@ specs = [
                 'value_type': 'U16',
             },
             {
+                'name': 'Vbus1: Total BUS voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3172,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Vbus2: On the BUS voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3173,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Ibb: Buck-Boost current [0.1 A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3174,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Illc: LLC current [0.1 A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3175,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'TempA: Temperture A [0.1 °C]',
                 'value_id': 'Temperature',
                 'start_address': 3176,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'TempB: Temperture B [0.1 °C]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3177,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
             },
@@ -272,7 +328,9 @@ specs = [
     },
     {
         'name': 'Growatt Hybrid Inverter Load',
-        'virtual_meter': ('Growatt Hybrid Inverter', 'Load'),
+        'table_id': 'Growatt Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'InputRegister',
         'values': [
@@ -289,7 +347,7 @@ specs = [
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
-                'name': 'Eload_total: Total energy of user load [0.1 kWh]',
+                'name': 'Eload total: Total energy of user load [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumImport',
                 'start_address': 3077,
                 'value_type': 'U32BE',
@@ -299,7 +357,9 @@ specs = [
     },
     {
         'name': 'Growatt Hybrid Inverter PV',
-        'virtual_meter': ('Growatt Hybrid Inverter', 'PV'),
+        'table_id': 'Growatt Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'InputRegister',
         'values': [
@@ -405,35 +465,56 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Epv_total: PV energy total [0.1 kWh]',
+                'name': 'Epv total: PV energy total [0.1 kWh]',
                 'value_id': 'EnergyPVSumExport',
                 'start_address': 3053,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Epv1_total: PV1 energy total [0.1 kWh]',
+                'name': 'Epv1 today: PV1 energy today [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3055,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Epv1 total: PV1 energy total [0.1 kWh]',
                 'value_id': 'EnergyPV1Export',
                 'start_address': 3057,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Epv2_total: PV2 energy total [0.1 kWh]',
+                'name': 'Epv2 today: PV2 energy today [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3059,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Epv2 total: PV2 energy total [0.1 kWh]',
                 'value_id': 'EnergyPV2Export',
                 'start_address': 3061,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Epv3_total: PV3 energy total [0.1 kWh]',
+                'name': 'Epv3 today: PV3 energy today [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 3063,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Epv3 total: PV3 energy total [0.1 kWh]',
                 'value_id': 'EnergyPV3Export',
                 'start_address': 3065,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Epv4_total: PV4 energy total [0.1 kWh]',
+                'name': 'Epv4 total: PV4 energy total [0.1 kWh]',
                 'value_id': 'EnergyPV4Export',
                 'start_address': 3081,
                 'value_type': 'U32BE',

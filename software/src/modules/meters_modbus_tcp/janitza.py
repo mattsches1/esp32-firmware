@@ -1,21 +1,23 @@
 display_names = [
-    ('Janitza', {
+    ('Janitza UMG', {
         'en': 'Janitza (UMG series)',
         'de': 'Janitza (UMG-Serie)',
     }),
 ]
 
 table_prototypes = [
-    ('Janitza', ['device_address']),
+    ('Janitza UMG', ['device_address']),
 ]
 
 default_device_addresses = [
-    ('Janitza', 1),
+    ('Janitza UMG', 1),
 ]
 
 specs = [
     {
-        'name': 'Janitza',
+        'name': 'Janitza UMG',
+        'table_id': 'Janitza UMG',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -81,27 +83,31 @@ specs = [
             },
             {
                 'name': 'Real power L1 [W]',
-                'value_id': 'PowerActiveL1ImExDiff',  # FIXME: sign?
+                'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 19020,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Real power L2 [W]',
-                'value_id': 'PowerActiveL2ImExDiff',  # FIXME: sign?
+                'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 19022,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Real power L3 [W]',
-                'value_id': 'PowerActiveL3ImExDiff',  # FIXME: sign?
+                'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 19024,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Real power L1+L2+L3 [W]',
-                'value_id': 'PowerActiveLSumImExDiff',  # FIXME: sign?
+                'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 19026,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Apparent power L1 [VA]',
@@ -129,27 +135,31 @@ specs = [
             },
             {
                 'name': 'Reactive power L1 [var]',
-                'value_id': 'PowerReactiveL1IndCapDiff',  # FIXME: sign?
+                'value_id': 'PowerReactiveL1IndCapDiff',
                 'start_address': 19036,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Reactive power L2 [var]',
-                'value_id': 'PowerReactiveL2IndCapDiff',  # FIXME: sign?
+                'value_id': 'PowerReactiveL2IndCapDiff',
                 'start_address': 19038,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Reactive power L3 [var]',
-                'value_id': 'PowerReactiveL3IndCapDiff',  # FIXME: sign?
+                'value_id': 'PowerReactiveL3IndCapDiff',
                 'start_address': 19040,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Reactive power L1+L2+L3 [var]',
-                'value_id': 'PowerReactiveLSumIndCapDiff',  # FIXME: sign?
+                'value_id': 'PowerReactiveLSumIndCapDiff',
                 'start_address': 19042,
                 'value_type': 'F32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Power factor L1',
@@ -176,196 +186,202 @@ specs = [
                 'value_type': 'F32BE',
             },
             {
-                'name': 'Real energy L1 [Wh]',
+                'name': 'Rotation field',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 19052,
+                'value_type': 'F32BE',
+            },
+            {
+                'name': 'Real energy L1 [0.001 kWh]',
                 'value_id': 'EnergyActiveL1ImExDiff',
                 'start_address': 19054,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L2 [Wh]',
+                'name': 'Real energy L2 [0.001 kWh]',
                 'value_id': 'EnergyActiveL2ImExDiff',
                 'start_address': 19056,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L3 [Wh]',
+                'name': 'Real energy L3 [0.001 kWh]',
                 'value_id': 'EnergyActiveL3ImExDiff',
                 'start_address': 19058,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L1+L2+L3 [Wh]',
+                'name': 'Real energy L1+L2+L3 [0.001 kWh]',
                 'value_id': 'EnergyActiveLSumImExDiff',
                 'start_address': 19060,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L1, consumed [Wh]',
+                'name': 'Real energy L1, consumed [0.001 kWh]',
                 'value_id': 'EnergyActiveL1Import',
                 'start_address': 19062,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L2, consumed [Wh]',
+                'name': 'Real energy L2, consumed [0.001 kWh]',
                 'value_id': 'EnergyActiveL2Import',
                 'start_address': 19064,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L3, consumed [Wh]',
+                'name': 'Real energy L3, consumed [0.001 kWh]',
                 'value_id': 'EnergyActiveL3Import',
                 'start_address': 19066,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L1+L2+L3, consumed [Wh]',
+                'name': 'Real energy L1+L2+L3, consumed [0.001 kWh]',
                 'value_id': 'EnergyActiveLSumImport',
                 'start_address': 19068,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L1, delivered [Wh]',
+                'name': 'Real energy L1, delivered [0.001 kWh]',
                 'value_id': 'EnergyActiveL1Export',
                 'start_address': 19070,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L2, delivered [Wh]',
+                'name': 'Real energy L2, delivered [0.001 kWh]',
                 'value_id': 'EnergyActiveL2Export',
                 'start_address': 19072,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L3, delivered [Wh]',
+                'name': 'Real energy L3, delivered [0.001 kWh]',
                 'value_id': 'EnergyActiveL3Export',
                 'start_address': 19074,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Real energy L1+L2+L3, delivered [Wh]',
+                'name': 'Real energy L1+L2+L3, delivered [0.001 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 19076,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Apparent energy L1 [VAh]',
+                'name': 'Apparent energy L1 [0.001 kVAh]',
                 'value_id': 'EnergyApparentL1ImExSum',
                 'start_address': 19078,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Apparent energy L2 [VAh]',
+                'name': 'Apparent energy L2 [0.001 kVAh]',
                 'value_id': 'EnergyApparentL2ImExSum',
                 'start_address': 19080,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Apparent energy L3 [VAh]',
+                'name': 'Apparent energy L3 [0.001 kVAh]',
                 'value_id': 'EnergyApparentL3ImExSum',
                 'start_address': 19082,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Apparent energy L1+L2+L3 [VAh]',
+                'name': 'Apparent energy L1+L2+L3 [0.001 kVAh]',
                 'value_id': 'EnergyApparentLSumImExSum',
                 'start_address': 19084,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1 [varh]',
+                'name': 'Reactive energy L1 [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL1IndCapDiff',
                 'start_address': 19086,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L2 [varh]',
+                'name': 'Reactive energy L2 [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL2IndCapDiff',
                 'start_address': 19088,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L3 [varh]',
+                'name': 'Reactive energy L3 [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL3IndCapDiff',
                 'start_address': 19090,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1+L2+L3 [varh]',
+                'name': 'Reactive energy L1+L2+L3 [0.001 kvarh]',
                 'value_id': 'EnergyReactiveLSumIndCapDiff',
                 'start_address': 19092,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1, inductive [varh]',
+                'name': 'Reactive energy L1, inductive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL1Inductive',
                 'start_address': 19094,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L2, inductive [varh]',
+                'name': 'Reactive energy L2, inductive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL2Inductive',
                 'start_address': 19096,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L3, inductive [varh]',
+                'name': 'Reactive energy L3, inductive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL3Inductive',
                 'start_address': 19098,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1+L2+L3, inductive [varh]',
+                'name': 'Reactive energy L1+L2+L3, inductive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveLSumInductive',
                 'start_address': 19100,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1, capacitive [varh]',
+                'name': 'Reactive energy L1, capacitive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL1Capacitive',
                 'start_address': 19102,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L2, capacitive [varh]',
+                'name': 'Reactive energy L2, capacitive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL2Capacitive',
                 'start_address': 19104,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L3, capacitive [varh]',
+                'name': 'Reactive energy L3, capacitive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveL3Capacitive',
                 'start_address': 19106,
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
             },
             {
-                'name': 'Reactive energy L1+L2+L3, capacitive [varh]',
+                'name': 'Reactive energy L1+L2+L3, capacitive [0.001 kvarh]',
                 'value_id': 'EnergyReactiveLSumCapacitive',
                 'start_address': 19108,
                 'value_type': 'F32BE',

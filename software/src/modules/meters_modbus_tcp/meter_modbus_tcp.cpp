@@ -30,37 +30,9 @@
 #include "generated/meter_modbus_tcp_specs.h"
 #include "tools/float.h"
 #include "tools/sun_spec.h"
+#include "tools/hexdump.h"
 
 #include "gcc_warnings.h"
-
-// 1P2L, 3P4L and 3P3L use the same addresses, but different amounts of phase voltage registers
-namespace SungrowHybridInverterAddress = SungrowHybridInverter1P2LAddress;
-
-// 1P2L, 3P4L and 3P3L use the same addresses, but different amounts of phase voltage registers
-namespace SungrowStringInverterAddress = SungrowStringInverter1P2LAddress;
-
-// LowVoltage and HighVoltage use the same addresses, but different scale factors
-namespace DeyeHybridInverterPVAddress = DeyeHybridInverterLowVoltagePVAddress;
-
-// AtL1, AtL2 and AtL3 use the same addresses, but different value IDs
-namespace CarloGavazziEM100AndET100Address = CarloGavazziEM100AndET100AtL1Address;
-
-// AsL1, AsL2 and AsL3 use the same addresses, but different value IDs
-namespace ShellyEMMonophaseChannel1Address = ShellyEMMonophaseChannel1AsL1Address;
-
-// AsL1, AsL2 and AsL3 use the same addresses, but different value IDs
-namespace ShellyEMMonophaseChannel2Address = ShellyEMMonophaseChannel2AsL1Address;
-
-// AsL1, AsL2 and AsL3 use the same addresses, but different value IDs
-namespace ShellyEMMonophaseChannel3Address = ShellyEMMonophaseChannel3AsL1Address;
-
-// AtL1, AtL2 and AtL3 use the same addresses, but different value IDs
-namespace CarloGavazziEM510Address = CarloGavazziEM510AtL1Address;
-
-// InputPower uses the same address in all HuaweiSUN2000PV*Address
-namespace HuaweiSUN2000PVAddress = HuaweiSUN2000PVNoStringsAddress;
-
-//#define DEBUG_VALUES_TO_TRACE_LOG
 
 #define NUMBER_TO_ADDRESS(number) ((number) - 1u)
 
@@ -104,16 +76,16 @@ void MeterModbusTCP::setup(Config *ephemeral_config)
             uint32_t *custom_index = new uint32_t[registers_count];
 
             for (size_t i = 0; i < registers_count; ++i) {
-                MeterValueID value_id = registers->get(i)->get("id")->asEnum<MeterValueID>();
+                const Config *register_ = static_cast<const Config *>(registers->get(i));
 
-                custom_specs[i].register_type = registers->get(i)->get("rtype")->asEnum<ModbusRegisterType>();
-                custom_specs[i].start_address = registers->get(i)->get("addr")->asUint();
-                custom_specs[i].value_type = registers->get(i)->get("vtype")->asEnum<ModbusValueType>();
+                custom_specs[i].start_address = register_->get("addr")->asUint();
+                custom_specs[i].register_type = register_->get("rtype")->asEnum<ModbusRegisterType>();
+                custom_specs[i].value_type = register_->get("vtype")->asEnum<ModbusValueType>();
                 custom_specs[i].drop_sign = false; // FIXME: expose in API?
-                custom_specs[i].offset = registers->get(i)->get("off")->asFloat();
-                custom_specs[i].scale_factor = registers->get(i)->get("scale")->asFloat();
+                custom_specs[i].offset = register_->get("off")->asFloat();
+                custom_specs[i].scale_factor = register_->get("scale")->asFloat();
 
-                custom_ids[i] = value_id;
+                custom_ids[i] = register_->get("id")->asEnum<MeterValueID>();
 
                 custom_index[i] = i;
             }
@@ -188,15 +160,13 @@ void MeterModbusTCP::connect_callback(TFGenericTCPClientConnectResult result, TF
 {
     GenericModbusTCPClient::connect_callback(result, share_level);
 
-    trace("m%lu t%u c%d sl%d", slot, static_cast<uint8_t>(table_id), static_cast<int>(result), static_cast<int>(share_level));
+    trace("m%lu c%d sl%d", slot, static_cast<int>(result), static_cast<int>(share_level));
 
     if (result != TFGenericTCPClientConnectResult::Connected) {
         return;
     }
 
-    generic_read_request.data[0] = register_buffer;
-    generic_read_request.data[1] = nullptr;
-    generic_read_request.read_twice = false;
+    generic_read_request.data = register_buffer;
     generic_read_request.done_callback = [this]{ read_done(); };
 
     read_index = 0;
@@ -205,18 +175,14 @@ void MeterModbusTCP::connect_callback(TFGenericTCPClientConnectResult result, TF
 
 void MeterModbusTCP::disconnect_callback(TFGenericTCPClientDisconnectReason reason, TFGenericTCPClientPoolShareLevel share_level)
 {
-    trace("m%lu t%u d%d sl%d", slot, static_cast<uint8_t>(table_id), static_cast<int>(reason), static_cast<int>(share_level));
+    trace("m%lu d%d sl%d", slot, static_cast<int>(reason), static_cast<int>(share_level));
 
     read_allowed = false;
 }
 
 void MeterModbusTCP::read_next()
 {
-    while (
-#ifndef DEBUG_VALUES_TO_TRACE_LOG
-        table->index[read_index] == VALUE_INDEX_DEBUG ||
-#endif
-        table->specs[read_index].start_address == START_ADDRESS_VIRTUAL) {
+    while (table->specs[read_index].start_address >= START_ADDRESS_VIRTUAL_BASE) {
         read_index = (read_index + 1) % table->specs_length;
 
         if (read_index == 0) {
@@ -231,11 +197,22 @@ void MeterModbusTCP::read_next()
     generic_read_request.register_count = MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[read_index].value_type);
 
     for (size_t i = read_index + 1; i < table->specs_length; ++i) {
-        if (generic_read_request.register_type == table->specs[i].register_type
-         && generic_read_request.start_address + generic_read_request.register_count == table->specs[i].start_address
-         && generic_read_request.register_count + MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[i].value_type) <= max_register_count) {
-            generic_read_request.register_count += MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[i].value_type);
+        if (table->specs[i].start_address >= START_ADDRESS_VIRTUAL_BASE) {
             continue;
+        }
+
+        if (table->specs[i].register_type == generic_read_request.register_type
+         && table->specs[i].start_address >= generic_read_request.start_address
+         && table->specs[i].start_address <= generic_read_request.start_address + generic_read_request.register_count) {
+            size_t register_count = table->specs[i].start_address + MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[i].value_type) - generic_read_request.start_address;
+
+            if (register_count <= max_register_count) {
+                if (register_count > generic_read_request.register_count) {
+                    generic_read_request.register_count = register_count;
+                }
+
+                continue;
+            }
         }
 
         break;
@@ -249,11 +226,8 @@ void MeterModbusTCP::read_done()
     read_allowed = true;
 
     if (generic_read_request.result != TFModbusTCPClientTransactionResult::Success) {
-        trace("m%lu t%u i%zu a%zu:%x c%zu e%lu",
+        trace("m%lu a%zu c%zu e%lu",
               slot,
-              static_cast<uint8_t>(table_id),
-              read_index,
-              generic_read_request.start_address,
               generic_read_request.start_address,
               generic_read_request.register_count,
               static_cast<uint32_t>(generic_read_request.result));
@@ -282,24 +256,38 @@ void MeterModbusTCP::read_done()
         return; // make a little pause after each error or restart
     }
 
-    register_buffer_index = 0;
-    register_start_address = generic_read_request.start_address;
+    trace("m%lu a%zu c%zu",
+          slot,
+          generic_read_request.start_address,
+          generic_read_request.register_count);
+
+    char data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
+    size_t data_buf_used = hexdump(generic_read_request.data, generic_read_request.register_count, data_buf, ARRAY_SIZE(data_buf), HexdumpCase::Lower);
+    data_buf[data_buf_used] = '\n';
+    ++data_buf_used;
+
+    logger.trace_plain(meters_modbus_tcp.trace_buffer_index, data_buf, data_buf_used);
 
     while (true) {
-        if (!parse_next()) {
+        if (!parse()) {
             read_index = 0;
             return; // make a little pause after each restart
         }
+
+        read_index = (read_index + 1) % table->specs_length;
 
         if (read_index == 0) {
             meters.finish_update(slot);
             return; // make a little pause after each round trip
         }
 
-        if (register_buffer_index < generic_read_request.register_count
-         && generic_read_request.register_type == table->specs[read_index].register_type
-         && generic_read_request.start_address + register_buffer_index == table->specs[read_index].start_address
-         && register_buffer_index + MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[read_index].value_type) <= generic_read_request.register_count) {
+        if (table->specs[read_index].start_address >= START_ADDRESS_VIRTUAL_BASE) {
+            continue;
+        }
+
+        if (table->specs[read_index].register_type == generic_read_request.register_type
+         && table->specs[read_index].start_address >= generic_read_request.start_address
+         && table->specs[read_index].start_address + MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(table->specs[read_index].value_type) <= generic_read_request.start_address + generic_read_request.register_count) {
             continue;
         }
 
@@ -311,7 +299,7 @@ void MeterModbusTCP::read_done()
 }
 
 // returns true for continue, returns false for restart
-bool MeterModbusTCP::parse_next()
+bool MeterModbusTCP::parse()
 {
     union {
         uint16_t u;
@@ -332,18 +320,35 @@ bool MeterModbusTCP::parse_next()
         uint16_t r[4];
     } c64;
 
-    float value = NAN;
-    ModbusValueType value_type = table->specs[read_index].value_type;
-    size_t register_count = MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(value_type);
+    const ValueSpec *spec = &table->specs[read_index];
+    size_t register_count = MODBUS_VALUE_TYPE_TO_REGISTER_COUNT(spec->value_type);
     const char *endian = "?";
+    size_t register_buffer_index = 0;
+
+    if (spec->start_address < START_ADDRESS_VIRTUAL_BASE) {
+        register_buffer_index = spec->start_address - generic_read_request.start_address;
+    }
+
+    if (table->index[read_index] == VALUE_INDEX_GAP_FILLER) {
+        trace("m%lu i%zu a%zu o%zu gf",
+              slot,
+              read_index,
+              spec->start_address,
+              register_buffer_index);
+
+        return true;
+    }
 
     switch (register_count) {
+    case 0:
+        break;
+
     case 1:
         c16.r = register_buffer[register_buffer_index];
         break;
 
     case 2:
-        if (MODBUS_VALUE_TYPE_TO_REGISTER_ORDER_LE(value_type)) {
+        if (MODBUS_VALUE_TYPE_TO_REGISTER_ORDER_LE(spec->value_type)) {
             endian = "le";
             c32.r[0] = register_buffer[register_buffer_index + 0];
             c32.r[1] = register_buffer[register_buffer_index + 1];
@@ -357,7 +362,7 @@ bool MeterModbusTCP::parse_next()
         break;
 
     case 4:
-        if (MODBUS_VALUE_TYPE_TO_REGISTER_ORDER_LE(value_type)) {
+        if (MODBUS_VALUE_TYPE_TO_REGISTER_ORDER_LE(spec->value_type)) {
             endian = "le";
             c64.r[0] = register_buffer[register_buffer_index + 0];
             c64.r[1] = register_buffer[register_buffer_index + 1];
@@ -378,223 +383,207 @@ bool MeterModbusTCP::parse_next()
         esp_system_abort("Value has unsupported register count");
     }
 
-    switch (value_type) {
+    float value_f32 = NAN;
+    double value_f64 = NAN;
+
+    switch (spec->value_type) {
     case ModbusValueType::None:
-        trace("m%lu t%u i%zu n a%zu:%x",
-              slot,
-              static_cast<uint8_t>(table_id),
-              read_index,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address);
         break;
 
     case ModbusValueType::U16:
-        trace("m%lu t%u i%zu u16 a%zu:%x r%u v%u",
+        trace("m%lu i%zu a%zu o%zu u16 %u",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index],
+              spec->start_address,
+              register_buffer_index,
               c16.u);
 
-        value = static_cast<float>(c16.u);
+        value_f32 = static_cast<float>(c16.u);
         break;
 
     case ModbusValueType::S16:
-        trace("m%lu t%u i%zu s16 a%zu:%x r%u v%d",
+        trace("m%lu i%zu a%zu o%zu s16 %d",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index],
+              spec->start_address,
+              register_buffer_index,
               static_cast<int16_t>(c16.u));
 
-        value = static_cast<float>(static_cast<int16_t>(c16.u));
+        value_f32 = static_cast<float>(static_cast<int16_t>(c16.u));
         break;
 
     case ModbusValueType::U32BE:
     case ModbusValueType::U32LE:
-        trace("m%lu t%u i%zu u32%s a%zu:%x r%u,%u v%lu",
+        trace("m%lu i%zu a%zu o%zu u32%s %lu",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
               c32.u);
 
-        value = static_cast<float>(c32.u);
+        value_f32 = static_cast<float>(c32.u);
         break;
 
     case ModbusValueType::S32BE:
     case ModbusValueType::S32LE:
-        trace("m%lu t%u i%zu s32%s a%zu:%x r%u,%u v%ld",
+        trace("m%lu i%zu a%zu o%zu s32%s %ld",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
               static_cast<int32_t>(c32.u));
 
-        value = static_cast<float>(static_cast<int32_t>(c32.u));
+        value_f32 = static_cast<float>(static_cast<int32_t>(c32.u));
         break;
 
     case ModbusValueType::F32BE:
     case ModbusValueType::F32LE:
-        trace("m%lu t%u i%zu f32%s a%zu:%x r%u,%u v%f",
+        trace("m%lu i%zu a%zu o%zu f32%s %f",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
               static_cast<double>(c32.f));
 
         if (!table->f32_negative_max_as_nan || !is_exactly_equal(c32.f, -FLT_MAX)) {
-            value = c32.f;
+            value_f32 = c32.f;
         }
 
         break;
 
     case ModbusValueType::U64BE:
     case ModbusValueType::U64LE:
-        trace("m%lu t%u i%zu u64%s a%zu:%x r%u,%u,%u,%u v%llu",
+        trace("m%lu i%zu a%zu o%zu u64%s %llu",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
-              register_buffer[register_buffer_index + 2],
-              register_buffer[register_buffer_index + 3],
               c64.u);
 
-        value = static_cast<float>(c64.u);
+        value_f64 = static_cast<double>(c64.u);
         break;
 
     case ModbusValueType::S64BE:
     case ModbusValueType::S64LE:
-        trace("m%lu t%u i%zu s64%s a%zu:%x r%u,%u,%u,%u v%lld",
+        trace("m%lu i%zu a%zu o%zu s64%s %lld",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
-              register_buffer[register_buffer_index + 2],
-              register_buffer[register_buffer_index + 3],
               static_cast<int64_t>(c64.u));
 
-        value = static_cast<float>(static_cast<int64_t>(c64.u));
+        value_f64 = static_cast<double>(static_cast<int64_t>(c64.u));
         break;
 
     case ModbusValueType::F64BE:
     case ModbusValueType::F64LE:
-        trace("m%lu t%u i%zu f64%s a%zu:%x r%u,%u,%u,%u v%f",
+        trace("m%lu i%zu a%zu o%zu f64%s %f",
               slot,
-              static_cast<uint8_t>(table_id),
               read_index,
+              spec->start_address,
+              register_buffer_index,
               endian,
-              table->specs[read_index].start_address,
-              table->specs[read_index].start_address,
-              register_buffer[register_buffer_index + 0],
-              register_buffer[register_buffer_index + 1],
-              register_buffer[register_buffer_index + 2],
-              register_buffer[register_buffer_index + 3],
               c64.f);
 
-        value = static_cast<float>(c64.f);
+        value_f64 = c64.f;
         break;
 
     default:
         esp_system_abort("Value has unsupported type");
     }
 
-    if (table->specs[read_index].drop_sign) {
-        value = fabs(value);
+    float value = NAN;
+
+    if (!isnan(value_f32)) {
+        if (spec->drop_sign) {
+            value_f32 = fabs(value_f32);
+        }
+
+        value_f32 += spec->offset;
+
+        if (!is_exactly_zero(value_f32)) {
+            // Don't convert 0.0f into -0.0f if the scale factor is negative
+            value_f32 *= spec->scale_factor;
+        }
+
+        value = value_f32;
+    }
+    else if (!isnan(value_f64)) {
+        if (spec->drop_sign) {
+            value_f64 = fabs(value_f64);
+        }
+
+        value_f64 = value_f64 + static_cast<double>(spec->offset);
+
+        if (!is_exactly_zero(value_f64)) {
+            // Don't convert 0.0 into -0.0 if the scale factor is negative
+            value_f64 = value_f64 * static_cast<double>(spec->scale_factor);
+        }
+
+        value = static_cast<float>(value_f64);
     }
 
-    value += table->specs[read_index].offset;
-
-    if (!is_exactly_zero(value)) {
-        // Don't convert 0.0f into -0.0f if the scale factor is negative
-        value *= table->specs[read_index].scale_factor;
-    }
-
-    if (is_sungrow_hybrid_inverter_inverter_meter()
-     && generic_read_request.start_address == SungrowHybridInverterOutputTypeAddress::OutputType
-     && sungrow_hybrid_inverter.output_type < 0) {
+    if (table == &sungrow_hybrid_inverter_output_type_table
+     && spec->start_address == SungrowHybridInverterOutputTypeAddress::OutputType) {
         switch (c16.u) {
         case 0:
             table = &sungrow_hybrid_inverter_1p2l_table;
-            logger.printfln_meter("Sungrow 1P2L Hybrid Inverter detected");
+            logger.printfln_meter("Sungrow 1P2L hybrid inverter detected");
             break;
 
         case 1:
             table = &sungrow_hybrid_inverter_3p4l_table;
-            logger.printfln_meter("Sungrow 3P4L Hybrid Inverter detected");
+            logger.printfln_meter("Sungrow 3P4L hybrid inverter detected");
             break;
 
         case 2:
             table = &sungrow_hybrid_inverter_3p3l_table;
-            logger.printfln_meter("Sungrow 3P3L Hybrid Inverter detected");
+            logger.printfln_meter("Sungrow 3P3L hybrid inverter detected");
             break;
 
         default:
-            logger.printfln_meter("Sungrow Hybrid Inverter has unknown output type: %u", c16.u);
+            logger.printfln_meter("Sungrow hybrid inverter has unknown output type: %u", c16.u);
             return false;
         }
 
-        sungrow_hybrid_inverter.output_type = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_sungrow_string_inverter_inverter_meter()
-     && generic_read_request.start_address == SungrowStringInverterOutputTypeAddress::OutputType
-     && sungrow_string_inverter.output_type < 0) {
+    if (table == &sungrow_string_inverter_output_type_table
+     && spec->start_address == SungrowStringInverterOutputTypeAddress::OutputType) {
         switch (c16.u) {
         case 0:
             table = &sungrow_string_inverter_1p2l_table;
-            logger.printfln_meter("Sungrow 1P2L String Inverter detected");
+            logger.printfln_meter("Sungrow 1P2L string inverter detected");
             break;
 
         case 1:
             table = &sungrow_string_inverter_3p4l_table;
-            logger.printfln_meter("Sungrow 3P4L String Inverter detected");
+            logger.printfln_meter("Sungrow 3P4L string inverter detected");
             break;
 
         case 2:
             table = &sungrow_string_inverter_3p3l_table;
-            logger.printfln_meter("Sungrow 3P3L String Inverter detected");
+            logger.printfln_meter("Sungrow 3P3L string inverter detected");
             break;
 
         default:
-            logger.printfln_meter("Sungrow String Inverter has unknown output type: %u", c16.u);
+            logger.printfln_meter("Sungrow string inverter has unknown output type: %u", c16.u);
             return false;
         }
 
-        sungrow_string_inverter.output_type = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_deye_hybrid_inverter_battery_meter()
-     && generic_read_request.start_address == DeyeHybridInverterBatteryDeviceTypeAddress::DeviceType
-     && deye_hybrid_inverter.device_type < 0) {
+    if (table == &deye_hybrid_inverter_battery_device_type_table
+     && spec->start_address == DeyeHybridInverterBatteryDeviceTypeAddress::DeviceType) {
         switch (c16.u) {
         case 0x0002:
         case 0x0003:
@@ -603,13 +592,13 @@ bool MeterModbusTCP::parse_next()
             return false;
 
         case 0x0005:
-            table = &deye_hybrid_inverter_low_voltage_battery_table;
+            table = &deye_hybrid_inverter_battery_low_voltage_table;
             logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
             break;
 
         case 0x0006:
         case 0x0106:
-            table = &deye_hybrid_inverter_high_voltage_battery_table;
+            table = &deye_hybrid_inverter_battery_high_voltage_table;
             logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
             break;
 
@@ -618,14 +607,12 @@ bool MeterModbusTCP::parse_next()
             return false;
         }
 
-        deye_hybrid_inverter.device_type = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_deye_hybrid_inverter_pv_meter()
-     && generic_read_request.start_address == DeyeHybridInverterPVDeviceTypeAddress::DeviceType
-     && deye_hybrid_inverter.device_type < 0) {
+    if (table == &deye_hybrid_inverter_pv_device_type_table
+     && spec->start_address == DeyeHybridInverterPVDeviceTypeAddress::DeviceType) {
         switch (c16.u) {
         case 0x0002:
         case 0x0003:
@@ -634,13 +621,13 @@ bool MeterModbusTCP::parse_next()
             return false;
 
         case 0x0005:
-            table = &deye_hybrid_inverter_low_voltage_pv_table;
+            table = &deye_hybrid_inverter_pv_low_voltage_table;
             logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
             break;
 
         case 0x0006:
         case 0x0106:
-            table = &deye_hybrid_inverter_high_voltage_pv_table;
+            table = &deye_hybrid_inverter_pv_high_voltage_table;
             logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
             break;
 
@@ -649,13 +636,12 @@ bool MeterModbusTCP::parse_next()
             return false;
         }
 
-        deye_hybrid_inverter.device_type = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_goodwe_inverter_grid_meter()
-     && generic_read_request.start_address == GoodweInverterGridDetectAddress::ActiveEnergyTotalBuyTotal
+    if (table == &goodwe_inverter_grid_detect_table
+     && spec->start_address == GoodweInverterGridDetectAddress::ActiveEnergyTotalBuyTotal
      && goodwe_inverter.grid_detect_state == GoodweGridDetectState::Reading) {
         if (c64.u == UINT64_MAX) {
             table = &goodwe_inverter_grid_32bit_energy_table;
@@ -672,8 +658,8 @@ bool MeterModbusTCP::parse_next()
         return false;
     }
 
-    if (is_goodwe_inverter_battery_meter()
-     && generic_read_request.start_address == GoodweInverterBatteryModesAddress::Battery1Mode
+    if (table == &goodwe_inverter_battery_modes_table
+     && spec->start_address == GoodweInverterBatteryModesAddress::Battery1Mode
      && goodwe_inverter.battery_1_mode < 0) {
         goodwe_inverter.battery_1_mode = c16.u;
 
@@ -685,8 +671,8 @@ bool MeterModbusTCP::parse_next()
         return true;
     }
 
-    if (is_goodwe_inverter_battery_meter()
-     && generic_read_request.start_address == GoodweInverterBatteryModesAddress::Battery2Mode
+    if (table == &goodwe_inverter_battery_modes_table
+     && spec->start_address == GoodweInverterBatteryModesAddress::Battery2Mode
      && goodwe_inverter.battery_2_mode < 0) {
         goodwe_inverter.battery_2_mode = c16.u;
 
@@ -696,7 +682,7 @@ bool MeterModbusTCP::parse_next()
         }
 
         if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode != 0) {
-            table = &goodwe_inverter_battery_1_and_2_table;
+            table = &goodwe_inverter_battery_1_plus_2_table;
             logger.printfln_meter("Goodwe inverter with battery 1 and 2 detected");
         }
         else if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode == 0) {
@@ -718,9 +704,8 @@ bool MeterModbusTCP::parse_next()
         return false;
     }
 
-    if (is_fronius_gen24_plus_battery_meter()
-     && generic_read_request.start_address == FroniusGEN24PlusBatteryTypeAddress::InputIDOrModelID
-     && fronius_gen24_plus.input_id_or_model_id < 0) {
+    if (table == &fronius_gen24_plus_battery_type_table
+     && spec->start_address == FroniusGEN24PlusBatteryTypeAddress::InputIDOrModelID) {
         switch (c16.u) {
         case 1: // module/1/ID: Input ID
             table = &fronius_gen24_plus_battery_integer_table;
@@ -739,13 +724,12 @@ bool MeterModbusTCP::parse_next()
             return false;
         }
 
-        fronius_gen24_plus.input_id_or_model_id = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_huawei_sun2000_battery_meter()
-     && generic_read_request.start_address == HuaweiSUN2000BatteryProductModelAddress::EnergyStorageProductModel
+    if (table == &huawei_sun2000_battery_product_model_table
+     && spec->start_address == HuaweiSUN2000BatteryProductModelAddress::EnergyStorageProductModel
      && huawei_sun2000.energy_storage_product_model < 0) {
         switch (c16.u) {
         case 0: // None
@@ -772,9 +756,8 @@ bool MeterModbusTCP::parse_next()
         return false;
     }
 
-    if (is_huawei_sun2000_pv_meter()
-     && generic_read_request.start_address == HuaweiSUN2000PVStringCountAddress::NumberOfPVStrings
-     && huawei_sun2000.number_of_pv_strings < 0) {
+    if (table == &huawei_sun2000_pv_string_count_table
+     && spec->start_address == HuaweiSUN2000PVStringCountAddress::NumberOfPVStrings) {
         switch (c16.u) {
         case 0:
             table = &huawei_sun2000_pv_no_strings_table;
@@ -819,13 +802,12 @@ bool MeterModbusTCP::parse_next()
         }
 
         logger.printfln_meter("Huawei SUN2000 inverter has %u PV string%s", c16.u, c16.u != 1 ? "s" : "");
-        huawei_sun2000.number_of_pv_strings = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_huawei_sun2000_smart_dongle_battery_meter()
-     && generic_read_request.start_address == HuaweiSUN2000SmartDongleBatteryProductModelAddress::EnergyStorageProductModel
+    if (table == &huawei_sun2000_smart_dongle_battery_product_model_table
+     && spec->start_address == HuaweiSUN2000SmartDongleBatteryProductModelAddress::EnergyStorageProductModel
      && huawei_sun2000_smart_dongle.energy_storage_product_model < 0) {
         switch (c16.u) {
         case 0: // None
@@ -852,9 +834,8 @@ bool MeterModbusTCP::parse_next()
         return false;
     }
 
-    if (is_fronius_verto_plus_battery_meter()
-     && generic_read_request.start_address == FroniusVertoPlusBatteryTypeAddress::InputIDOrModelID
-     && fronius_verto_plus.input_id_or_model_id < 0) {
+    if (table == &fronius_verto_plus_battery_type_table
+     && spec->start_address == FroniusVertoPlusBatteryTypeAddress::InputIDOrModelID) {
         switch (c16.u) {
         case 1: // module/1/ID: Input ID
             table = &fronius_verto_plus_battery_integer_table;
@@ -873,20 +854,40 @@ bool MeterModbusTCP::parse_next()
             return false;
         }
 
-        fronius_verto_plus.input_id_or_model_id = c16.u;
         meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (is_sungrow_hybrid_inverter_inverter_meter() || is_sungrow_string_inverter_inverter_meter()) {
-        if (register_start_address == SungrowHybridInverterAddress::TotalActivePower
-         || register_start_address == SungrowStringInverterAddress::TotalActivePower) {
-            meters.update_value(slot, table->index[read_index + 1], zero_safe_negation(value));
+    if (table == &phoenix_contact_empro_detect_table
+     && spec->start_address == PhoenixContactEMproDetectAddress::DayOrYear) {
+        if (c16.u >= 1 && c16.u <= 31) {
+            table = &phoenix_contact_empro_v160_table;
+            logger.printfln_meter("Phoenix Contact EMpro meter with register table 1.6.0 detected");
+        }
+        else if (c16.u >= 2000 && c16.u <= 2099) {
+            table = &phoenix_contact_empro_v201_table;
+            logger.printfln_meter("Phoenix Contact EMpro meter with register table 2.0.1 detected");
+        }
+        else {
+            logger.printfln_meter("Phoenix Contact EMpro meter day/year register has unexpected value: %u", c16.u);
+            return false;
+        }
+
+        meters.declare_value_ids(slot, table->ids, table->ids_length);
+        return false;
+    }
+
+    if (is_sungrow_hybrid_inverter_grid_meter()) {
+        if (spec->start_address == SungrowHybridInverterGridAddress::GridFrequency) {
+            if (value > 100) {
+                // according to the spec the grid frequency is given
+                // as 0.1 Hz, but some sungrow inverters report it as 0.01 Hz
+                value /= 10;
+            }
         }
     }
-    else if (is_sungrow_hybrid_inverter_grid_meter() || is_sungrow_string_inverter_grid_meter()) {
-        if (register_start_address == SungrowHybridInverterGridAddress::GridFrequency
-         || register_start_address == SungrowStringInverterGridAddress::GridFrequency) {
+    else if (is_sungrow_string_inverter_grid_meter()) {
+        if (spec->start_address == SungrowStringInverterGridAddress::GridFrequency) {
             if (value > 100) {
                 // according to the spec the grid frequency is given
                 // as 0.1 Hz, but some sungrow inverters report it as 0.01 Hz
@@ -906,10 +907,10 @@ bool MeterModbusTCP::parse_next()
         // https://github.com/evcc-io/evcc/issues/18270
         // https://github.com/evcc-io/evcc/pull/18473
         // https://github.com/mkaiser/Sungrow-SHx-Inverter-Modbus-Home-Assistant/blob/a3b82db9a3b33bdda5c35108578d4c7685f82f7d/modbus_sungrow.yaml#L1281
-        if (register_start_address == SungrowHybridInverterBatteryAddress::RunningState) {
+        if (spec->start_address == SungrowHybridInverterBatteryAddress::RunningState) {
             sungrow_hybrid_inverter.running_state = c16.u;
         }
-        else if (register_start_address == SungrowHybridInverterBatteryAddress::BatteryCurrent) {
+        else if (spec->start_address == SungrowHybridInverterBatteryAddress::BatteryCurrent) {
             // raw battery current might be negative while charging
             sungrow_hybrid_inverter.battery_current = static_cast<int16_t>(c16.u);
 
@@ -928,7 +929,7 @@ bool MeterModbusTCP::parse_next()
                 value = zero_safe_negation(value);
             }
         }
-        else if (register_start_address == SungrowHybridInverterBatteryAddress::BatteryPower) {
+        else if (spec->start_address == SungrowHybridInverterBatteryAddress::BatteryPower) {
             if ((sungrow_hybrid_inverter.running_state & (1 << 1)) != 0) {
                 // charging flag is set, force positive battery power
                 value = fabs(value);
@@ -951,300 +952,207 @@ bool MeterModbusTCP::parse_next()
         }
     }
     else if (is_victron_energy_gx_load_meter()) {
-        if (register_start_address == VictronEnergyGXLoadAddress::ACConsumptionL1) {
+        if (spec->start_address == VictronEnergyGXLoadAddress::ACConsumptionL1) {
             victron_energy_gx.ac_consumption_l1 = value;
         }
-        else if (register_start_address == VictronEnergyGXLoadAddress::ACConsumptionL2) {
+        else if (spec->start_address == VictronEnergyGXLoadAddress::ACConsumptionL2) {
             victron_energy_gx.ac_consumption_l2 = value;
         }
-        else if (register_start_address == VictronEnergyGXLoadAddress::ACConsumptionL3) {
+        else if (spec->start_address == VictronEnergyGXLoadAddress::ACConsumptionL3) {
             victron_energy_gx.ac_consumption_l3 = value;
-
-            float power_sum = victron_energy_gx.ac_consumption_l1
-                            + victron_energy_gx.ac_consumption_l2
-                            + victron_energy_gx.ac_consumption_l3;
-
-            meters.update_value(slot, table->index[read_index + 1], power_sum);
-            meters.update_value(slot, table->index[read_index + 2], power_sum);
+        }
+        else if (spec->start_address == VictronEnergyGXLoadAddress::ACConsumptionL1PlusL2PlusL3_Virtual
+              || spec->start_address == VictronEnergyGXLoadAddress::ACConsumptionL1PlusL2PlusL3Signed_Virtual) {
+            value = victron_energy_gx.ac_consumption_l1
+                  + victron_energy_gx.ac_consumption_l2
+                  + victron_energy_gx.ac_consumption_l3;
         }
     }
     else if (is_victron_energy_gx_pv_meter()) {
-        if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL1) {
+        if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL1) {
             victron_energy_gx.ac_coupled_pv_power_on_output_l1 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL2) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL2) {
             victron_energy_gx.ac_coupled_pv_power_on_output_l2 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL3) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnOutputL3) {
             victron_energy_gx.ac_coupled_pv_power_on_output_l3 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL1) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL1) {
             victron_energy_gx.ac_coupled_pv_power_on_input_l1 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL2) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL2) {
             victron_energy_gx.ac_coupled_pv_power_on_input_l2 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL3) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnInputL3) {
             victron_energy_gx.ac_coupled_pv_power_on_input_l3 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL1) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL1) {
             victron_energy_gx.ac_coupled_pv_power_on_generator_l1 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL2) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL2) {
             victron_energy_gx.ac_coupled_pv_power_on_generator_l2 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL3) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::ACCoupledPVPowerOnGeneratorL3) {
             victron_energy_gx.ac_coupled_pv_power_on_generator_l3 = value;
         }
-        else if (register_start_address == VictronEnergyGXPVAddress::DCCoupledPVPower) {
+        else if (spec->start_address == VictronEnergyGXPVAddress::DCCoupledPVPower) {
             victron_energy_gx.dc_coupled_pv_power = value;
-
-            float power_sum = victron_energy_gx.ac_coupled_pv_power_on_output_l1
-                            + victron_energy_gx.ac_coupled_pv_power_on_output_l2
-                            + victron_energy_gx.ac_coupled_pv_power_on_output_l3
-                            + victron_energy_gx.ac_coupled_pv_power_on_input_l1
-                            + victron_energy_gx.ac_coupled_pv_power_on_input_l2
-                            + victron_energy_gx.ac_coupled_pv_power_on_input_l3
-                            + victron_energy_gx.ac_coupled_pv_power_on_generator_l1
-                            + victron_energy_gx.ac_coupled_pv_power_on_generator_l2
-                            + victron_energy_gx.ac_coupled_pv_power_on_generator_l3
-                            + victron_energy_gx.dc_coupled_pv_power;
-
-            meters.update_value(slot, table->index[read_index + 1], power_sum);
         }
-    }
-    else if (is_deye_hybrid_inverter_pv_meter()) {
-        if (register_start_address == DeyeHybridInverterPVAddress::PV1Power) {
-            deye_hybrid_inverter.pv1_power = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV2Power) {
-            deye_hybrid_inverter.pv2_power = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV3Power) {
-            deye_hybrid_inverter.pv3_power = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV4Power) {
-            deye_hybrid_inverter.pv4_power = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV1Voltage) {
-            deye_hybrid_inverter.pv1_voltage = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV1Current) {
-            deye_hybrid_inverter.pv1_current = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV2Voltage) {
-            deye_hybrid_inverter.pv2_voltage = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV2Current) {
-            deye_hybrid_inverter.pv2_current = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV3Voltage) {
-            deye_hybrid_inverter.pv3_voltage = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV3Current) {
-            deye_hybrid_inverter.pv3_current = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV4Voltage) {
-            deye_hybrid_inverter.pv4_voltage = value;
-        }
-        else if (register_start_address == DeyeHybridInverterPVAddress::PV4Current) {
-            deye_hybrid_inverter.pv4_current = value;
-
-            float power_sum = deye_hybrid_inverter.pv1_power
-                            + deye_hybrid_inverter.pv2_power
-                            + deye_hybrid_inverter.pv3_power
-                            + deye_hybrid_inverter.pv4_power;
-
-            float voltage_sum = 0.0f;
-            float voltage_count = 0.0f;
-
-            if (!is_exactly_zero(deye_hybrid_inverter.pv1_voltage)) {
-                voltage_sum += deye_hybrid_inverter.pv1_voltage;
-                ++voltage_count;
-            }
-
-            if (!is_exactly_zero(deye_hybrid_inverter.pv2_voltage)) {
-                voltage_sum += deye_hybrid_inverter.pv2_voltage;
-                ++voltage_count;
-            }
-
-            if (!is_exactly_zero(deye_hybrid_inverter.pv3_voltage)) {
-                voltage_sum += deye_hybrid_inverter.pv3_voltage;
-                ++voltage_count;
-            }
-
-            if (!is_exactly_zero(deye_hybrid_inverter.pv4_voltage)) {
-                voltage_sum += deye_hybrid_inverter.pv4_voltage;
-                ++voltage_count;
-            }
-
-            float voltage_avg = voltage_sum / voltage_count;
-
-            float current_sum = deye_hybrid_inverter.pv1_current
-                              + deye_hybrid_inverter.pv2_current
-                              + deye_hybrid_inverter.pv3_current
-                              + deye_hybrid_inverter.pv4_current;
-
-            meters.update_value(slot, table->index[read_index + 1], power_sum);
-            meters.update_value(slot, table->index[read_index + 2], voltage_avg);
-            meters.update_value(slot, table->index[read_index + 3], current_sum);
-        }
-    }
-    else if (is_any_shelly_pro_em_meter() ||
-             (is_any_shelly_pro_3em_meter() && shelly_pro_3em.device_profile == ShellyPro3EMDeviceProfile::Monophase)) {
-        if (register_start_address == ShellyEMMonophaseChannel1Address::Channel1ActivePower
-         || register_start_address == ShellyEMMonophaseChannel1Address::Channel1TotalActiveEnergyPerpetualCount
-         || register_start_address == ShellyEMMonophaseChannel1Address::Channel1TotalActiveReturnedEnergyPerpetualCount
-         || register_start_address == ShellyEMMonophaseChannel2Address::Channel2ActivePower
-         || register_start_address == ShellyEMMonophaseChannel2Address::Channel2TotalActiveEnergyPerpetualCount
-         || register_start_address == ShellyEMMonophaseChannel2Address::Channel2TotalActiveReturnedEnergyPerpetualCount
-         || register_start_address == ShellyEMMonophaseChannel3Address::Channel3ActivePower
-         || register_start_address == ShellyEMMonophaseChannel3Address::Channel3TotalActiveEnergyPerpetualCount
-         || register_start_address == ShellyEMMonophaseChannel3Address::Channel3TotalActiveReturnedEnergyPerpetualCount) {
-            meters.update_value(slot, table->index[read_index + 1], value);
+        else if (spec->start_address == VictronEnergyGXPVAddress::TotalPVPower_Virtual) {
+            value = victron_energy_gx.ac_coupled_pv_power_on_output_l1
+                  + victron_energy_gx.ac_coupled_pv_power_on_output_l2
+                  + victron_energy_gx.ac_coupled_pv_power_on_output_l3
+                  + victron_energy_gx.ac_coupled_pv_power_on_input_l1
+                  + victron_energy_gx.ac_coupled_pv_power_on_input_l2
+                  + victron_energy_gx.ac_coupled_pv_power_on_input_l3
+                  + victron_energy_gx.ac_coupled_pv_power_on_generator_l1
+                  + victron_energy_gx.ac_coupled_pv_power_on_generator_l2
+                  + victron_energy_gx.ac_coupled_pv_power_on_generator_l3
+                  + victron_energy_gx.dc_coupled_pv_power;
         }
     }
     else if (is_goodwe_inverter_battery_meter() && goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode != 0) {
-        if (register_start_address == GoodweInverterBattery1And2Address::Battery1Voltage) {
+        if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery1Voltage) {
             goodwe_inverter.battery_1_voltage = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery1Current) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery1Current) {
             goodwe_inverter.battery_1_current = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery1Power) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery1Power) {
             goodwe_inverter.battery_1_power = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::BMS1PackTemperature) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BMS1PackTemperature) {
             goodwe_inverter.bms_1_pack_temperature = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery1Capacity) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery1Capacity) {
             goodwe_inverter.battery_1_capacity = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery2Voltage) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery2Voltage) {
             goodwe_inverter.battery_2_voltage = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery2Current) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery2Current) {
             goodwe_inverter.battery_2_current = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery2Power) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery2Power) {
             goodwe_inverter.battery_2_power = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::BMS2PackTemperature) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BMS2PackTemperature) {
             goodwe_inverter.bms_2_pack_temperature = value;
         }
-        else if (register_start_address == GoodweInverterBattery1And2Address::Battery2Capacity) {
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::Battery2Capacity) {
             goodwe_inverter.battery_2_capacity = value;
-
-            float voltage_avg = (goodwe_inverter.battery_1_voltage
-                               + goodwe_inverter.battery_2_voltage) / 2.0f;
-
-            float current_sum = goodwe_inverter.battery_1_current
-                              + goodwe_inverter.battery_2_current;
-
-            float power_sum = goodwe_inverter.battery_1_power
-                            + goodwe_inverter.battery_2_power;
-
-            float temperature_avg = (goodwe_inverter.bms_1_pack_temperature
-                                   + goodwe_inverter.bms_2_pack_temperature) / 2.0f;
-
-            float state_of_charge_avg = (goodwe_inverter.battery_1_capacity
-                                       + goodwe_inverter.battery_2_capacity) / 2.0f;
-
-            meters.update_value(slot, table->index[read_index + 1], voltage_avg);
-            meters.update_value(slot, table->index[read_index + 2], current_sum);
-            meters.update_value(slot, table->index[read_index + 3], power_sum);
-            meters.update_value(slot, table->index[read_index + 4], temperature_avg);
-            meters.update_value(slot, table->index[read_index + 5], state_of_charge_avg);
+        }
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BatteryVoltageAvg_Virtual) {
+            value = (goodwe_inverter.battery_1_voltage
+                  +  goodwe_inverter.battery_2_voltage) / 2.0f;
+        }
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BatteryCurrentSum_Virtual) {
+            value = goodwe_inverter.battery_1_current
+                  + goodwe_inverter.battery_2_current;
+        }
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BatteryPowerSum_Virtual) {
+            value = goodwe_inverter.battery_1_power
+                  + goodwe_inverter.battery_2_power;
+        }
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BMSPackTemperatureAvg_Virtual) {
+            value = (goodwe_inverter.bms_1_pack_temperature
+                  +  goodwe_inverter.bms_2_pack_temperature) / 2.0f;
+        }
+        else if (spec->start_address == GoodweInverterBattery1Plus2Address::BatteryCapacityAvg_Virtual) {
+            value = (goodwe_inverter.battery_1_capacity
+                  +  goodwe_inverter.battery_2_capacity) / 2.0f;
         }
     }
     else if (is_goodwe_inverter_pv_meter()) {
-        if (register_start_address == GoodweInverterPVAddress::PVMode) {
+        if (spec->start_address == GoodweInverterPVAddress::PVMode) {
             goodwe_inverter.pv_mode = c32.u;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV1Voltage) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV1Voltage) {
             if (((goodwe_inverter.pv_mode >> 0) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv1_voltage = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV1Current) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV1Current) {
             if (((goodwe_inverter.pv_mode >> 0) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv1_current = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV1Power) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV1Power) {
             if (((goodwe_inverter.pv_mode >> 0) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv1_power = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV2Voltage) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV2Voltage) {
             if (((goodwe_inverter.pv_mode >> 8) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv2_voltage = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV2Current) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV2Current) {
             if (((goodwe_inverter.pv_mode >> 8) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv2_current = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV2Power) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV2Power) {
             if (((goodwe_inverter.pv_mode >> 8) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv2_power = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV3Voltage) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV3Voltage) {
             if (((goodwe_inverter.pv_mode >> 16) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv3_voltage = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV3Current) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV3Current) {
             if (((goodwe_inverter.pv_mode >> 16) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv3_current = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV3Power) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV3Power) {
             if (((goodwe_inverter.pv_mode >> 16) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv3_power = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV4Voltage) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV4Voltage) {
             if (((goodwe_inverter.pv_mode >> 24) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv4_voltage = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV4Current) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV4Current) {
             if (((goodwe_inverter.pv_mode >> 24) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv4_current = value;
         }
-        else if (register_start_address == GoodweInverterPVAddress::PV4Power) {
+        else if (spec->start_address == GoodweInverterPVAddress::PV4Power) {
             if (((goodwe_inverter.pv_mode >> 24) & 0xFF) == 0) {
                 value = 0.0f; // ignore non-null values for disconnected PV inputs
             }
 
             goodwe_inverter.pv4_power = value;
-
+        }
+        else if (spec->start_address == GoodweInverterPVAddress::AveragePVVoltage_Virtual) {
             float voltage_sum = 0.0f;
             float voltage_count = 0.0f;
 
@@ -1268,25 +1176,23 @@ bool MeterModbusTCP::parse_next()
                 ++voltage_count;
             }
 
-            float voltage_avg = voltage_sum / voltage_count;
-
-            float current_sum = goodwe_inverter.pv1_current
-                              + goodwe_inverter.pv2_current
-                              + goodwe_inverter.pv3_current
-                              + goodwe_inverter.pv4_current;
-
-            float power_sum = goodwe_inverter.pv1_power
-                            + goodwe_inverter.pv2_power
-                            + goodwe_inverter.pv3_power
-                            + goodwe_inverter.pv4_power;
-
-            meters.update_value(slot, table->index[read_index + 1], voltage_avg);
-            meters.update_value(slot, table->index[read_index + 2], current_sum);
-            meters.update_value(slot, table->index[read_index + 3], power_sum);
+            value = voltage_sum / voltage_count;
+        }
+        else if (spec->start_address == GoodweInverterPVAddress::TotalPVCurrent_Virtual) {
+            value = goodwe_inverter.pv1_current
+                  + goodwe_inverter.pv2_current
+                  + goodwe_inverter.pv3_current
+                  + goodwe_inverter.pv4_current;
+        }
+        else if (spec->start_address == GoodweInverterPVAddress::TotalPVPower_Virtual) {
+            value = goodwe_inverter.pv1_power
+                  + goodwe_inverter.pv2_power
+                  + goodwe_inverter.pv3_power
+                  + goodwe_inverter.pv4_power;
         }
     }
     else if (is_fronius_gen24_plus_battery_meter()) {
-        size_t start_address = register_start_address - fronius_gen24_plus.start_address_shift;
+        size_t start_address = spec->start_address - fronius_gen24_plus.start_address_shift;
 
         if (start_address == FroniusGEN24PlusBatteryIntegerAddress::DCA_SF) {
             fronius_gen24_plus.dca_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
@@ -1333,131 +1239,159 @@ bool MeterModbusTCP::parse_next()
         }
         else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::ChaState_SF) {
             fronius_gen24_plus.chastate_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
-
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryCurrent_Virtual) {
             float dca_scale_factor = get_sun_spec_scale_factor(fronius_gen24_plus.dca_sf);
+            float charge_dca       = fronius_gen24_plus.charge_dca    * dca_scale_factor;
+            float discharge_dca    = fronius_gen24_plus.discharge_dca * dca_scale_factor;
+
+            value = charge_dca - discharge_dca; // One of the two value is always 0A
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryVoltage_Virtual) {
             float dcv_scale_factor = get_sun_spec_scale_factor(fronius_gen24_plus.dcv_sf);
+            float charge_dcv       = fronius_gen24_plus.charge_dcv    * dcv_scale_factor;
+            float discharge_dcv    = fronius_gen24_plus.discharge_dcv * dcv_scale_factor;
+
+            value = std::max(charge_dcv, discharge_dcv); // In firmware versions <= 1.30 one of the two values is always 0V. In firmware versions >= 1.31 they are the same
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryPower_Virtual) {
             float dcw_scale_factor = get_sun_spec_scale_factor(fronius_gen24_plus.dcw_sf);
-            float dcwh_scale_factor = get_sun_spec_scale_factor(fronius_gen24_plus.dcwh_sf);
-            float chastate_scale_factor = get_sun_spec_scale_factor(fronius_gen24_plus.chastate_sf);
+            float charge_dcw       = fronius_gen24_plus.charge_dcw    * dcw_scale_factor;
+            float discharge_dcw    = fronius_gen24_plus.discharge_dcw * dcw_scale_factor;
 
-            float charge_dca = fronius_gen24_plus.charge_dca * dca_scale_factor;
-            float charge_dcv = fronius_gen24_plus.charge_dcv * dcv_scale_factor;
-            float charge_dcw = fronius_gen24_plus.charge_dcw * dcw_scale_factor;
-
-            float discharge_dca = fronius_gen24_plus.discharge_dca * dca_scale_factor;
-            float discharge_dcv = fronius_gen24_plus.discharge_dcv * dcv_scale_factor;
-            float discharge_dcw = fronius_gen24_plus.discharge_dcw * dcw_scale_factor;
-
-            float current_charge_discharge_diff = charge_dca - discharge_dca; // One of the two value is always 0A
-            float voltage = std::max(charge_dcv, discharge_dcv); // In firmware versions <= 1.30 one of the two values is always 0V. In firmware versions >= 1.31 they are the same
-            float power_charge_discharge_diff = charge_dcw - discharge_dcw; // One of the two value is always 0W
-            float state_of_charge = fronius_gen24_plus.chastate * chastate_scale_factor;
-            float energy_charge = fronius_gen24_plus.charge_dcwh * dcwh_scale_factor * 0.001f;
-            float energy_discharge = fronius_gen24_plus.discharge_dcwh * dcwh_scale_factor * 0.001f;
-
-            meters.update_value(slot, table->index[read_index + 1], current_charge_discharge_diff);
-            meters.update_value(slot, table->index[read_index + 2], voltage);
-            meters.update_value(slot, table->index[read_index + 3], power_charge_discharge_diff);
-            meters.update_value(slot, table->index[read_index + 4], state_of_charge);
-            meters.update_value(slot, table->index[read_index + 5], energy_charge);
-            meters.update_value(slot, table->index[read_index + 6], energy_discharge);
+            value = charge_dcw - discharge_dcw; // One of the two value is always 0W
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryStateOfCharge_Virtual) {
+            value = fronius_gen24_plus.chastate * get_sun_spec_scale_factor(fronius_gen24_plus.chastate_sf);
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryChargeEnergy_Virtual) {
+            value = fronius_gen24_plus.charge_dcwh * get_sun_spec_scale_factor(fronius_gen24_plus.dcwh_sf);
+        }
+        else if (start_address == FroniusGEN24PlusBatteryIntegerAddress::BatteryDischargeEnergy_Virtual) {
+            value = fronius_gen24_plus.discharge_dcwh * get_sun_spec_scale_factor(fronius_gen24_plus.dcwh_sf);
         }
     }
-    else if (is_any_carlo_gavazzi_em100_meter() || is_any_carlo_gavazzi_et100_meter()) {
-        if (register_start_address == CarloGavazziEM100AndET100Address::W
-         || register_start_address == CarloGavazziEM100AndET100Address::KWhPositiveTotal
-         || register_start_address == CarloGavazziEM100AndET100Address::KWhNegativeTotal) {
-            meters.update_value(slot, table->index[read_index + 1], value);
+    else if (is_solaredge_hybrid_inverter_battery_1_plus_2_meter()) {
+        if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1RatedEnergy) {
+            solaredge_hybrid_inverter.battery_1_rated_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1AverageTemperature) {
+            solaredge_hybrid_inverter.battery_1_temperature = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1InstantaneousVoltage) {
+            solaredge_hybrid_inverter.battery_1_voltage = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1InstantaneousCurrent) {
+            solaredge_hybrid_inverter.battery_1_current = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1InstantaneousPower) {
+            solaredge_hybrid_inverter.battery_1_power = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1LifetimeExportEnergyCounter) {
+            solaredge_hybrid_inverter.battery_1_export_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1LifetimeImportEnergyCounter) {
+            solaredge_hybrid_inverter.battery_1_import_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1StateOfEnergy) {
+            solaredge_hybrid_inverter.battery_1_state_of_charge = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Status) {
+            solaredge_hybrid_inverter.battery_1_status = c32.u;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2RatedEnergy) {
+            solaredge_hybrid_inverter.battery_2_rated_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2AverageTemperature) {
+            solaredge_hybrid_inverter.battery_2_temperature = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2InstantaneousVoltage) {
+            solaredge_hybrid_inverter.battery_2_voltage = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2InstantaneousCurrent) {
+            solaredge_hybrid_inverter.battery_2_current = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2InstantaneousPower) {
+            solaredge_hybrid_inverter.battery_2_power = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2LifetimeExportEnergyCounter) {
+            solaredge_hybrid_inverter.battery_2_export_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2LifetimeImportEnergyCounter) {
+            solaredge_hybrid_inverter.battery_2_import_energy = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2StateOfEnergy) {
+            solaredge_hybrid_inverter.battery_2_state_of_charge = value;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery2Status) {
+            solaredge_hybrid_inverter.battery_2_status = c32.u;
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2RatedEnergy_Virtual) {
+            value = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_rated_energy,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_rated_energy);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2AverageTemperature_Virtual) {
+            value = nan_safe_avg(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_temperature,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_temperature);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2InstantaneousVoltage_Virtual) {
+            value = nan_safe_avg(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_voltage,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_voltage);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2InstantaneousCurrent_Virtual) {
+            value = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_current,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_current);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2InstantaneousPower_Virtual) {
+            value = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_power,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_power);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2LifetimeExportEnergyCounter_Virtual) {
+            value = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_export_energy,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_export_energy);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2LifetimeImportEnergyCounter_Virtual) {
+            value = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_import_energy,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_import_energy);
+        }
+        else if (spec->start_address == SolaredgeHybridInverterBattery1Plus2Address::Battery1Plus2StateOfEnergy_Virtual) {
+            value = nan_safe_avg(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_state_of_charge,
+                                 solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_state_of_charge);
         }
     }
-    else if (is_any_carlo_gavazzi_em510_meter()) {
-        if (register_start_address == CarloGavazziEM510Address::W
-         || register_start_address == CarloGavazziEM510Address::KWhPositiveTotal
-         || register_start_address == CarloGavazziEM510Address::KWhNegativeTotal) {
-            meters.update_value(slot, table->index[read_index + 1], value);
+    else if (is_solaredge_hybrid_inverter_pv_meter()) {
+        if (spec->start_address == SolaredgeHybridInverterPVAddress::Battery1InstantaneousPower) {
+            solaredge_hybrid_inverter.battery_1_power = value;
         }
-    }
-    else if (is_solaredge_inverter_battery_meter()) {
-        if (register_start_address == SolaredgeInverterBatteryAddress::Battery1Status) {
-            solaredge_inverter.battery_1_status = c32.u;
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::Battery1Status) {
+            solaredge_hybrid_inverter.battery_1_status = c32.u;
         }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1RatedEnergy) {
-            solaredge_inverter.battery_1_rated_energy = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::Battery2InstantaneousPower) {
+            solaredge_hybrid_inverter.battery_2_power = value;
         }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1AverageTemperature) {
-            solaredge_inverter.battery_1_temperature = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::Battery2Status) {
+            solaredge_hybrid_inverter.battery_2_status = c32.u;
         }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1InstantaneousVoltage) {
-            solaredge_inverter.battery_1_voltage = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::DCPower) {
+            solaredge_hybrid_inverter.dc_power = value;
         }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1InstantaneousCurrent) {
-            solaredge_inverter.battery_1_current = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::DCPower_SF) {
+            solaredge_hybrid_inverter.dc_power_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
         }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1InstantaneousPower) {
-            solaredge_inverter.battery_1_power = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1LifetimeExportEnergyCounter) {
-            solaredge_inverter.battery_1_export_energy = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1LifetimeImportEnergyCounter) {
-            solaredge_inverter.battery_1_import_energy = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery1StateOfEnergy) {
-            solaredge_inverter.battery_1_state_of_charge = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2Status) {
-            solaredge_inverter.battery_2_status = c32.u;
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2RatedEnergy) {
-            value = nan_safe_sum(solaredge_inverter.battery_1_rated_energy, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2AverageTemperature) {
-            value = nan_safe_avg(solaredge_inverter.battery_1_temperature, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2InstantaneousVoltage) {
-            value = nan_safe_avg(solaredge_inverter.battery_1_voltage, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2InstantaneousCurrent) {
-            value = nan_safe_sum(solaredge_inverter.battery_1_current, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2InstantaneousPower) {
-            value = nan_safe_sum(solaredge_inverter.battery_1_power, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2LifetimeExportEnergyCounter) {
-            value = nan_safe_sum(solaredge_inverter.battery_1_export_energy, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2LifetimeImportEnergyCounter) {
-            value = nan_safe_sum(solaredge_inverter.battery_1_import_energy, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-        else if (register_start_address == SolaredgeInverterBatteryAddress::Battery2StateOfEnergy) {
-            value = nan_safe_avg(solaredge_inverter.battery_1_state_of_charge, solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value);
-        }
-    }
-    else if (is_solaredge_inverter_pv_meter()) {
-        if (register_start_address == SolaredgeInverterPVAddress::Battery1Status) {
-            solaredge_inverter.battery_1_status = c32.u;
-        }
-        else if (register_start_address == SolaredgeInverterPVAddress::Battery1InstantaneousPower) {
-            solaredge_inverter.battery_1_power = solaredge_inverter.battery_1_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterPVAddress::Battery2Status) {
-            solaredge_inverter.battery_2_status = c32.u;
-        }
-        else if (register_start_address == SolaredgeInverterPVAddress::Battery2InstantaneousPower) {
-            solaredge_inverter.battery_2_power = solaredge_inverter.battery_2_status == 0 /* off */ ? NAN : value;
-        }
-        else if (register_start_address == SolaredgeInverterPVAddress::DCPower) {
-            solaredge_inverter.dc_power = value;
-        }
-        else if (register_start_address == SolaredgeInverterPVAddress::DCPower_SF) {
-            solaredge_inverter.dc_power_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
-
-            float dc_power_scale_factor = get_sun_spec_scale_factor(solaredge_inverter.dc_power_sf);
-            float dc_power = solaredge_inverter.dc_power * dc_power_scale_factor * -1.0f;
-            float battery_power = nan_safe_sum(solaredge_inverter.battery_1_power, solaredge_inverter.battery_2_power);
+        else if (spec->start_address == SolaredgeHybridInverterPVAddress::PVPower_Virtual) {
+            float battery_power = nan_safe_sum(solaredge_hybrid_inverter.battery_1_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_1_power,
+                                               solaredge_hybrid_inverter.battery_2_status == 0 /* off */ ? NAN : solaredge_hybrid_inverter.battery_2_power);
 
             if (isnan(battery_power)) {
                 battery_power = 0.0f;
+            }
+
+            float dc_power_scale_factor = get_sun_spec_scale_factor(solaredge_hybrid_inverter.dc_power_sf);
+            float dc_power = solaredge_hybrid_inverter.dc_power * dc_power_scale_factor;
+
+            if (!is_exactly_zero(dc_power)) {
+                // Don't convert 0.0f into -0.0f
+                dc_power *= -1.0f;
             }
 
             // inverter import (+), battery charge (+):    P_PV = P_bat - P_inv
@@ -1470,60 +1404,48 @@ bool MeterModbusTCP::parse_next()
             // the maximum with 0 is there to avoid negative PV power in case of
             // inaccurate measurements or the import/discharge actually happending
 
-            float pv_power = std::max(battery_power - dc_power, 0.0f);
-
-            meters.update_value(slot, table->index[read_index + 1], pv_power);
-        }
-    }
-    else if (is_huawei_emma_load_meter()) {
-        if (register_start_address == HuaweiEMMALoadAddress::LoadPower) {
-            meters.update_value(slot, table->index[read_index + 1], value);
-        }
-    }
-    else if (is_solax_string_inverter_inverter_meter()) {
-        if (register_start_address == SolaxStringInverterAddress::OutputPower) {
-            meters.update_value(slot, table->index[read_index + 1], zero_safe_negation(value));
+            value = std::max(battery_power - dc_power, 0.0f);
         }
     }
     else if (is_fox_ess_h3_smart_hybrid_inverter_battery_1_meter()) {
-        if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1ConnectionStatus) {
+        if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Voltage) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Voltage) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Current) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Current) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Temperature) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1Temperature) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1SoC) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1SoC) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1DesignEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS1DesignEnergy) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS2ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::BMS2ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::TotalDischargeEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::TotalDischargeEnergy) {
             // this is the combined discharge energy of both batteries, only show if battery 2 is offline
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status != 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1Address::TotalChargeEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Address::TotalChargeEnergy) {
             // this is the combined charge energy of both batteries, only show if battery 2 is offline
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status != 0) {
                 value = NAN;
@@ -1531,121 +1453,121 @@ bool MeterModbusTCP::parse_next()
         }
     }
     else if (is_fox_ess_h3_smart_hybrid_inverter_battery_2_meter()) {
-        if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2ConnectionStatus) {
+        if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Voltage) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Voltage) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Current) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Current) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Temperature) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2Temperature) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2SoC) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2SoC) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2DesignEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS2DesignEnergy) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS1ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::BMS1ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::TotalDischargeEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::TotalDischargeEnergy) {
             // this is the combined discharge energy of both batteries, only show if battery 1 is offline
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status != 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery2Address::TotalChargeEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery2Address::TotalChargeEnergy) {
             // this is the combined charge energy of both batteries, only show if battery 1 is offline
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status != 0) {
                 value = NAN;
             }
         }
     }
-    else if (is_fox_ess_h3_smart_hybrid_inverter_battery_1_and_2_meter()) {
-        if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1ConnectionStatus) {
+    else if (is_fox_ess_h3_smart_hybrid_inverter_battery_1_plus_2_meter()) {
+        if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1Voltage) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1Voltage) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_smart_hybrid_inverter.bms_1_voltage = value;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1Current) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1Current) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_smart_hybrid_inverter.bms_1_current = value;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1Temperature) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1Temperature) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_smart_hybrid_inverter.bms_1_temperature = value;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1SoC) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1SoC) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_smart_hybrid_inverter.bms_1_soc = value;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS1DesignEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS1DesignEnergy) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_smart_hybrid_inverter.bms_1_design_energy = value;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2ConnectionStatus) {
             fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2Voltage) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2Voltage) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_smart_hybrid_inverter.bms_1_voltage, value);
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2Current) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2Current) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_sum(fox_ess_h3_smart_hybrid_inverter.bms_1_current, value);
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2Temperature) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2Temperature) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_smart_hybrid_inverter.bms_1_temperature, value);
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2SoC) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2SoC) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_smart_hybrid_inverter.bms_1_soc, value);
         }
-        else if (register_start_address == FoxESSH3SmartHybridInverterBattery1And2Address::BMS2DesignEnergy) {
+        else if (spec->start_address == FoxESSH3SmartHybridInverterBattery1Plus2Address::BMS2DesignEnergy) {
             if (fox_ess_h3_smart_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
@@ -1654,44 +1576,44 @@ bool MeterModbusTCP::parse_next()
         }
     }
     else if (is_fox_ess_h3_pro_hybrid_inverter_battery_1_meter()) {
-        if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1ConnectionStatus) {
+        if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Voltage) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Voltage) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Current) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Current) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Temperature) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1Temperature) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1SoC) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1SoC) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1DesignEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS1DesignEnergy) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::BMS2ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::BMS2ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::TotalDischargeEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::TotalDischargeEnergy) {
             // this is the combined discharge energy of both batteries, only show if battery 2 is offline
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status != 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1Address::TotalChargeEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Address::TotalChargeEnergy) {
             // this is the combined charge energy of both batteries, only show if battery 2 is offline
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status != 0) {
                 value = NAN;
@@ -1699,121 +1621,121 @@ bool MeterModbusTCP::parse_next()
         }
     }
     else if (is_fox_ess_h3_pro_hybrid_inverter_battery_2_meter()) {
-        if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2ConnectionStatus) {
+        if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Voltage) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Voltage) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Current) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Current) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Temperature) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2Temperature) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2SoC) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2SoC) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2DesignEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS2DesignEnergy) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::BMS1ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::BMS1ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::TotalDischargeEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::TotalDischargeEnergy) {
             // this is the combined discharge energy of both batteries, only show if battery 1 is offline
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status != 0) {
                 value = NAN;
             }
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery2Address::TotalChargeEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery2Address::TotalChargeEnergy) {
             // this is the combined charge energy of both batteries, only show if battery 1 is offline
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status != 0) {
                 value = NAN;
             }
         }
     }
-    else if (is_fox_ess_h3_pro_hybrid_inverter_battery_1_and_2_meter()) {
-        if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1ConnectionStatus) {
+    else if (is_fox_ess_h3_pro_hybrid_inverter_battery_1_plus_2_meter()) {
+        if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1Voltage) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1Voltage) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_pro_hybrid_inverter.bms_1_voltage = value;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1Current) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1Current) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_pro_hybrid_inverter.bms_1_current = value;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1Temperature) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1Temperature) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_pro_hybrid_inverter.bms_1_temperature = value;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1SoC) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1SoC) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_pro_hybrid_inverter.bms_1_soc = value;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS1DesignEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS1DesignEnergy) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_1_connection_status == 0) {
                 value = NAN;
             }
 
             fox_ess_h3_pro_hybrid_inverter.bms_1_design_energy = value;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2ConnectionStatus) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2ConnectionStatus) {
             fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status = c16.u;
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2Voltage) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2Voltage) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_pro_hybrid_inverter.bms_1_voltage, value);
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2Current) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2Current) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_sum(fox_ess_h3_pro_hybrid_inverter.bms_1_current, value);
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2Temperature) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2Temperature) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_pro_hybrid_inverter.bms_1_temperature, value);
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2SoC) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2SoC) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
 
             value = nan_safe_avg(fox_ess_h3_pro_hybrid_inverter.bms_1_soc, value);
         }
-        else if (register_start_address == FoxESSH3ProHybridInverterBattery1And2Address::BMS2DesignEnergy) {
+        else if (spec->start_address == FoxESSH3ProHybridInverterBattery1Plus2Address::BMS2DesignEnergy) {
             if (fox_ess_h3_pro_hybrid_inverter.bms_2_connection_status == 0) {
                 value = NAN;
             }
@@ -1822,118 +1744,128 @@ bool MeterModbusTCP::parse_next()
         }
     }
     else if (is_sma_hybrid_inverter_battery_meter()) {
-        if (register_start_address == SMAHybridInverterBatteryAddress::BatChrgCurBatCha) {
+        if (spec->start_address == SMAHybridInverterBatteryAddress::BatChrgCurBatCha) {
             sma_hybrid_inverter.battery_charge_power = value;
         }
-        else if (register_start_address == SMAHybridInverterBatteryAddress::BatDschCurBatDsch) {
+        else if (spec->start_address == SMAHybridInverterBatteryAddress::BatDschCurBatDsch) {
             sma_hybrid_inverter.battery_discharge_power = value;
-
-            float power = sma_hybrid_inverter.battery_charge_power - sma_hybrid_inverter.battery_discharge_power;
-
-            meters.update_value(slot, table->index[read_index + 1], power);
+        }
+        else if (spec->start_address == SMAHybridInverterBatteryAddress::BatteryPower_Virtual) {
+            value = sma_hybrid_inverter.battery_charge_power - sma_hybrid_inverter.battery_discharge_power;
         }
     }
     else if (is_varta_flex_grid_meter()) {
-        if (register_start_address == VARTAFlexGridAddress::GridPower) {
+        if (spec->start_address == VARTAFlexGridAddress::GridPower) {
             varta_flex.grid_power = value;
         }
-        else if (register_start_address == VARTAFlexGridAddress::GridPowerSF) {
+        else if (spec->start_address == VARTAFlexGridAddress::GridPowerSF) {
             varta_flex.grid_power_sf = static_cast<int16_t>(c16.u);
-
-            float grid_power = varta_flex.grid_power * get_sun_spec_scale_factor(varta_flex.grid_power_sf);
-
-            meters.update_value(slot, table->index[read_index + 1], grid_power);
+        }
+        else if (spec->start_address == VARTAFlexGridAddress::GridPowerScaled_Virtual) {
+            value = varta_flex.grid_power * get_sun_spec_scale_factor(varta_flex.grid_power_sf);
         }
     }
     else if (is_varta_flex_battery_meter()) {
-        if (register_start_address == VARTAFlexBatteryAddress::ActivePower) {
+        if (spec->start_address == VARTAFlexBatteryAddress::ActivePower) {
             varta_flex.battery_active_power = value;
         }
-        else if (register_start_address == VARTAFlexBatteryAddress::ApparentPower) {
+        else if (spec->start_address == VARTAFlexBatteryAddress::ApparentPower) {
             varta_flex.battery_apparent_power = value;
         }
-        else if (register_start_address == VARTAFlexBatteryAddress::TotalChargeEnergy) {
+        else if (spec->start_address == VARTAFlexBatteryAddress::TotalChargeEnergy) {
             varta_flex.battery_total_charge_energy = value;
         }
-        else if (register_start_address == VARTAFlexBatteryAddress::ActivePowerSF) {
+        else if (spec->start_address == VARTAFlexBatteryAddress::InstalledCapacity) {
+            varta_flex.battery_installed_capacity = value;
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::ActivePowerSF) {
             varta_flex.battery_active_power_sf = static_cast<int16_t>(c16.u);
         }
-        else if (register_start_address == VARTAFlexBatteryAddress::ApparentPowerSF) {
+        else if (spec->start_address == VARTAFlexBatteryAddress::ApparentPowerSF) {
             varta_flex.battery_apparent_power_sf = static_cast<int16_t>(c16.u);
         }
-        else if (register_start_address ==VARTAFlexBatteryAddress::TotalChargeEnergySF) {
+        else if (spec->start_address == VARTAFlexBatteryAddress::TotalChargeEnergySF) {
             varta_flex.battery_total_charge_energy_sf = static_cast<int16_t>(c16.u);
-
-            float active_power = varta_flex.battery_active_power * get_sun_spec_scale_factor(varta_flex.battery_active_power_sf);
-            float apparent_power = varta_flex.battery_apparent_power * get_sun_spec_scale_factor(varta_flex.battery_apparent_power_sf);
-            float total_charge_energy = varta_flex.battery_total_charge_energy * get_sun_spec_scale_factor(varta_flex.battery_total_charge_energy_sf);
-
-            meters.update_value(slot, table->index[read_index + 1], active_power);
-            meters.update_value(slot, table->index[read_index + 2], apparent_power);
-            meters.update_value(slot, table->index[read_index + 3], total_charge_energy);
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::InstalledCapacitySF) {
+            varta_flex.battery_installed_capacity_sf = static_cast<int16_t>(c16.u);
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::ActivePowerScaled_Virtual) {
+            value = varta_flex.battery_active_power * get_sun_spec_scale_factor(varta_flex.battery_active_power_sf);
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::ApparentPowerScaled_Virtual) {
+            value = varta_flex.battery_apparent_power * get_sun_spec_scale_factor(varta_flex.battery_apparent_power_sf);
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::TotalChargeEnergyScaled_Virtual) {
+            value = varta_flex.battery_total_charge_energy * get_sun_spec_scale_factor(varta_flex.battery_total_charge_energy_sf);
+        }
+        else if (spec->start_address == VARTAFlexBatteryAddress::InstalledCapacityScaled_Virtual) {
+            value = varta_flex.battery_installed_capacity * get_sun_spec_scale_factor(varta_flex.battery_installed_capacity_sf);
         }
     }
     else if (is_solis_hybrid_inverter_battery_meter()) {
-        if (register_start_address == SolisHybridInverterBatteryAddress::BatteryCurrent) {
-            solis_hybrid_inverter.battery_current = fabs(value);
+        if (spec->start_address == SolisHybridInverterBatteryAddress::BatteryCurrent) {
+            solis_hybrid_inverter.battery_current = value;
         }
-        else if (register_start_address == SolisHybridInverterBatteryAddress::BatteryCurrentDirection) {
+        else if (spec->start_address == SolisHybridInverterBatteryAddress::BatteryCurrentDirection) {
             solis_hybrid_inverter.battery_current_direction = c16.u;
-
-            float current_signed = solis_hybrid_inverter.battery_current;
-
-            if (solis_hybrid_inverter.battery_current_direction != 0) { // 0 = charge, 1 = discharge
-                current_signed = zero_safe_negation(current_signed);
-            }
-
-            meters.update_value(slot, table->index[read_index + 1], current_signed);
         }
-        else if (register_start_address == SolisHybridInverterBatteryAddress::BatteryPower) {
-            float power_signed = fabs(value);
+        else if (spec->start_address == SolisHybridInverterBatteryAddress::BatteryCurrentSigned_Virtual) {
+            value = solis_hybrid_inverter.battery_current;
 
             if (solis_hybrid_inverter.battery_current_direction != 0) { // 0 = charge, 1 = discharge
-                power_signed = zero_safe_negation(power_signed);
+                value = zero_safe_negation(value);
             }
+        }
+        else if (spec->start_address == SolisHybridInverterBatteryAddress::BatteryPower) {
+            solis_hybrid_inverter.battery_power = value;
+        }
+        else if (spec->start_address == SolisHybridInverterBatteryAddress::BatteryPowerSigned_Virtual) {
+            value = solis_hybrid_inverter.battery_power;
 
-            meters.update_value(slot, table->index[read_index + 1], power_signed);
+            if (solis_hybrid_inverter.battery_current_direction != 0) { // 0 = charge, 1 = discharge
+                value = zero_safe_negation(value);
+            }
         }
     }
     else if (is_solis_hybrid_inverter_load_meter()) {
-        if (register_start_address == SolisHybridInverterLoadAddress::HouseLoadPower) {
+        if (spec->start_address == SolisHybridInverterLoadAddress::HouseLoadPower) {
             solis_hybrid_inverter.house_load_power = value;
         }
-        else if (register_start_address == SolisHybridInverterLoadAddress::BackupLoadPower) {
-            float power = solis_hybrid_inverter.house_load_power + value;
-
-            meters.update_value(slot, table->index[read_index + 1], power);
-            meters.update_value(slot, table->index[read_index + 2], power);
+        else if (spec->start_address == SolisHybridInverterLoadAddress::BackupLoadPower) {
+            solis_hybrid_inverter.backup_load_power = value;
+        }
+        else if (spec->start_address == SolisHybridInverterLoadAddress::TotalLoadPower_Virtual
+              || spec->start_address == SolisHybridInverterLoadAddress::TotalLoadPowerSigned_Virtual) {
+            value = solis_hybrid_inverter.house_load_power + solis_hybrid_inverter.backup_load_power;
         }
     }
     else if (is_solis_hybrid_inverter_pv_meter()) {
-        if (register_start_address == SolisHybridInverterPVAddress::DCVoltage1) {
+        if (spec->start_address == SolisHybridInverterPVAddress::DCVoltage1) {
             solis_hybrid_inverter.dc_voltage_1 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCCurrent1) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCCurrent1) {
             solis_hybrid_inverter.dc_current_1 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCVoltage2) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCVoltage2) {
             solis_hybrid_inverter.dc_voltage_2 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCCurrent2) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCCurrent2) {
             solis_hybrid_inverter.dc_current_2 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCVoltage3) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCVoltage3) {
             solis_hybrid_inverter.dc_voltage_3 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCCurrent3) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCCurrent3) {
             solis_hybrid_inverter.dc_current_3 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCVoltage4) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCVoltage4) {
             solis_hybrid_inverter.dc_voltage_4 = value;
         }
-        else if (register_start_address == SolisHybridInverterPVAddress::DCCurrent4) {
+        else if (spec->start_address == SolisHybridInverterPVAddress::DCCurrent4) {
             solis_hybrid_inverter.dc_current_4 = value;
-
+        }
+        else if (spec->start_address == SolisHybridInverterPVAddress::AverageDCVoltage_Virtual) {
             float voltage_sum = 0.0f;
             float voltage_count = 0.0f;
 
@@ -1961,60 +1893,57 @@ bool MeterModbusTCP::parse_next()
                 ++voltage_count;
             }
 
-            float voltage_avg = voltage_sum / voltage_count;
-
-            float current_sum = solis_hybrid_inverter.dc_current_1
-                              + solis_hybrid_inverter.dc_current_2
-                              + solis_hybrid_inverter.dc_current_3
-                              + solis_hybrid_inverter.dc_current_4;
-
-            meters.update_value(slot, table->index[read_index + 1], voltage_avg);
-            meters.update_value(slot, table->index[read_index + 2], current_sum);
+            value = voltage_sum / voltage_count;
+        }
+        else if (spec->start_address == SolisHybridInverterPVAddress::TotalDCCurrent_Virtual) {
+            value = solis_hybrid_inverter.dc_current_1
+                  + solis_hybrid_inverter.dc_current_2
+                  + solis_hybrid_inverter.dc_current_3
+                  + solis_hybrid_inverter.dc_current_4;
         }
     }
     else if (is_growatt_hybrid_inverter_grid_meter()) {
-        if (register_start_address == GrowattHybridInverterGridAddress::PtouserTotalTotalForwardPower) {
+        if (spec->start_address == GrowattHybridInverterGridAddress::PtouserTotalTotalForwardPower) {
             growatt_hybrid_inverter.grid_forward_power = value;
         }
-        else if (register_start_address == GrowattHybridInverterGridAddress::PtogridTotalTotalReversePower) {
+        else if (spec->start_address == GrowattHybridInverterGridAddress::PtogridTotalTotalReversePower) {
             growatt_hybrid_inverter.grid_reverse_power = value;
-
-            float grid_power = growatt_hybrid_inverter.grid_forward_power
-                             - growatt_hybrid_inverter.grid_reverse_power;
-
-            meters.update_value(slot, table->index[read_index + 1], grid_power);
+        }
+        else if (spec->start_address == GrowattHybridInverterGridAddress::TotalPowerSigned_Virtual) {
+            value = growatt_hybrid_inverter.grid_forward_power - growatt_hybrid_inverter.grid_reverse_power;
         }
     }
     else if (is_growatt_hybrid_inverter_battery_meter()) {
-        if (register_start_address == GrowattHybridInverterBatteryAddress::IbatBatteryCurrent) {
+        if (spec->start_address == GrowattHybridInverterBatteryAddress::IbatBatteryCurrent) {
             growatt_hybrid_inverter.battery_current = value;
         }
-        else if (register_start_address == GrowattHybridInverterBatteryAddress::PdischrDischargePower) {
+        else if (spec->start_address == GrowattHybridInverterBatteryAddress::PdischrDischargePower) {
             growatt_hybrid_inverter.battery_discharge_power = value;
         }
-        else if (register_start_address == GrowattHybridInverterBatteryAddress::PchrChargePower) {
-            growatt_hybrid_inverter.battery_charge_power = value;
+        else if (spec->start_address == GrowattHybridInverterBatteryAddress::PchrChargePower) {
+            growatt_hybrid_inverter.battery_power_signed = value - growatt_hybrid_inverter.battery_discharge_power;
+        }
+        else if (spec->start_address == GrowattHybridInverterBatteryAddress::BatteryCurrentSigned_Virtual) {
+            value = growatt_hybrid_inverter.battery_current;
 
-            float battery_power = growatt_hybrid_inverter.battery_charge_power
-                                - growatt_hybrid_inverter.battery_discharge_power;
-
-            float battery_current = growatt_hybrid_inverter.battery_current;
-
-            if (battery_power < 0.0f) {
-                battery_current = zero_safe_negation(fabs(battery_current));
+            if (growatt_hybrid_inverter.battery_power_signed < 0.0f) {
+                value = zero_safe_negation(value);
             }
-
-            meters.update_value(slot, table->index[read_index + 1], battery_current);
-            meters.update_value(slot, table->index[read_index + 2], battery_power);
+        }
+        else if (spec->start_address == GrowattHybridInverterBatteryAddress::BatteryPowerSigned_Virtual) {
+            value = growatt_hybrid_inverter.battery_power_signed;
         }
     }
     else if (is_growatt_hybrid_inverter_load_meter()) {
-        if (register_start_address == GrowattHybridInverterLoadAddress::PtoloadTotalTotalLoadPower) {
-            meters.update_value(slot, table->index[read_index + 1], value);
+        if (spec->start_address == GrowattHybridInverterLoadAddress::PtoloadTotalTotalLoadPower) {
+            growatt_hybrid_inverter.total_load_power = value;
+        }
+        else if (spec->start_address == GrowattHybridInverterLoadAddress::TotalLoadPowerSigned_Virtual) {
+            value = growatt_hybrid_inverter.total_load_power;
         }
     }
     else if (is_fronius_verto_plus_battery_meter()) {
-        size_t start_address = register_start_address - fronius_verto_plus.start_address_shift;
+        size_t start_address = spec->start_address - fronius_verto_plus.start_address_shift;
 
         if (start_address == FroniusVertoPlusBatteryIntegerAddress::DCA_SF) {
             fronius_verto_plus.dca_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
@@ -2061,51 +1990,51 @@ bool MeterModbusTCP::parse_next()
         }
         else if (start_address == FroniusVertoPlusBatteryIntegerAddress::ChaState_SF) {
             fronius_verto_plus.chastate_sf = static_cast<int16_t>(c16.u); // SunSpec: sunssf
-
-            float dca_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dca_sf);
-            float dcv_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dcv_sf);
-            float dcw_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dcw_sf);
-            float dcwh_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dcwh_sf);
-            float chastate_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.chastate_sf);
-
-            float charge_dca = fronius_verto_plus.charge_dca * dca_scale_factor;
-            float charge_dcv = fronius_verto_plus.charge_dcv * dcv_scale_factor;
-            float charge_dcw = fronius_verto_plus.charge_dcw * dcw_scale_factor;
-
-            float discharge_dca = fronius_verto_plus.discharge_dca * dca_scale_factor;
-            float discharge_dcv = fronius_verto_plus.discharge_dcv * dcv_scale_factor;
-            float discharge_dcw = fronius_verto_plus.discharge_dcw * dcw_scale_factor;
-
-            float current_charge_discharge_diff = charge_dca - discharge_dca; // One of the two value is always 0A
-            float voltage = std::max(charge_dcv, discharge_dcv); // In firmware versions <= 1.30 one of the two values is always 0V. In firmware versions >= 1.31 they are the same
-            float power_charge_discharge_diff = charge_dcw - discharge_dcw; // One of the two value is always 0W
-            float state_of_charge = fronius_verto_plus.chastate * chastate_scale_factor;
-            float energy_charge = fronius_verto_plus.charge_dcwh * dcwh_scale_factor * 0.001f;
-            float energy_discharge = fronius_verto_plus.discharge_dcwh * dcwh_scale_factor * 0.001f;
-
-            meters.update_value(slot, table->index[read_index + 1], current_charge_discharge_diff);
-            meters.update_value(slot, table->index[read_index + 2], voltage);
-            meters.update_value(slot, table->index[read_index + 3], power_charge_discharge_diff);
-            meters.update_value(slot, table->index[read_index + 4], state_of_charge);
-            meters.update_value(slot, table->index[read_index + 5], energy_charge);
-            meters.update_value(slot, table->index[read_index + 6], energy_discharge);
         }
-    }
-    else if (is_qcells_string_inverter_inverter_meter()) {
-        if (register_start_address == QCellsStringInverterAddress::OutputPower) {
-            meters.update_value(slot, table->index[read_index + 1], zero_safe_negation(value));
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryCurrent_Virtual) {
+            float dca_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dca_sf);
+            float charge_dca       = fronius_verto_plus.charge_dca    * dca_scale_factor;
+            float discharge_dca    = fronius_verto_plus.discharge_dca * dca_scale_factor;
+
+            value = charge_dca - discharge_dca; // One of the two value is always 0A
+        }
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryVoltage_Virtual) {
+            float dcv_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dcv_sf);
+            float charge_dcv       = fronius_verto_plus.charge_dcv    * dcv_scale_factor;
+            float discharge_dcv    = fronius_verto_plus.discharge_dcv * dcv_scale_factor;
+
+            value = std::max(charge_dcv, discharge_dcv); // In firmware versions <= 1.30 one of the two values is always 0V. In firmware versions >= 1.31 they are the same
+        }
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryPower_Virtual) {
+            float dcw_scale_factor = get_sun_spec_scale_factor(fronius_verto_plus.dcw_sf);
+            float charge_dcw       = fronius_verto_plus.charge_dcw    * dcw_scale_factor;
+            float discharge_dcw    = fronius_verto_plus.discharge_dcw * dcw_scale_factor;
+
+            value = charge_dcw - discharge_dcw; // One of the two value is always 0W
+        }
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryStateOfCharge_Virtual) {
+            value = fronius_verto_plus.chastate * get_sun_spec_scale_factor(fronius_verto_plus.chastate_sf);
+        }
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryChargeEnergy_Virtual) {
+            value = fronius_verto_plus.charge_dcwh * get_sun_spec_scale_factor(fronius_verto_plus.dcwh_sf);
+        }
+        else if (start_address == FroniusVertoPlusBatteryIntegerAddress::BatteryDischargeEnergy_Virtual) {
+            value = fronius_verto_plus.discharge_dcwh * get_sun_spec_scale_factor(fronius_verto_plus.dcwh_sf);
         }
     }
 
 #include "generated/meter_modbus_tcp_calculate_values.inc"
 
-    if (table->index[read_index] != VALUE_INDEX_META && table->index[read_index] != VALUE_INDEX_DEBUG) {
-        meters.update_value(slot, table->index[read_index], value);
+    if (spec->start_address >= START_ADDRESS_VIRTUAL_BASE) {
+        trace("m%lu i%zu v %f",
+              slot,
+              read_index,
+              static_cast<double>(value));
     }
 
-    register_buffer_index += register_count;
-    register_start_address += register_count;
-    read_index = (read_index + 1) % table->specs_length;
+    if (table->index[read_index] < VALUE_INDEX_CUT_OFF) {
+        meters.update_value(slot, table->index[read_index], value);
+    }
 
     return true;
 }

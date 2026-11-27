@@ -28,7 +28,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Fox ESS H3 AC3 Hybrid Inverter',
-        'virtual_meter': ('Fox ESS H3 AC3 Hybrid Inverter', 'Inverter'),
+        'table_id': 'Fox ESS H3 AC3 Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -120,7 +122,9 @@ specs = [
     },
     {
         'name': 'Fox ESS H3 AC3 Hybrid Inverter Grid',
-        'virtual_meter': ('Fox ESS H3 AC3 Hybrid Inverter', 'Grid'),
+        'table_id': 'Fox ESS H3 AC3 Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -129,6 +133,13 @@ specs = [
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 32009,
                 'value_type': 'U32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Smart Meter Export Daily [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32011,
+                'value_type': 'U16',
                 'scale_factor': 0.1,
             },
             {
@@ -163,7 +174,9 @@ specs = [
     },
     {
         'name': 'Fox ESS H3 AC3 Hybrid Inverter Battery',
-        'virtual_meter': ('Fox ESS H3 AC3 Hybrid Inverter', 'Battery'),
+        'table_id': 'Fox ESS H3 AC3 Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -209,6 +222,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Battery Charge Energy Daily [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32005,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Battery Discharge Energy Total [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 32006,
@@ -219,7 +239,9 @@ specs = [
     },
     {
         'name': 'Fox ESS H3 AC3 Hybrid Inverter Load',
-        'virtual_meter': ('Fox ESS H3 AC3 Hybrid Inverter', 'Load'),
+        'table_id': 'Fox ESS H3 AC3 Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -252,7 +274,9 @@ specs = [
     },
     {
         'name': 'Fox ESS H3 AC3 Hybrid Inverter PV',
-        'virtual_meter': ('Fox ESS H3 AC3 Hybrid Inverter', 'PV'),
+        'table_id': 'Fox ESS H3 AC3 Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -321,9 +345,11 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Inverter'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -398,6 +424,12 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Reserved',  # this register is marked as reserved in the documentation, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39140,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Inverter Temperature [0.1 °C]',
                 'value_id': 'Temperature',
                 'start_address': 39141,
@@ -423,9 +455,11 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter Grid',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Grid'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter Grid',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -441,6 +475,22 @@ specs = [
                 'name': 'Smart Meter Export Total [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 39613,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+                'variants': ['Pro'],
+            },
+            {
+                'name': 'Smart Meter Export Today [0.01 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39615,
+                'value_type': 'U32BE',
+                'scale_factor': 0.01,
+                'variants': ['Smart'],
+            },
+            {
+                'name': 'Smart Meter Export Today [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39615,
                 'value_type': 'U32BE',
                 'scale_factor': 0.1,
                 'variants': ['Pro'],
@@ -462,32 +512,174 @@ specs = [
                 'variants': ['Pro'],
             },
             {
-                'name': 'Smart Meter Power Phase R [0.1 W]',
+                'name': 'Smart Meter Voltage Phase R [0.1 V]',
+                'value_id': 'VoltageL1N',
+                'start_address': 38802,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Smart Meter Voltage Phase S [0.1 V]',
+                'value_id': 'VoltageL2N',
+                'start_address': 38804,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Smart Meter Voltage Phase T [0.1 V]',
+                'value_id': 'VoltageL3N',
+                'start_address': 38806,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Smart Meter Current Phase R [0.001 A]',
+                'value_id': 'CurrentL1ImExSum',
+                'start_address': 38808,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Current Phase S [0.001 A]',
+                'value_id': 'CurrentL2ImExSum',
+                'start_address': 38810,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Current Phase T [0.001 A]',
+                'value_id': 'CurrentL3ImExSum',
+                'start_address': 38812,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Active Power Total [0.1 W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': 38814,
+                'value_type': 'S32BE',
+                'scale_factor': -0.1,
+            },
+            {
+                'name': 'Smart Meter Active Power Phase R [0.1 W]',
                 'value_id': 'PowerActiveL1ImExDiff',
                 'start_address': 38816,
                 'value_type': 'S32BE',
                 'scale_factor': -0.1,
             },
             {
-                'name': 'Smart Meter Power Phase S [0.1 W]',
+                'name': 'Smart Meter Active Power Phase S [0.1 W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 38818,
                 'value_type': 'S32BE',
                 'scale_factor': -0.1,
             },
             {
-                'name': 'Smart Meter Power Phase T [0.1 W]',
+                'name': 'Smart Meter Active Power Phase T [0.1 W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 38820,
                 'value_type': 'S32BE',
                 'scale_factor': -0.1,
             },
+            {
+                'name': 'Smart Meter Reactive Power Total [0.1 var]',
+                'value_id': 'PowerReactiveLSumIndCapDiff',
+                'start_address': 38822,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Reactive Power Phase R [0.1 var]',
+                'value_id': 'PowerReactiveL1IndCapDiff',
+                'start_address': 38824,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Reactive Power Phase S [0.1 var]',
+                'value_id': 'PowerReactiveL2IndCapDiff',
+                'start_address': 38826,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Reactive Power Phase T [0.1 var]',
+                'value_id': 'PowerReactiveL3IndCapDiff',
+                'start_address': 38828,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Apparent Power Total [0.1 VA]',
+                'value_id': 'PowerApparentLSumImExDiff',
+                'start_address': 38830,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Apparent Power Phase R [0.1 VA]',
+                'value_id': 'PowerApparentL1ImExDiff',
+                'start_address': 38832,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Apparent Power Phase S [0.1 VA]',
+                'value_id': 'PowerApparentL2ImExDiff',
+                'start_address': 38834,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Apparent Power Phase T [0.1 VA]',
+                'value_id': 'PowerApparentL3ImExDiff',
+                'start_address': 38836,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,  # FIXME: sign?
+            },
+            {
+                'name': 'Smart Meter Power Factor Total [0.001]',
+                'value_id': 'PowerFactorL1Directional',
+                'start_address': 38838,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Power Factor Phase R [0.001]',
+                'value_id': 'PowerFactorL2Directional',
+                'start_address': 38840,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Power Factor Phase S [0.001]',
+                'value_id': 'PowerFactorL3Directional',
+                'start_address': 38842,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Power Factor Phase T [0.001]',
+                'value_id': 'PowerFactorLSumDirectional',
+                'start_address': 38844,
+                'value_type': 'S32BE',
+                'scale_factor': 0.001,
+            },
+            {
+                'name': 'Smart Meter Frequency Total [0.01 Hz]',
+                'value_id': 'FrequencyLAvg',
+                'start_address': 38846,
+                'value_type': 'S32BE',
+                'scale_factor': 0.01,
+            },
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 1',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Battery 1'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 1',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery 1',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -545,7 +737,7 @@ specs = [
                 'value_type': 'U16',
             },
             {
-                'name': 'Total Charge Energy  [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 2 is offline
+                'name': 'Total Charge Energy [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 2 is offline
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -553,7 +745,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Charge Energy  [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 2 is offline
+                'name': 'Total Charge Energy [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 2 is offline
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -561,7 +753,23 @@ specs = [
                 'variants': ['Pro'],
             },
             {
-                'name': 'Total Discharge Energy  [0.01 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 2 is offline
+                'name': 'Today Charge Energy [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.01,
+                'variants': ['Smart'],
+            },
+            {
+                'name': 'Today Charge Energy [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+                'variants': ['Pro'],
+            },
+            {
+                'name': 'Total Discharge Energy [0.01 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 2 is offline
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -569,7 +777,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Discharge Energy  [0.1 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 2 is offline
+                'name': 'Total Discharge Energy [0.1 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 2 is offline
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -579,9 +787,11 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 2',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Battery 2'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 2',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery 2',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -639,7 +849,7 @@ specs = [
                 'value_type': 'U16',
             },
             {
-                'name': 'Total Charge Energy  [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'name': 'Total Charge Energy [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -647,7 +857,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Charge Energy  [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'name': 'Total Charge Energy [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -655,7 +865,23 @@ specs = [
                 'variants': ['Pro'],
             },
             {
-                'name': 'Total Discharge Energy  [0.01 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 1 is offline
+                'name': 'Today Charge Energy [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.01,
+                'variants': ['Smart'],
+            },
+            {
+                'name': 'Today Charge Energy [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+                'variants': ['Pro'],
+            },
+            {
+                'name': 'Total Discharge Energy [0.01 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 1 is offline
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -663,7 +889,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Discharge Energy  [0.1 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 1 is offline
+                'name': 'Total Discharge Energy [0.1 kWh]',  # this is the combined discharge energy of both batteries, only show if battery 1 is offline
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -673,9 +899,11 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 1 And 2',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Battery 1 And 2'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter Battery 1 Plus 2',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery 1 Plus 2',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -767,7 +995,7 @@ specs = [
                 'scale_factor': -1.0,
             },
             {
-                'name': 'Total Charge Energy  [0.01 kWh]',
+                'name': 'Total Charge Energy [0.01 kWh]',
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -775,7 +1003,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Charge Energy  [0.1 kWh]',
+                'name': 'Total Charge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCCharge',
                 'start_address': 39605,
                 'value_type': 'U32BE',
@@ -783,7 +1011,23 @@ specs = [
                 'variants': ['Pro'],
             },
             {
-                'name': 'Total Discharge Energy  [0.01 kWh]',
+                'name': 'Today Charge Energy [0.01 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.01,
+                'variants': ['Smart'],
+            },
+            {
+                'name': 'Today Charge Energy [0.1 kWh]',  # this is the combined charge energy of both batteries, only show if battery 1 is offline
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39607,
+                'value_type': 'U32BE',
+                'scale_factor': 0.1,
+                'variants': ['Pro'],
+            },
+            {
+                'name': 'Total Discharge Energy [0.01 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -791,7 +1035,7 @@ specs = [
                 'variants': ['Smart'],
             },
             {
-                'name': 'Total Discharge Energy  [0.1 kWh]',
+                'name': 'Total Discharge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 39609,
                 'value_type': 'U32BE',
@@ -801,9 +1045,11 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter Load',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'Load'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter Load',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -850,14 +1096,16 @@ specs = [
         ],
     },
     {
-        'name': 'Fox ESS H3 {variant} Hybrid Inverter PV',
-        'virtual_meter': ('Fox ESS H3 {variant} Hybrid Inverter', 'PV'),
         'variants': ['Smart', 'Pro'],
+        'name': 'Fox ESS H3 {variant} Hybrid Inverter PV',
+        'table_id': 'Fox ESS H3 {variant} Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
             {
-                'name': 'Solar Energy Total [0.1 kWh]',
+                'name': 'Solar Energy Total [0.01 kWh]',
                 'value_id': 'EnergyPVSumExport',
                 'start_address': 39601,
                 'value_type': 'U32BE',
@@ -887,12 +1135,6 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
-                'name': 'PV1 Power [W]',
-                'value_id': 'PowerPV1Export',
-                'start_address': 39279,
-                'value_type': 'U32BE',
-            },
-            {
                 'name': 'PV2 Voltage [0.1 V]',
                 'value_id': 'VoltagePV2',
                 'start_address': 39072,
@@ -905,12 +1147,6 @@ specs = [
                 'start_address': 39073,
                 'value_type': 'U16',
                 'scale_factor': 0.01,
-            },
-            {
-                'name': 'PV2 Power [W]',
-                'value_id': 'PowerPV2Export',
-                'start_address': 39281,
-                'value_type': 'U32BE',
             },
             {
                 'name': 'PV3 Voltage [0.1 V]',
@@ -927,12 +1163,6 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
-                'name': 'PV3 Power [W]',
-                'value_id': 'PowerPV3Export',
-                'start_address': 39283,
-                'value_type': 'U32BE',
-            },
-            {
                 'name': 'PV4 Voltage [0.1 V]',
                 'value_id': 'VoltagePV4',
                 'start_address': 39076,
@@ -945,12 +1175,6 @@ specs = [
                 'start_address': 39077,
                 'value_type': 'U16',
                 'scale_factor': 0.01,
-            },
-            {
-                'name': 'PV4 Power [W]',
-                'value_id': 'PowerPV4Export',
-                'start_address': 39285,
-                'value_type': 'U32BE',
             },
             {
                 'name': 'PV5 Voltage [0.1 V]',
@@ -966,13 +1190,6 @@ specs = [
                 'start_address': 39079,
                 'value_type': 'U16',
                 'scale_factor': 0.01,
-                'variants': ['Pro'],
-            },
-            {
-                'name': 'PV5 Power [W]',
-                'value_id': 'PowerPV5Export',
-                'start_address': 39287,
-                'value_type': 'U32BE',
                 'variants': ['Pro'],
             },
             {
@@ -992,13 +1209,6 @@ specs = [
                 'variants': ['Pro'],
             },
             {
-                'name': 'PV6 Power [W]',
-                'value_id': 'PowerPV6Export',
-                'start_address': 39289,
-                'value_type': 'U32BE',
-                'variants': ['Pro'],
-            },
-            {
                 'name': 'PV Voltage Average [V]',
                 'value_id': 'VoltagePVAvg',
                 'calculate': True,
@@ -1013,6 +1223,44 @@ specs = [
                 'value_id': 'PowerPVSumExport',
                 'start_address': 39118,
                 'value_type': 'U32BE',
+            },
+            {
+                'name': 'PV1 Power [W]',
+                'value_id': 'PowerPV1Export',
+                'start_address': 39279,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'PV2 Power [W]',
+                'value_id': 'PowerPV2Export',
+                'start_address': 39281,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'PV3 Power [W]',
+                'value_id': 'PowerPV3Export',
+                'start_address': 39283,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'PV4 Power [W]',
+                'value_id': 'PowerPV4Export',
+                'start_address': 39285,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'PV5 Power [W]',
+                'value_id': 'PowerPV5Export',
+                'start_address': 39287,
+                'value_type': 'U32BE',
+                'variants': ['Pro'],
+            },
+            {
+                'name': 'PV6 Power [W]',
+                'value_id': 'PowerPV6Export',
+                'start_address': 39289,
+                'value_type': 'U32BE',
+                'variants': ['Pro'],
             },
         ],
     },

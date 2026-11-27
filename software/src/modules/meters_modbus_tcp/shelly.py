@@ -40,15 +40,15 @@ table_lookup_extras = [
                 break;
 
             case ShellyEMMonophaseMapping::L1:
-                table = &shelly_em_monophase_channel_1_as_l1_table;
+                table = &shelly_pro_em_monophase_channel_1_as_l1_table;
                 break;
 
             case ShellyEMMonophaseMapping::L2:
-                table = &shelly_em_monophase_channel_1_as_l2_table;
+                table = &shelly_pro_em_monophase_channel_1_as_l2_table;
                 break;
 
             case ShellyEMMonophaseMapping::L3:
-                table = &shelly_em_monophase_channel_1_as_l3_table;
+                table = &shelly_pro_em_monophase_channel_1_as_l3_table;
                 break;
 
             default:
@@ -65,15 +65,15 @@ table_lookup_extras = [
                 break;
 
             case ShellyEMMonophaseMapping::L1:
-                table = &shelly_em_monophase_channel_2_as_l1_table;
+                table = &shelly_pro_em_monophase_channel_2_as_l1_table;
                 break;
 
             case ShellyEMMonophaseMapping::L2:
-                table = &shelly_em_monophase_channel_2_as_l2_table;
+                table = &shelly_pro_em_monophase_channel_2_as_l2_table;
                 break;
 
             case ShellyEMMonophaseMapping::L3:
-                table = &shelly_em_monophase_channel_2_as_l3_table;
+                table = &shelly_pro_em_monophase_channel_2_as_l3_table;
                 break;
 
             default:
@@ -99,7 +99,7 @@ table_lookup_extras = [
 
         switch (shelly_pro_3em.device_profile) {
         case ShellyPro3EMDeviceProfile::Triphase:
-            table = &shelly_em_triphase_table;
+            table = &shelly_pro_3em_triphase_table;
             break;
 
         case ShellyPro3EMDeviceProfile::Monophase:
@@ -115,15 +115,15 @@ table_lookup_extras = [
                     break;
 
                 case ShellyEMMonophaseMapping::L1:
-                    table = &shelly_em_monophase_channel_1_as_l1_table;
+                    table = &shelly_pro_3em_monophase_channel_1_as_l1_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L2:
-                    table = &shelly_em_monophase_channel_1_as_l2_table;
+                    table = &shelly_pro_3em_monophase_channel_1_as_l2_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L3:
-                    table = &shelly_em_monophase_channel_1_as_l3_table;
+                    table = &shelly_pro_3em_monophase_channel_1_as_l3_table;
                     break;
 
                 default:
@@ -140,15 +140,15 @@ table_lookup_extras = [
                     break;
 
                 case ShellyEMMonophaseMapping::L1:
-                    table = &shelly_em_monophase_channel_2_as_l1_table;
+                    table = &shelly_pro_3em_monophase_channel_2_as_l1_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L2:
-                    table = &shelly_em_monophase_channel_2_as_l2_table;
+                    table = &shelly_pro_3em_monophase_channel_2_as_l2_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L3:
-                    table = &shelly_em_monophase_channel_2_as_l3_table;
+                    table = &shelly_pro_3em_monophase_channel_2_as_l3_table;
                     break;
 
                 default:
@@ -165,15 +165,15 @@ table_lookup_extras = [
                     break;
 
                 case ShellyEMMonophaseMapping::L1:
-                    table = &shelly_em_monophase_channel_3_as_l1_table;
+                    table = &shelly_pro_3em_monophase_channel_3_as_l1_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L2:
-                    table = &shelly_em_monophase_channel_3_as_l2_table;
+                    table = &shelly_pro_3em_monophase_channel_3_as_l2_table;
                     break;
 
                 case ShellyEMMonophaseMapping::L3:
-                    table = &shelly_em_monophase_channel_3_as_l3_table;
+                    table = &shelly_pro_3em_monophase_channel_3_as_l3_table;
                     break;
 
                 default:
@@ -222,9 +222,11 @@ monophase_values = [
         'value_type': 'F32LE',
     },
     {
-        'name': 'L1+L2+L3 active power [W]',
+        'name': 'Active power L1 plus L2 plus L3 [W]',
         'value_id': 'PowerActiveLSumImExDiff',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'start_address': 2007,
+        'value_type': 'F32LE',
+        'duplicate': True,
     },
     {
         'name': 'Channel 1 apparent power [VA]',
@@ -239,34 +241,58 @@ monophase_values = [
         'value_type': 'F32LE',
     },
     {
+        'name': 'Channel 1 overpower error',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 2013,
+        'value_type': 'U16',
+    },
+    {
+        'name': 'Channel 1 overvoltage error',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 2014,
+        'value_type': 'U16',
+    },
+    {
+        'name': 'Channel 1 overcurrent error',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 2015,
+        'value_type': 'U16',
+    },
+    {
         'name': 'Channel 1 frequency [Hz]',
         'value_id': 'FrequencyL1',
         'start_address': 2016,
         'value_type': 'F32LE',
     },
     {
-        'name': 'Channel 1 total active energy - perpetual count [Wh]',
+        'name': 'Channel 1 total active energy - perpetual count [0.001 kWh]',
         'value_id': 'EnergyActiveL1ImportResettable',
         'start_address': 2310,
         'value_type': 'F32LE',
-        'scale_factor': 0.001
+        'scale_factor': 0.001,
     },
     {
-        'name': 'L1+L2+L3 total active energy - perpetual count [kWh]',
+        'name': 'Total active energy L1 plus L2 plus L3 - perpetual count [0.001 kWh]',
         'value_id': 'EnergyActiveLSumImportResettable',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'start_address': 2310,
+        'value_type': 'F32LE',
+        'scale_factor': 0.001,
+        'duplicate': True,
     },
     {
-        'name': 'Channel 1 total active returned energy - perpetual count [Wh]',
+        'name': 'Channel 1 total active returned energy - perpetual count [0.001 kWh]',
         'value_id': 'EnergyActiveL1ExportResettable',
         'start_address': 2312,
         'value_type': 'F32LE',
-        'scale_factor': 0.001
+        'scale_factor': 0.001,
     },
     {
-        'name': 'L1+L2+L3 total active returned energy - perpetual count [kWh]',
+        'name': 'Total active returned energy L1 plus L2 plus L3 - perpetual count [0.001 kWh]',
         'value_id': 'EnergyActiveLSumExportResettable',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'start_address': 2312,
+        'value_type': 'F32LE',
+        'scale_factor': 0.001,
+        'duplicate': True,
     },
 ]
 
@@ -290,7 +316,57 @@ def make_monophase_values(channel, phase, start_address_offset):
 
 specs = [
     {
-        'name': 'Shelly EM Triphase',
+        'name': 'Shelly Pro EM Monophase Channel 1 As L1',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 1', 'L1', 0)
+    },
+    {
+        'name': 'Shelly Pro EM Monophase Channel 1 As L2',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 1', 'L2', 0)
+    },
+    {
+        'name': 'Shelly Pro EM Monophase Channel 1 As L3',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 1', 'L3', 0)
+    },
+    {
+        'name': 'Shelly Pro EM Monophase Channel 2 As L1',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 2', 'L1', 20)
+    },
+    {
+        'name': 'Shelly Pro EM Monophase Channel 2 As L2',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 2', 'L2', 20)
+    },
+    {
+        'name': 'Shelly Pro EM Monophase Channel 2 As L3',
+        'table_id': 'Shelly Pro EM',
+        'selection': 'primary',
+        'fixed_location': 'Unknown',
+        'register_type': 'InputRegister',
+        'values': make_monophase_values('Channel 2', 'L3', 20)
+    },
+    {
+        'name': 'Shelly Pro 3EM Triphase',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -299,6 +375,18 @@ specs = [
                 'value_id': 'CurrentNImExSum',
                 'start_address': 1007,
                 'value_type': 'F32LE',
+            },
+            {
+                'name': 'Neutral current mismatch',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1009,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Neutral overcurrent error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1010,
+                'value_type': 'U16',
             },
             {
                 'name': 'Total current [A]',
@@ -317,6 +405,24 @@ specs = [
                 'value_id': 'PowerApparentLSumImExSum',
                 'start_address': 1015,
                 'value_type': 'F32LE',
+            },
+            {
+                'name': 'Reserved 1',  # this register is marked as reserved in the documentation, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1017,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Reserved 2',  # this register is marked as reserved in the documentation, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1018,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Reserved 3',  # this register is marked as reserved in the documentation, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1019,
+                'value_type': 'U16',
             },
             {
                 'name': 'Phase A voltage [V]',
@@ -347,6 +453,24 @@ specs = [
                 'value_id': 'PowerFactorL1',
                 'start_address': 1028,
                 'value_type': 'F32LE',
+            },
+            {
+                'name': 'Phase A overpower error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1030,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase A overvoltage error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1031,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase A overcurrent error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1032,
+                'value_type': 'U16',
             },
             {
                 'name': 'Phase A frequency [Hz]',
@@ -385,6 +509,24 @@ specs = [
                 'value_type': 'F32LE',
             },
             {
+                'name': 'Phase B overpower error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1050,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase B overvoltage error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1051,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase B overcurrent error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1052,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Phase B frequency [Hz]',
                 'value_id': 'FrequencyL2',
                 'start_address': 1053,
@@ -421,119 +563,155 @@ specs = [
                 'value_type': 'F32LE',
             },
             {
+                'name': 'Phase C overpower error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1070,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase C overvoltage error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1071,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Phase C overcurrent error',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 1072,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Phase C frequency [Hz]',
                 'value_id': 'FrequencyL3',
                 'start_address': 1073,
                 'value_type': 'F32LE',
             },
             {
-                'name': 'Total active energy accumulated for all phases - perpetual count [Wh]',
+                'name': 'Total active energy accumulated for all phases - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveLSumImport',
                 'start_address': 1162,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Total active returned energy accumulated for all phases - perpetual count [Wh]',
+                'name': 'Total active returned energy accumulated for all phases - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 1164,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase A total active energy - perpetual count [Wh]',
+                'name': 'Phase A total active energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL1Import',
                 'start_address': 1182,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase A total active returned energy - perpetual count [Wh]',
+                'name': 'Phase A total active returned energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL1Export',
                 'start_address': 1184,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase B total active energy - perpetual count [Wh]',
+                'name': 'Phase B total active energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL2Import',
                 'start_address': 1202,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase B total active returned energy - perpetual count [Wh]',
+                'name': 'Phase B total active returned energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL2Export',
                 'start_address': 1204,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase C total active energy - perpetual count [Wh]',
+                'name': 'Phase C total active energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL3Import',
                 'start_address': 1222,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
             {
-                'name': 'Phase C total active returned energy - perpetual count [Wh]',
+                'name': 'Phase C total active returned energy - perpetual count [0.001 kWh]',
                 'value_id': 'EnergyActiveL3Export',
                 'start_address': 1224,
                 'value_type': 'F32LE',
-                'scale_factor': 0.001
+                'scale_factor': 0.001,
             },
         ],
     },
     {
-        'name': 'Shelly EM Monophase Channel 1 As L1',
+        'name': 'Shelly Pro 3EM Monophase Channel 1 As L1',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 1', 'L1', 0)
     },
     {
-        'name': 'Shelly EM Monophase Channel 1 As L2',
+        'name': 'Shelly Pro 3EM Monophase Channel 1 As L2',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 1', 'L2', 0)
     },
     {
-        'name': 'Shelly EM Monophase Channel 1 As L3',
+        'name': 'Shelly Pro 3EM Monophase Channel 1 As L3',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 1', 'L3', 0)
     },
     {
-        'name': 'Shelly EM Monophase Channel 2 As L1',
+        'name': 'Shelly Pro 3EM Monophase Channel 2 As L1',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 2', 'L1', 20)
     },
     {
-        'name': 'Shelly EM Monophase Channel 2 As L2',
+        'name': 'Shelly Pro 3EM Monophase Channel 2 As L2',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 2', 'L2', 20)
     },
     {
-        'name': 'Shelly EM Monophase Channel 2 As L3',
+        'name': 'Shelly Pro 3EM Monophase Channel 2 As L3',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 2', 'L3', 20)
     },
     {
-        'name': 'Shelly EM Monophase Channel 3 As L1',
+        'name': 'Shelly Pro 3EM Monophase Channel 3 As L1',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 3', 'L1', 40)
     },
     {
-        'name': 'Shelly EM Monophase Channel 3 As L2',
+        'name': 'Shelly Pro 3EM Monophase Channel 3 As L2',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 3', 'L2', 40)
     },
     {
-        'name': 'Shelly EM Monophase Channel 3 As L3',
+        'name': 'Shelly Pro 3EM Monophase Channel 3 As L3',
+        'table_id': 'Shelly Pro 3EM',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_monophase_values('Channel 3', 'L3', 40)

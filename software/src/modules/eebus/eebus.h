@@ -122,9 +122,25 @@ public:
         return module_enabled;
     }
 
+#if EEBUS_ENABLE_LPP_USECASE()
+    /**
+     * Called by the LPP use case whenever its state could have changed. Reports the limit to §9 EEG.
+     * The production counts as limited in the states "limited", and in "init" and "failsafe" if the
+     * failsafe limit limits it. limit_w is the effective production limit.
+     */
+    void report_lpp_limited(bool limited, int limit_w);
+#endif
+
+    /**
+     * Pre-configured Failsafe Production Active Power Limit of LPP (LPP-021/1) in W, -1 to use the nominal maximum power.
+     * Set by §9 EEG from its default level.
+     */
+    void set_lpp_preconfigured_failsafe(int power_w);
+
 private:
     bool module_enabled = false;
     String eebus_name{};
+    int lpp_preconfigured_failsafe_w = -1;
 
 #if EEBUS_MODE_EVSE()
     /**

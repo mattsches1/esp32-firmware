@@ -34,7 +34,6 @@ import { SubPage } from "../../ts/components/sub_page";
 import { Switch } from "../../ts/components/switch";
 import { InputHost } from "../../ts/components/input_host";
 import { __ } from "../../ts/translation";
-import "./wireguard";
 import { add_user, config_update, register, config } from "./api";
 import { ConnectionState } from "./generated/connection_state.enum";
 import { RegistrationState } from "./generated/registration_state.enum";
@@ -43,6 +42,7 @@ import { InputSelect } from "../../ts/components/input_select";
 import { ArgonType, hash } from "argon2-browser";
 import { CollapsedSection } from "../../ts/components/collapsed_section";
 import {
+    Badge,
     Button,
     Collapse,
     Container,
@@ -131,6 +131,7 @@ interface RemoteAccessState {
     };
     removeUsers: number[];
     pingState: API.getType["remote_access/ping_state"];
+    pingUseMtu: boolean;
     authMethod: string;
     invalidFeedback: string;
     authToken: string;
@@ -143,6 +144,7 @@ export class RemoteAccess extends ConfigComponent<
 > {
     resolve: (arg0?: any) => void;
     reject: (arg0?: any) => void;
+
     constructor() {
         super(
             "remote_access/config",
@@ -166,7 +168,10 @@ export class RemoteAccess extends ConfigComponent<
                 this.resolve = undefined;
                 this.reject = undefined;
             } else if (state.state === RegistrationState.Error) {
-                this.reject(state.message);
+                // The backend stores the message as a translation key (with an
+                // optional detail after a newline). Translate it so the user
+                // sees a localized error instead of the raw key.
+                this.reject(util.translate_backend_error(state.message));
                 this.resolve = undefined;
                 this.reject = undefined;
             }
@@ -177,10 +182,15 @@ export class RemoteAccess extends ConfigComponent<
         this.setState({
             status_modal_string: "",
             removeUsers: [],
+            pingUseMtu: false,
             authMethod: "password",
             invalidFeedback: "",
             authToken: "",
         });
+    }
+
+    isServiceTokenAllowed(): boolean {
+        return this.state.service_token_user_uuid === "";
     }
 
     async parseAuthorizationToken(authToken: string) {
@@ -319,6 +329,35 @@ export class RemoteAccess extends ConfigComponent<
         this.setState({ status_modal_string: "" });
     }
 
+    async runServiceTokenRegister() {
+        this.setState({
+            status_modal_string: __("remote_access.content.service_token_register_in_progress"),
+        });
+        const registrationPromise: Promise<void> = new Promise(
+            (resolve, reject) => {
+                this.resolve = resolve;
+                this.reject = reject;
+            },
+        );
+
+        await API.call("remote_access/service_token_register", {}, () =>
+            __("remote_access.script.save_failed"),
+        );
+        try {
+            await registrationPromise;
+        } catch (err) {
+            util.add_alert(
+                "service_token_register",
+                "danger",
+                () => __("remote_access.content.service_token_register_failed"),
+                () => err as string,
+            );
+            throw err;
+        } finally {
+            this.setState({ status_modal_string: "" });
+        }
+    }
+
     async registerCharger(
         cfg: util.NoExtraProperties<
             API.getType["remote_access/register"]["config"]
@@ -332,10 +371,6 @@ export class RemoteAccess extends ConfigComponent<
                 note: "",
                 login_key: "",
                 secret_key: "",
-                mgmt_charger_public: "",
-                mgmt_charger_private: "",
-                mgmt_psk: "",
-                keys: [],
             };
 
             await API.call(
@@ -408,10 +443,6 @@ export class RemoteAccess extends ConfigComponent<
                     note: "",
                     login_key: loginKey,
                     secret_key: "",
-                    mgmt_charger_public: "",
-                    mgmt_charger_private: "",
-                    mgmt_psk: "",
-                    keys: [],
                 });
             } catch (err) {
                 console.error(`Failed to login: ${err}`);
@@ -478,34 +509,6 @@ export class RemoteAccess extends ConfigComponent<
             secret_key_string = await util.blobToBase64(secret_key_blob);
         }
 
-        const mg_charger_keypair = (window as any).wireguard.generateKeypair();
-
-        const keys: util.NoExtraProperties<
-            API.getType["remote_access/register"]["keys"]
-        > = [];
-
-        for (const i of util.range(
-            0,
-            options.REMOTE_ACCESS_MAX_KEYS_PER_USER,
-        )) {
-            const charger_keypair = (window as any).wireguard.generateKeypair();
-            const web_keypair = (window as any).wireguard.generateKeypair();
-
-            const psk: string = (
-                window as any
-            ).wireguard.generatePresharedKey();
-
-            keys.push({
-                charger_public: charger_keypair.publicKey,
-                charger_private: charger_keypair.privateKey,
-                web_public: web_keypair.publicKey,
-                web_private: web_keypair.privateKey,
-                psk: psk,
-            });
-        }
-
-        const psk: string = (window as any).wireguard.generatePresharedKey();
-
         let registration_data: register;
         if (this.state.addUser.auth_token === "") {
             registration_data = {
@@ -513,10 +516,6 @@ export class RemoteAccess extends ConfigComponent<
                 note: this.state.addUser.note,
                 login_key: this.state.login_key,
                 secret_key: secret_key_string,
-                mgmt_charger_public: mg_charger_keypair.publicKey,
-                mgmt_charger_private: mg_charger_keypair.privateKey,
-                mgmt_psk: psk,
-                keys: keys,
             };
         } else {
             registration_data = {
@@ -525,10 +524,6 @@ export class RemoteAccess extends ConfigComponent<
                 auth_token: this.state.addUser.auth_token,
                 public_key: this.state.addUser.public_key,
                 user_uuid: this.state.addUser.user_id,
-                mgmt_charger_private: mg_charger_keypair.privateKey,
-                mgmt_charger_public: mg_charger_keypair.publicKey,
-                mgmt_psk: psk,
-                keys: keys,
             };
         }
 
@@ -621,10 +616,6 @@ export class RemoteAccess extends ConfigComponent<
                     login_key: loginKey,
                     note: "",
                     secret_key: "",
-                    mgmt_charger_public: "",
-                    mgmt_charger_private: "",
-                    mgmt_psk: "",
-                    keys: [],
                 });
             } catch (err) {
                 console.error(`Failed to login: ${err}`);
@@ -690,30 +681,6 @@ export class RemoteAccess extends ConfigComponent<
             secret_key_string = await util.blobToBase64(secret_key_blob);
         }
 
-        const keys: util.NoExtraProperties<
-            API.getType["remote_access/register"]["keys"]
-        > = [];
-
-        for (const i of util.range(
-            0,
-            options.REMOTE_ACCESS_MAX_KEYS_PER_USER,
-        )) {
-            const charger_keypair = (window as any).wireguard.generateKeypair();
-            const web_keypair = (window as any).wireguard.generateKeypair();
-
-            const psk: string = (
-                window as any
-            ).wireguard.generatePresharedKey();
-
-            keys.push({
-                charger_public: charger_keypair.publicKey,
-                charger_private: charger_keypair.privateKey,
-                web_public: web_keypair.publicKey,
-                web_private: web_keypair.privateKey,
-                psk: psk,
-            });
-        }
-
         let add_user_data: add_user;
         if (this.state.addUser.auth_token === "") {
             add_user_data = {
@@ -721,7 +688,6 @@ export class RemoteAccess extends ConfigComponent<
                 login_key: loginKey,
                 note: this.state.addUser.note,
                 email: this.state.addUser.email,
-                wg_keys: keys,
             };
         } else {
             add_user_data = {
@@ -730,7 +696,6 @@ export class RemoteAccess extends ConfigComponent<
                 user_uuid: this.state.addUser.user_id,
                 note: this.state.addUser.note,
                 email: this.state.addUser.email,
-                wg_keys: keys,
             };
         }
 
@@ -859,8 +824,19 @@ export class RemoteAccess extends ConfigComponent<
 
         let users: TableRow[] = [];
         for (const user of this.state.users) {
+            const isServiceTokenUser =
+                user.uuid === this.state.service_token_user_uuid;
             const row: TableRow = {
-                columnValues: [user.email],
+                columnValues: [
+                    <>
+                        <span class="me-1">{user.email}</span>
+                        {isServiceTokenUser && (
+                            <Badge pill bg="primary">
+                                {__("remote_access.content.service_token_badge")}
+                            </Badge>
+                        )}
+                    </>,
+                ],
                 onRemoveClick: async () => {
                     this.setState({
                         users: this.state.users.filter((u) => u.id != user.id),
@@ -1178,6 +1154,35 @@ export class RemoteAccess extends ConfigComponent<
                             />
                         </FormRow>
                         <CollapsedSection heading={__("remote_access.content.advanced_settings")}>
+                            {!!options.BUILD_IS_SIGNED && (
+                                <FormRow
+                                    label={__("remote_access.content.service_token_register")}
+                                    help={
+                                        this.state.service_token_timestamp_minutes != 0
+                                            ? __("remote_access.content.service_token_register_active_desc")(
+                                                  this.state.relay_host,
+                                                  util.timestamp_min_to_date(this.state.service_token_timestamp_minutes),
+                                              )
+                                            : __("remote_access.content.service_token_register_desc")(this.state.relay_host)
+                                    }
+                                >
+                                    <Button
+                                        className="w-100"
+                                        disabled={this.state.relay_host === ""}
+                                        onClick={async () => {
+                                            try {
+                                                await this.runServiceTokenRegister();
+                                            } catch {
+                                                // The alert is already shown by runServiceTokenRegister.
+                                            }
+                                        }}
+                                    >
+                                        {this.state.service_token_timestamp_minutes == 0
+                                            ? __("remote_access.content.service_token_register")
+                                            : __("remote_access.content.service_token_extend")}
+                                    </Button>
+                                </FormRow>
+                            )}
                             <FormRow label={__("remote_access.content.relay_host")} label_muted={__("remote_access.content.relay_host_muted")}>
                                 <InputHost
                                     required
@@ -1211,16 +1216,26 @@ export class RemoteAccess extends ConfigComponent<
                             <FormRow label={__("remote_access.content.mtu")} label_muted={__("remote_access.content.mtu_desc")} >
                                 <InputNumber
                                     required
-                                    min={576}
+                                    min={0}
                                     max={1440}
                                     value={this.state.mtu}
                                     onValue={(v) => this.setState({ mtu: v })}
                                 />
                             </FormRow>
                             <FormRow label={__("remote_access.content.ping")}>
+                                <div class="mb-2" onInput={(e) => e.stopPropagation()}>
+                                    <Switch
+                                        checked={this.state.pingUseMtu}
+                                        desc={__("remote_access.content.ping_use_mtu")}
+                                        onClick={(e) => this.setState({ pingUseMtu: e.currentTarget.checked })}
+                                    />
+                                    <div class="text-muted small">
+                                        {__("remote_access.content.ping_use_mtu_hint")}
+                                    </div>
+                                </div>
                                 <div class="row g-2">
                                     <div class="col">
-                                        <Button className="w-100" onClick={() => API.call("remote_access/start_ping", {}, () => __("remote_access.content.start_ping_failed"))}>
+                                        <Button className="w-100" onClick={() => API.call("remote_access/start_ping", { use_mtu: this.state.pingUseMtu }, () => __("remote_access.content.start_ping_failed"))}>
                                             {__("remote_access.content.start_ping")}
                                         </Button>
                                     </div>

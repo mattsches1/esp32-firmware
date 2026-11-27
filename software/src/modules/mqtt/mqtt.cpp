@@ -68,17 +68,38 @@ int Mqtt::unsubscribe_internal(const char *topic) {
 #pragma GCC poison esp_mqtt_client_subscribe
 #pragma GCC poison esp_mqtt_client_subscribe_single
 #pragma GCC poison esp_mqtt_client_subscribe_multiple
+
+#ifndef DEFAULT_MQTT_ENABLE
+#define DEFAULT_MQTT_ENABLE false
+#endif
+
+#ifndef DEFAULT_MQTT_BROKER_HOST
+#define DEFAULT_MQTT_BROKER_HOST ""
+#endif
+
+#ifndef DEFAULT_MQTT_BROKER_PORT
+#define DEFAULT_MQTT_BROKER_PORT 1883
+#endif
+
+#ifndef DEFAULT_MQTT_BROKER_USERNAME
+#define DEFAULT_MQTT_BROKER_USERNAME ""
+#endif
+
+#ifndef DEFAULT_MQTT_BROKER_PASSWORD
+#define DEFAULT_MQTT_BROKER_PASSWORD ""
+#endif
+
 void Mqtt::pre_setup()
 {
     // The real UID will be patched in later
     config = ConfigRoot{Config::Object({
-        {"enable_mqtt", Config::Bool(false)},
-        {"broker_host", Config::Str("", 0, 128)},
-        {"broker_port", Config::Uint16(1883)},
-        {"broker_username", Config::Str("", 0, 64)},
-        {"broker_password", Config::Str("", 0, 64)},
-        {"global_topic_prefix", Config::Str(String(OPTIONS_HOSTNAME_PREFIX()) + "/" + "ABC", 0, 64)},
-        {"client_name", Config::Str(String(OPTIONS_HOSTNAME_PREFIX()) + "-" + "ABC", 1, 64)},
+        {"enable_mqtt", Config::Bool(DEFAULT_MQTT_ENABLE)},
+        {"broker_host", Config::Str(DEFAULT_MQTT_BROKER_HOST, 0, 128)},
+        {"broker_port", Config::Uint16(DEFAULT_MQTT_BROKER_PORT)},
+        {"broker_username", Config::Str(DEFAULT_MQTT_BROKER_USERNAME, 0, 64)},
+        {"broker_password", Config::Str(DEFAULT_MQTT_BROKER_PASSWORD, 0, 64)},
+        {"global_topic_prefix", Config::Str(esp32_common.get_default_name('/'), 0, 64)},
+        {"client_name", Config::Str(esp32_common.get_default_name(), 1, 64)},
         {"interval", Config::Uint(1, 0, 24 * 60 * 60)},
         // esp_mqtt_transport_t. -1 because we don't allow MQTT_TRANSPORT_UNKNOWN.
         {"protocol", Config::Uint(MQTT_TRANSPORT_OVER_TCP - 1, MQTT_TRANSPORT_OVER_TCP - 1, MQTT_TRANSPORT_OVER_WSS - 1)},
@@ -197,10 +218,10 @@ String Mqtt::build_topic(const String &path, AddPrefix add_prefix, bool *out_sta
     return local_topic;
 }
 
-void Mqtt::subscribe(const String &path, SubscribeCallback &&callback, Retained retained, CallbackInThread callback_in_thread, AddPrefix add_prefix)
+bool Mqtt::subscribe(const String &path, SubscribeCallback &&callback, Retained retained, CallbackInThread callback_in_thread, AddPrefix add_prefix)
 {
     if (client == nullptr) {
-        return;
+        return false;
     }
 
     bool starts_with_global_topic_prefix;
@@ -209,6 +230,7 @@ void Mqtt::subscribe(const String &path, SubscribeCallback &&callback, Retained 
     bool subscribed = this->subscribe_internal(topic.c_str(), 0) >= 0;
 
     this->commands.push_back({std::move(topic), std::move(callback), retained, callback_in_thread, starts_with_global_topic_prefix, subscribed, false});
+    return true;
 }
 
 bool Mqtt::unsubscribe(const String &path, AddPrefix add_prefix)
@@ -265,14 +287,55 @@ bool Mqtt::publish(const String &topic, const String &payload, bool retain)
 //#endif
 }
 
-void Mqtt::refresh_state(const char *path)
+static ssize_t find_state_idx(const char *path)
 {
-    for (auto &reg : api.states) {
-        if (reg.path == path) {
-            reg.config->set_updated(1 << this->backend_idx);
-            return;
+    // For consistency with other uses of registration paths, the path comparison should first perform
+    // an address comparison with strings from rodata. However, this function is currently used for paths
+    // that are about 80% run-time constructed and fail the rodata address check. Therefore, the rodata
+    // check is currently skipped.
+    // if (address_is_in_rodata(path)) {
+    //     for (size_t i = 0; i < api.states.size(); ++i) {
+    //         const auto &reg = api.states[i];
+    //         if (reg.path == path) { // Address comparison, not string comparison
+    //             return static_cast<ssize_t>(i);
+    //         }
+    //     }
+    // }
+
+    const size_t path_len = strlen(path);
+
+    for (size_t i = 0; i < api.states.size(); ++i) {
+        const auto &reg = api.states[i];
+        if (reg.get_path_len() == path_len && memcmp(reg.path, path, path_len) == 0) {
+            return static_cast<ssize_t>(i);
         }
     }
+
+    return -1;
+}
+
+void Mqtt::refresh_state(const char *path)
+{
+    const ssize_t idx = find_state_idx(path);
+    if (idx >= 0) {
+        api.states[idx].config->set_updated(1 << this->backend_idx);
+    }
+}
+
+bool Mqtt::publish_state(const char *path)
+{
+    const ssize_t idx = find_state_idx(path);
+    if (idx < 0) {
+        return false;
+    }
+
+    const auto &reg = api.states[idx];
+    if (!this->publish_with_prefix(path, reg.config->to_string_except(reg.keys_to_censor, reg.get_keys_to_censor_len()))) {
+        return false;
+    }
+
+    this->state_last_send[idx] = now_us();
+    return true;
 }
 
 bool Mqtt::pushStateUpdate(size_t stateIdx, const String &payload, const String &path)
@@ -384,6 +447,10 @@ void Mqtt::onMqttConnect()
     // of the first topics (for example the global topic prefix)
     // over sending state updates.
     this->resubscribe();
+
+#if MODULE_MQTT_AUTO_DISCOVERY_AVAILABLE()
+    mqtt_auto_discovery.on_mqtt_connect();
+#endif
 }
 
 void Mqtt::onMqttDisconnect()
@@ -687,26 +754,7 @@ void Mqtt::setup()
 {
     initialized = true;
 
-    if (!api.restorePersistentConfig("mqtt/config", &config)) {
-        config.get("global_topic_prefix")->updateString(esp32_common.get_default_name('/'));
-        config.get("client_name"        )->updateString(esp32_common.get_default_name('-'));
-
-#ifdef DEFAULT_MQTT_ENABLE
-        config.get("enable_mqtt")->updateBool(DEFAULT_MQTT_ENABLE);
-#endif
-#ifdef DEFAULT_MQTT_BROKER_HOST
-        config.get("broker_host")->updateString(DEFAULT_MQTT_BROKER_HOST);
-#endif
-#ifdef DEFAULT_MQTT_BROKER_PORT
-        config.get("broker_port")->updateUint(DEFAULT_MQTT_BROKER_PORT);
-#endif
-#ifdef DEFAULT_MQTT_BROKER_USERNAME
-        config.get("broker_username")->updateString(DEFAULT_MQTT_BROKER_USERNAME);
-#endif
-#ifdef DEFAULT_MQTT_BROKER_PASSWORD
-        config.get("broker_password")->updateString(DEFAULT_MQTT_BROKER_PASSWORD);
-#endif
-    }
+    api.restorePersistentConfig("mqtt/config", &config);
 
     global_topic_prefix = this->config.get("global_topic_prefix")->asString();
     send_interval = seconds_t{this->config.get("interval")->asUint()};
@@ -1002,6 +1050,15 @@ void Mqtt::reconfigure()
     // queued in the main thread's task scheduler.
     ++config_generation;
 
+#if MODULE_MQTT_AUTO_DISCOVERY_AVAILABLE()
+    // Discovery topics and unique IDs contain the client name.
+    // Remove the old entities while the old client is still connected.
+    const bool restart_auto_discovery = client_name != config.get("client_name")->asString();
+    if (restart_auto_discovery) {
+        mqtt_auto_discovery.stop();
+    }
+#endif
+
     stop_and_destroy_client();
 
     // Update member variables from the (already saved) config.
@@ -1009,6 +1066,15 @@ void Mqtt::reconfigure()
     send_interval = seconds_t{config.get("interval")->asUint()};
     client_name = config.get("client_name")->asString();
     read_only = config.get("read_only")->asBool();
+
+#if MODULE_MQTT_AUTO_DISCOVERY_AVAILABLE()
+    if (restart_auto_discovery) {
+        // Start after the new client was created below: Auto discovery subscribes with it.
+        task_scheduler.scheduleOnce([]() {
+            mqtt_auto_discovery.start();
+        });
+    }
+#endif
 
     // Rebuild automation trigger subscriptions with the (possibly changed) prefix.
     // This must happen before create_client() so that the new command entries

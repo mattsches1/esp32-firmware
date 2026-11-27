@@ -10,19 +10,34 @@
 # - Timeout-based reconnection
 # - Full registration with a functioning management connection
 # - Server-side reachability after removing one of multiple users
+# - User-level WireGuard tunnels driven by Connect/Disconnect management
+#   commands (state updates, full handshake, disconnect cleanup, command
+#   sequence-number handling, and disable-while-open)
+# - Server-prompted user removal (PacketType::RemoveUser) closes active
+#   tunnels and drops the matching local user
+# - Service-token (support account) registration and removal
 #
-# A local HTTPS server is started to simulate the relay server.
-# For full registration tests, a WireGuard peer runs inside a Docker
+# A local HTTPS server is started to simulate the relay server for most
+# tests. For full registration tests, a WireGuard peer runs inside a Docker
 # container to simulate the relay's WireGuard endpoint. This requires
 # Docker to be installed and the host kernel to support WireGuard
 # (Linux 5.6+ or wireguard-dkms).
 # Tests require an empty user list and leave remote-access keys empty.
+#
+# Service-token tests point the device at the production relay
+# (my.warp-charger.com) instead of the local mock server. They require
+# signed firmware (signature_sodium_public_key_length != 0) and a relay
+# that is willing to issue service tokens for the test device.
+# Public-key upload tests use debug-fs and the local mock relay instead.
 
 import base64
+from contextlib import contextmanager
 import ctypes
-import ctypes.util
+import ipaddress
 import json
 import os
+from pathlib import Path
+import select
 import shutil
 import struct
 import subprocess
@@ -30,14 +45,20 @@ import tempfile
 import time
 import threading
 import uuid as uuid_mod
+from urllib.error import HTTPError
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+from tinkerforge.ip_connection import base58encode
 import tinkerforge_util as tfutil
 
 tfutil.create_parent_module(__file__, "software")
 from software.test_runner.test_context import run_testsuite, TestContext
 from software.test_runner.remote_access_snapshot import RemoteAccessSnapshot
+from software.src.modules.remote_access.tests._wireguard_relay import MANAGEMENT_PORT, USER_PORT_BASE
+from software.util import load_libsodium
+
 
 # Connection state values (from remote_access.cpp)
 STATE_DISCONNECTED = 1
@@ -52,15 +73,20 @@ TEST_CERT_NAME = "remote_access_test_cert"
 
 # WireGuard management tunnel parameters (must match remote_access.cpp)
 WG_MANAGEMENT_PORT = 51820
-WG_RELAY_IP = "10.123.123.1"
-WG_DEVICE_IP = "10.123.123.2"
-WG_SUBNET = "24"
+WG_MTU = 1280
 
 _snapshot: RemoteAccessSnapshot | None = None
 _server = None
 _wg_peer: "WireGuardTestPeer | None" = None
 _request_log: list[dict] = []
 _request_log_lock = threading.Lock()
+
+# NaCl X25519 keypair used as the seal-receiver for the last
+# _do_full_registration() call. We hold on to the private key so the
+# user-tunnel helper can unseal the per-user WireGuard private keys and PSKs
+# that the device ships (sealed) in the registration request body.
+_last_registration_nacl_priv: X25519PrivateKey | None = None
+_last_registration_nacl_pub_b64: str | None = None
 
 
 def _log_request(method: str, path: str, body: bytes) -> None:
@@ -115,10 +141,7 @@ def _password_key(password: str, salt: bytes, length: int) -> bytes:
 
 def _encrypt_user_secret(secret: bytes, key: bytes, nonce: bytes) -> bytes:
     """Create the libsodium secretbox value returned by /api/user/get_secret."""
-    library = ctypes.util.find_library("sodium")
-    if library is None:
-        raise RuntimeError("libsodium is required for the password-based relay test")
-    sodium = ctypes.CDLL(library)
+    sodium = load_libsodium()
     sodium.crypto_secretbox_easy.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
                                              ctypes.c_ulonglong, ctypes.c_void_p,
                                              ctypes.c_void_p]
@@ -138,6 +161,61 @@ def _encrypt_user_secret(secret: bytes, key: bytes, nonce: bytes) -> bytes:
 WG_DOCKER_IMAGE = "alpine:latest"
 WG_CONTAINER_NAME = "wg-ra-test"
 
+# Written into the container so both this suite and the charge-log relay can
+# discover the device without installing the test runner's Python dependencies.
+WG_DISCOVERY_SCRIPT = r"""
+import ipaddress
+import os
+import socket
+import struct
+import sys
+import time
+
+
+def discover(local, identifier, interface="wg0"):
+    index = socket.if_nametoindex(interface)
+    nonce = os.urandom(16)
+    outstanding = set()
+    with socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 1)
+        sock.bind((local, 0, 0, index))
+        for sequence in range(20):
+            # Linux computes the ICMPv6 checksum, including its pseudo-header.
+            request = struct.pack("!BBHHH", 128, 0, 0, identifier, sequence) + nonce
+            sock.sendto(request, ("ff02::1", 0, 0, index))
+            outstanding.add(sequence)
+            deadline = time.monotonic() + 0.5
+            while (remaining := deadline - time.monotonic()) > 0:
+                sock.settimeout(remaining)
+                try:
+                    reply, source = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                if len(reply) != len(request):
+                    continue
+                kind, code, _, ident, seq = struct.unpack("!BBHHH", reply[:8])
+                if (kind, code, ident) != (129, 0, identifier) or seq not in outstanding or reply[8:] != nonce:
+                    continue
+                address = ipaddress.IPv6Address(source[0])
+                if not address.is_link_local or str(address) == local or source[3] != index:
+                    continue
+                pseudo_header = (address.packed + ipaddress.IPv6Address(local).packed
+                                 + struct.pack("!I3xB", len(reply), socket.IPPROTO_ICMPV6))
+                checksum = sum(struct.unpack("!32H", pseudo_header + reply))
+                while checksum >> 16:
+                    checksum = (checksum & 0xffff) + (checksum >> 16)
+                if checksum == 0xffff:
+                    return str(address)
+    raise AssertionError(f"No valid ICMPv6 discovery reply for identifier {identifier:#x} on {interface} within 10 seconds")
+
+
+if __name__ == "__main__":
+    print(discover(sys.argv[1], int(sys.argv[2], 0),
+                   sys.argv[3] if len(sys.argv) > 3 else "wg0"))
+"""
+
 
 def _docker_available() -> bool:
     """Check if docker CLI is available and the daemon is running."""
@@ -151,6 +229,62 @@ def _docker_available() -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# libsodium bindings (ctypes) for unsealing the user-tunnel WireGuard keys
+# ---------------------------------------------------------------------------
+#
+# The device seals the relay-side WireGuard private key and shared PSK with
+# the public key the test sends in the registration body (see
+# crypto_box_seal in remote_access.cpp). We unseal them here so the test
+# WireGuard container can act as the peer. crypto_box_seal_open is not
+# exposed by the Python `cryptography` package, so we load the system
+# libsodium via ctypes.
+
+_sodium_lib: ctypes.CDLL | None = None
+
+
+def _load_sodium() -> ctypes.CDLL:
+    """Load system libsodium via ctypes (cached)."""
+    global _sodium_lib
+    if _sodium_lib is None:
+        lib = load_libsodium()
+        lib.crypto_box_seal_open.restype = ctypes.c_int
+        lib.crypto_box_seal_open.argtypes = [
+            ctypes.c_char_p,  # m (output, plaintext)
+            ctypes.c_char_p,  # c (input, ciphertext)
+            ctypes.c_ulonglong,  # clen
+            ctypes.c_char_p,  # pk (32 bytes)
+            ctypes.c_char_p,  # sk (32 bytes)
+        ]
+
+        _sodium_lib = lib
+    return _sodium_lib
+
+
+def _sealed_box_open(ciphertext: bytes, pk: bytes, sk: bytes) -> bytes:
+    """Open a crypto_box_seal ciphertext.
+
+    Args:
+        ciphertext: Sealed box (ephemeral pubkey || XSalsa20-Poly1305 ciphertext).
+        pk: Receiver's X25519 public key (32 bytes).
+        sk: Receiver's X25519 private key (32 bytes).
+
+    Returns:
+        Plaintext bytes.
+
+    Raises:
+        RuntimeError: If the box fails to open (e.g. wrong key or truncated input).
+    """
+    sodium = _load_sodium()
+    out = ctypes.create_string_buffer(len(ciphertext))
+    ret = sodium.crypto_box_seal_open(out, ciphertext, len(ciphertext), pk, sk)
+    if ret != 0:
+        raise RuntimeError(
+            "crypto_box_seal_open failed (wrong key or malformed ciphertext)"
+        )
+    return out.raw[: len(ciphertext) - 48]
+
+
 class WireGuardTestPeer:
     """Runs a WireGuard peer inside a Docker container to simulate the relay.
 
@@ -159,8 +293,8 @@ class WireGuardTestPeer:
     - Host kernel with WireGuard support (Linux 5.6+ or wireguard-dkms)
     - Port 51820/UDP available on the host
 
-    The container listens on port 51820/UDP with tunnel IP 10.123.123.1/24
-    and accepts WireGuard connections from the device at 10.123.123.2.
+    The container listens on port 51820/UDP with a random IPv6 link-local
+    address. Each device tunnel's address is learned with multicast ICMPv6 echo.
     """
 
     def __init__(self) -> None:
@@ -169,8 +303,15 @@ class WireGuardTestPeer:
         self.device_private: str = ""
         self.device_public: str = ""
         self.psk: str = ""
+        self.relay_ip = str(ipaddress.IPv6Address(b"\xfe\x80" + b"\0" * 6 + os.urandom(8)))
+        self.device_ip: str | None = None
+        self.user_peers: dict[int, str] = {}
+        self.user_addresses: dict[int, str] = {}
         self._container_running: bool = False
         self._tmpdir: str | None = None
+        self._relay_process: subprocess.Popen[str] | None = None
+        self._user_interfaces: dict[str, str] = {}
+        self._connection_interfaces: dict[int, str] = {}
 
     def generate_keys(self) -> None:
         """Generate all WireGuard keys for the management tunnel."""
@@ -200,18 +341,22 @@ class WireGuardTestPeer:
         # Write the WireGuard config file (wg-quick format)
         conf_content = (
             f"[Interface]\n"
-            f"Address = {WG_RELAY_IP}/{WG_SUBNET}\n"
+            f"Address = {self.relay_ip}/128\n"
+            f"MTU = {WG_MTU}\n"
+            f"Table = off\n"
             f"ListenPort = {WG_MANAGEMENT_PORT}\n"
             f"PrivateKey = {self.relay_private}\n"
             f"\n"
             f"[Peer]\n"
             f"PublicKey = {self.device_public}\n"
             f"PresharedKey = {self.psk}\n"
-            f"AllowedIPs = {WG_DEVICE_IP}/32\n"
+            f"AllowedIPs = ::/0\n"
         )
         conf_path = os.path.join(self._tmpdir, "wg0.conf")
         with open(conf_path, "w") as f:
             f.write(conf_content)
+        discovery_path = Path(self._tmpdir) / "discovery.py"
+        discovery_path.write_text(WG_DISCOVERY_SCRIPT)
 
         try:
             # Start the container:
@@ -224,12 +369,17 @@ class WireGuardTestPeer:
                     "docker", "run", "-d",
                     "--name", WG_CONTAINER_NAME,
                     "--cap-add=NET_ADMIN",
+                    "--sysctl", "net.ipv6.conf.all.disable_ipv6=0",
+                    "--sysctl", "net.ipv6.conf.default.disable_ipv6=0",
                     "-p", f"{WG_MANAGEMENT_PORT}:{WG_MANAGEMENT_PORT}/udp",
                     "-v", f"{self._tmpdir}:/etc/wireguard:ro",
+                    "-v", f"{discovery_path}:/discovery.py:ro",
                     WG_DOCKER_IMAGE,
                     "sh", "-c",
                     "apk add --no-cache wireguard-tools iproute2 python3 "
                     "&& wg-quick up wg0 "
+                    "&& ip link set wg0 multicast on "
+                    "&& ip -6 route add ff02::1/128 dev wg0 "
                     "&& sleep infinity",
                 ],
                 check=True, capture_output=True, text=True,
@@ -249,6 +399,9 @@ class WireGuardTestPeer:
             raise RuntimeError(
                 "Docker CLI not found. Install Docker to run WireGuard tests."
             ) from exc
+        except RuntimeError:
+            self.stop()
+            raise
 
     def _wait_for_ready(self, timeout: float = 30.0) -> None:
         """Wait until the WireGuard interface is up inside the container."""
@@ -256,10 +409,10 @@ class WireGuardTestPeer:
         while time.monotonic() < deadline:
             try:
                 result = subprocess.run(
-                    ["docker", "exec", WG_CONTAINER_NAME, "wg", "show", "wg0"],
+                    ["docker", "exec", WG_CONTAINER_NAME, "ip", "-6", "route", "show", "ff02::1/128"],
                     capture_output=True, text=True, timeout=5,
                 )
-                if result.returncode == 0 and "listening port" in result.stdout:
+                if result.returncode == 0 and "wg0" in result.stdout:
                     return
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 pass
@@ -280,6 +433,10 @@ class WireGuardTestPeer:
             except (FileNotFoundError, subprocess.TimeoutExpired):
                 pass
             self._container_running = False
+
+        if self._relay_process is not None:
+            self._relay_process.communicate(timeout=5)
+            self._relay_process = None
 
         if self._tmpdir:
             shutil.rmtree(self._tmpdir, ignore_errors=True)
@@ -312,21 +469,23 @@ class WireGuardTestPeer:
                                 connection_no: int, connection_uuid: bytes) -> None:
         """Send a management command packet to the device through the WireGuard tunnel.
 
-        The packet is sent from the container's wg0 IP (10.123.123.1) to the
-        device's inner socket at 10.123.123.2:12345.
+        The packet uses the address pair learned by management discovery.
 
         Packet layout is the same as the device's management protocol (see remote_access_packets.h):
         """
         assert len(connection_uuid) == 16, "connection_uuid must be exactly 16 bytes"
+        if self.device_ip is None:
+            self.discover_management()
         header = struct.pack('<HHHBB', 0x1234, 24, seq_num, 0, 0)
         command = struct.pack('<ii16s', command_id, connection_no, connection_uuid)
         packet_hex = (header + command).hex()
 
         script = (
             "import socket; "
-            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-            "s.bind(('10.123.123.1', 0)); "
-            f"s.sendto(bytes.fromhex('{packet_hex}'), ('10.123.123.2', 12345)); "
+            "s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); "
+            "index = socket.if_nametoindex('wg0'); "
+            f"s.bind(('{self.relay_ip}', 0, 0, index)); "
+            f"s.sendto(bytes.fromhex('{packet_hex}'), ('{self.device_ip}', 12345, 0, index)); "
             "s.close()"
         )
         subprocess.run(
@@ -334,18 +493,154 @@ class WireGuardTestPeer:
             check=True, capture_output=True, text=True,
         )
 
+    def send_remove_user_prompt(self, user_uuid: uuid_mod.UUID) -> None:
+        """Send a server-prompted user-removal packet to the device.
+
+        The relay-side layout (``backend/src/udp_server/packet.rs``) stores the
+        UUID as a ``u128`` inside a ``#[repr(C, packed)]`` struct without any
+        explicit endianness conversion, so the bytes that end up on the wire are
+        the native little-endian representation of ``Uuid::as_u128()`` -- i.e.
+        the canonical UUID byte order with the sequence reversed. The device
+        reverses them back when matching against its stored UUIDs.
+        """
+        raw_bytes = user_uuid.bytes
+        # u128 is little-endian on the wire (see docstring).
+        wire_uuid = raw_bytes[::-1]
+        # The relay always sends packets padded to the size of the biggest fixed
+        # packet type (32 bytes total) so that any type can be received through
+        # the same-sized socket buffer. The header reports the payload length
+        # (24 here: 16 bytes UUID + 8 bytes trailing padding) and the trailing
+        # padding is ignored by the device, which only reads the UUID.
+        padding = b'\x00' * 8
+        header = struct.pack('<HHHBB', 0x1234, 24, 0, 1, 5)
+        packet_hex = (header + wire_uuid + padding).hex()
+
+        if self.device_ip is None:
+            self.discover_management()
+        script = (
+            "import socket; "
+            "s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); "
+            "index = socket.if_nametoindex('wg0'); "
+            f"s.bind(('{self.relay_ip}', 0, 0, index)); "
+            f"s.sendto(bytes.fromhex('{packet_hex}'), ('{self.device_ip}', 12345, 0, index)); "
+            "s.close()"
+        )
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME, "python3", "-c", script],
+            check=True, capture_output=True, text=True,
+        )
+
+    def set_management_peer(self, charger_public: str, psk: str) -> None:
+        """Replace the container's management-tunnel peer with the real device keys.
+
+        ``WireGuardTestPeer.generate_keys`` allocates a placeholder charger keypair
+        that the container is initially configured with. The device, however,
+        generates its own WireGuard keys on-board during /remote_access/register
+        (see ``generate_wg_key`` in remote_access.cpp) and uses those for the
+        actual handshake. This method swaps the placeholder peer out for one
+        configured with the device-generated public key and PSK so the
+        handshake can succeed.
+
+        ``wg(8)`` requires the preshared key to be passed as a file path
+        (the ``preshared-key`` flag), not as an inline argument, so we write
+        the PSK to a temp file inside the container and reference it.
+        """
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "sh", "-c", f"printf '%s' '{psk}' > /tmp/wg_mgmt_psk"],
+            check=True, capture_output=True, text=True,
+        )
+        # Remove the placeholder peer that was added during start().
+        # Capture the placeholder public key first; self.device_public is
+        # overwritten with the real device key below.
+        placeholder_peer = self.device_public
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "wg", "set", "wg0", "peer", placeholder_peer, "remove"],
+            check=True, capture_output=True, text=True,
+        )
+        # Add the real device peer with its on-board generated public key + PSK.
+        subprocess.run(
+            [
+                "docker", "exec", WG_CONTAINER_NAME,
+                "wg", "set", "wg0",
+                "peer", charger_public,
+                "preshared-key", "/tmp/wg_mgmt_psk",
+                "allowed-ips", "::/0",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        # Keep self.device_public in sync with what the container is now
+        # actually configured for so is_peer_connected() (and any future
+        # caller that asks "who is the active peer?") sees the real key.
+        self.device_public = charger_public
+        self.device_ip = None
+
+    def start_user_relay(self) -> None:
+        """Give each user tunnel its own relay key while keeping management up."""
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "wg", "set", "wg0", "listen-port", str(MANAGEMENT_PORT)],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        script = Path(__file__).with_name("_wireguard_relay.py").read_text()
+        self._relay_process = subprocess.Popen(
+            ["docker", "exec", WG_CONTAINER_NAME, "python3", "-u", "-c", script],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        stdout = self._relay_process.stdout
+        assert stdout is not None
+        if not select.select([stdout], [], [], 5)[0] or stdout.readline().strip() != "ready":
+            raise RuntimeError("WireGuard UDP relay did not start")
+
+    def add_user_tunnel(self, charger_public: str, relay_private: str,
+                        psk: str, conn_no: int) -> None:
+        """Configure the relay with the keys generated by the device for a user."""
+        interface = f"wg-user{conn_no}"
+        config = (
+            f"[Interface]\nPrivateKey = {relay_private}\n"
+            f"ListenPort = {USER_PORT_BASE + conn_no}\n\n"
+            f"[Peer]\nPublicKey = {charger_public}\nPresharedKey = {psk}\n"
+            f"AllowedIPs = ::/0\n"
+        )
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "ip", "link", "add", interface, "type", "wireguard"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        subprocess.run(
+            ["docker", "exec", "-i", WG_CONTAINER_NAME,
+             "wg", "setconf", interface, "/dev/stdin"],
+            input=config, check=True, capture_output=True, text=True, timeout=5,
+        )
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "ip", "-6", "addr", "add", f"{self.relay_ip}/128", "dev", interface,
+             "nodad"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "ip", "link", "set", interface, "mtu", str(WG_MTU), "multicast", "on", "up"],
+            check=True, capture_output=True, text=True, timeout=5,
+        )
+        self._user_interfaces[charger_public] = interface
+        self._connection_interfaces[conn_no] = interface
+        self.user_peers[conn_no] = charger_public
+        self.user_addresses.pop(conn_no, None)
+
     def add_user_peer(self, charger_public: str, psk: str, conn_no: int) -> None:
         """Add a user-tunnel WireGuard peer to the container's wg0 interface.
 
-        The device uses IP 10.123.{conn_no}.2 inside user tunnels, so that
-        address is added to the peer's allowed-ips so WireGuard accepts the
-        handshake from the right source.
+        Handshakes do not need allowed-ips. Discovery temporarily gives this
+        peer ::/0, then pins its learned address to keep other peers reachable.
 
         Note: wg(8) requires the preshared key to be passed as a file path
         (the `preshared-key` flag), not as an inline argument, so we write the
         PSK to a temp file in the container and reference it.
         """
-        allowed_ip = f"10.123.{conn_no}.2/32"
+        self.user_peers[conn_no] = charger_public
+        self.user_addresses.pop(conn_no, None)
         # Write the PSK to a temp file inside the container so `wg` can read
         # it via `preshared-key <path>`. Using a fixed name keeps cleanup simple.
         subprocess.run(
@@ -359,8 +654,30 @@ class WireGuardTestPeer:
                 "wg", "set", "wg0",
                 "peer", charger_public,
                 "preshared-key", "/tmp/wg_user_psk",
-                "allowed-ips", allowed_ip,
             ],
+            check=True, capture_output=True, text=True,
+        )
+
+    def swap_wg0_private_key(self, relay_private: str) -> None:
+        """Replace wg0's static private key at runtime via `wg set`.
+
+        The container is initially brought up with the management tunnel's
+        relay-side private key (``relay_private = wg.relay_private``).  Each
+        user tunnel has its own device-generated relay-side key pair, so to
+        complete a user-tunnel handshake the container must use that
+        user-specific private key instead.  Calling this method invalidates
+        any existing management-tunnel session (the device sees a peer
+        handshake response with a different static public key) and is
+        intended to be used right before driving a user-tunnel Connect.
+        """
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "sh", "-c", f"printf '%s' '{relay_private}' > /tmp/wg0_priv"],
+            check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            ["docker", "exec", WG_CONTAINER_NAME,
+             "wg", "set", "wg0", "private-key", "/tmp/wg0_priv"],
             check=True, capture_output=True, text=True,
         )
 
@@ -371,7 +688,8 @@ class WireGuardTestPeer:
         try:
             result = subprocess.run(
                 ["docker", "exec", WG_CONTAINER_NAME,
-                 "wg", "show", "wg0", "latest-handshakes"],
+                 "wg", "show", self._user_interfaces.get(charger_public, "wg0"),
+                 "latest-handshakes"],
                 capture_output=True, text=True, timeout=5,
             )
             if result.returncode != 0:
@@ -387,16 +705,14 @@ class WireGuardTestPeer:
 
     def get_user_tunnel_config(self, conn_no: int) -> dict:
         """Read device configuration from the relay through a user tunnel."""
-        # wg set configures allowed-ips, but does not install a route to them.
-        subprocess.run(
-            ["docker", "exec", WG_CONTAINER_NAME, "ip", "route", "replace",
-             f"10.123.{conn_no}.2/32", "dev", "wg0"],
-            check=True, capture_output=True, text=True, timeout=5,
-        )
+        if conn_no not in self.user_addresses:
+            self.user_addresses[conn_no] = self._discover_peer(self.user_peers[conn_no], 0x5757)
+        address = self.user_addresses[conn_no]
+        interface = self._user_interfaces.get(self.user_peers[conn_no], "wg0")
         script = (
             "import urllib.request; "
             "opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); "
-            f"response = opener.open('http://10.123.{conn_no}.2/remote_access/config', timeout=3); "
+            f"response = opener.open('http://[{address}%{interface}]/remote_access/config', timeout=3); "
             "print(response.read().decode())"
         )
         result = subprocess.run(
@@ -407,21 +723,58 @@ class WireGuardTestPeer:
             raise AssertionError(f"Device unreachable through user tunnel: {result.stderr.strip()}")
         return json.loads(result.stdout)
 
+    def discover_management(self) -> None:
+        """Repeat discovery after reconnects, which choose a fresh device address."""
+        self.device_ip = self._discover_peer(self.device_public, 0x4d47)
+
+    def _discover_peer(self, public_key: str, identifier: int) -> str:
+        interface = self._user_interfaces.get(public_key, "wg0")
+
+        def execute(*args: str, timeout: float = 5) -> str:
+            result = subprocess.run(
+                ["docker", "exec", WG_CONTAINER_NAME, *args],
+                capture_output=True, text=True, timeout=timeout,
+            )
+            if result.returncode != 0:
+                raise AssertionError(f"WireGuard peer command failed: {result.stderr.strip()}")
+            return result.stdout.strip()
+
+        # Only the peer being discovered needs the wildcard. Once learned, its
+        # /128 remains valid while another peer takes over the discovery route.
+        execute("wg", "set", interface, "peer", public_key, "allowed-ips", "::/0")
+        execute("ip", "-6", "route", "replace", "ff02::1/128", "dev", interface, "src", self.relay_ip)
+        address = execute("python3", "/discovery.py", self.relay_ip, hex(identifier), interface, timeout=15)
+        address = ipaddress.IPv6Address(address)
+        if not address.is_link_local:
+            raise AssertionError(f"Discovery returned a non-link-local address: {address}")
+        address = str(address)
+        execute("wg", "set", interface, "peer", public_key, "allowed-ips", f"{address}/128")
+        execute("ip", "-6", "route", "replace", f"{address}/128", "dev", interface, "src", self.relay_ip)
+        return address
+
 
 # ---------------------------------------------------------------------------
 # Full registration helper
 # ---------------------------------------------------------------------------
 
 
-def _do_full_registration(tc: TestContext) -> WireGuardTestPeer:
+def _do_full_registration(tc: TestContext, *, user_tunnels: bool = False) -> WireGuardTestPeer:
     """Perform a full registration flow including WireGuard management connection.
 
+    With user_tunnels=True, multiplex separate user peers on the relay's UDP port.
+
     This simulates what the web frontend does during initial charger registration:
-    1. Generate WireGuard keys for both sides (relay and device)
+    1. Generate the relay-side WireGuard keys (the device generates its own
+       on-board keys, so the test only needs keys for the relay side).
     2. Set up a WireGuard interface on the test machine (acting as relay)
     3. Configure the mock HTTPS server to handle relay registration + management
     4. Call the device's /remote_access/register endpoint
     5. Wait for the management connection to become STATE_CONNECTED
+
+    The NaCl X25519 keypair used to seal charger name/note (and the relay-side
+    WireGuard private key + PSK for every user-tunnel slot) is also persisted
+    in a module-level variable so _do_full_registration_with_user_tunnel can
+    unseal the user-tunnel keys afterwards.
 
     Returns the WireGuardTestPeer instance (caller must call .stop() to clean up).
 
@@ -429,25 +782,26 @@ def _do_full_registration(tc: TestContext) -> WireGuardTestPeer:
         RuntimeError: If WireGuard setup fails.
         AssertionError: If registration or connection fails within timeout.
     """
-    global _wg_peer
+    global _wg_peer, _last_registration_nacl_priv, _last_registration_nacl_pub_b64
 
-    # 1. Generate WireGuard keys
+    # 1. Generate WireGuard keys (relay side only; the device generates its own
+    #    private/public/PSK on-board during the /remote_access/register call).
     wg = WireGuardTestPeer()
     wg.generate_keys()
 
-    # Also generate a user connection key set (required by the registration flow)
-    user_charger_private, user_charger_public = _generate_wg_keypair()
-    user_web_private, user_web_public = _generate_wg_keypair()
-    user_psk = _generate_wg_psk()
-
-    # Generate a NaCl X25519 key pair for encrypting charger name/note
-    # (the device encrypts data with this; we don't need to decrypt it in the test)
+    # Generate a NaCl X25519 key pair for encrypting charger name/note and for
+    # sealing the per-user-tunnel WireGuard private keys + PSKs. We keep it
+    # around so _extract_user_tunnel_keys can unseal them.
     nacl_priv = X25519PrivateKey.generate()
     nacl_pub_b64 = base64.b64encode(nacl_priv.public_key().public_bytes_raw()).decode()
+    _last_registration_nacl_priv = nacl_priv
+    _last_registration_nacl_pub_b64 = nacl_pub_b64
 
     # 2. Set up the WireGuard interface
     wg.start()
     _wg_peer = wg
+    if user_tunnels:
+        wg.start_user_relay()
 
     # 3. Configure mock HTTPS server to handle registration and management
     charger_uuid = str(uuid_mod.uuid4())
@@ -482,30 +836,14 @@ def _do_full_registration(tc: TestContext) -> WireGuardTestPeer:
 
     _server.set_response_fn(relay_handler)
 
-    # 4. Call the device's /remote_access/register endpoint
+    # 4. Call the device's /remote_access/register endpoint. WireGuard keys are
+    #    no longer supplied by the client: the device generates them itself
+    #    and ships the (sealed) relay-side private keys plus the device-side
+    #    public keys in the registration request to the relay.
     registration_body = {
-        "config": {
-            "enable": True,
-            "relay_host": tc.get_local_ip(),
-            "relay_port": _server.port,
-            "email": "test@example.com",
-            "cert_id": TEST_CERT_ID,
-            "mtu": 1240,
-        },
+        "config": _make_config_update(tc),
         "note": "",
         "public_key": nacl_pub_b64,
-        "mgmt_charger_private": wg.device_private,
-        "mgmt_charger_public": wg.device_public,
-        "mgmt_psk": wg.psk,
-        "keys": [
-            {
-                "charger_private": user_charger_private,
-                "charger_public": user_charger_public,
-                "psk": user_psk,
-                "web_private": user_web_private,
-                "web_public": user_web_public,
-            },
-        ],
         "user_uuid": "null",
         "auth_token": "null",
     }
@@ -516,121 +854,148 @@ def _do_full_registration(tc: TestContext) -> WireGuardTestPeer:
     if not registration_received.wait(timeout=15):
         raise AssertionError("Device did not send registration request to mock relay")
 
+    # 6. Swap the container's management peer for the device-generated keys.
+    # The device generates its own WireGuard keypair on-board during
+    # /remote_access/register (see generate_wg_key in remote_access.cpp) and
+    # sends charger.charger_pub + charger.psk in plain text inside the
+    # /api/charger/add body. Without this step the container is still
+    # configured with the test's placeholder keys and the WireGuard handshake
+    # never completes.
+    for entry in _get_request_log():
+        if "/api/charger/add" in entry["path"] or "/api/add_with_token" in entry["path"]:
+            try:
+                body = json.loads(entry["body"])
+                charger_pub = body["charger"]["charger_pub"]
+                psk = body["charger"]["psk"]
+            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise AssertionError(
+                    f"Could not extract management tunnel keys from registration body: {exc}"
+                ) from exc
+            tc.assert_true(ipaddress.IPv6Address(body["charger"]["wg_server_ip"]).is_link_local)
+            for key in body["keys"]:
+                tc.assert_true(ipaddress.IPv6Address(key["web_address"]).is_link_local)
+            wg.set_management_peer(charger_pub, psk)
+            break
+    else:
+        raise AssertionError("No /api/charger/add request found in request log")
+
     return wg
 
 
-def _do_full_registration_with_user_tunnel(
-        tc: TestContext) -> tuple["WireGuardTestPeer", str, str]:
-    """Like _do_full_registration but wires up a user-level WireGuard tunnel too.
+# ---------------------------------------------------------------------------
+# User-tunnel registration helper
+# ---------------------------------------------------------------------------
 
-    The user tunnel reuses the relay's own WireGuard key pair as the web-side
-    key, so the same container wg0 interface can respond to both the management
-    handshake and any user-level handshake.  Only one user connection key set
-    (connection_no=0, user_id=0) is provisioned.
+
+def _extract_user_tunnel_keys(
+        tc: TestContext, *, conn_no: int) -> tuple[str, str, str]:
+    """Recover the WireGuard keys needed to act as the relay for one user tunnel.
+
+    The device generates one user-tunnel key set per ``connection_no`` slot
+    during /remote_access/register, seals the relay-side WireGuard private
+    key and the shared PSK with the registration ``public_key`` (X25519), and
+    ships the sealed blobs as arrays of bytes inside the registration body.
+    We unseal them here using libsodium's ``crypto_box_seal_open`` and the
+    X25519 keypair that was last passed to ``/remote_access/register`` via
+    ``_do_full_registration``.
+
+    The device stores every WireGuard key as a 44-char base64 string (see
+    ``generate_wg_key`` in remote_access.cpp) and seals the wire-format
+    strings directly, so the unsealed relay-side WireGuard private key and
+    PSK are already in wire format and can be passed to ``wg set`` as-is.
 
     Returns:
-        (wg, user_charger_public, user_psk)
-        - wg                 : WireGuardTestPeer (call .stop() to clean up)
-        - user_charger_public: base64 public key the device uses for user tunnel
-        - user_psk           : base64 pre-shared key for the user tunnel
-
-    The caller can set up the user peer on the container with:
-        wg.add_user_peer(user_charger_public, user_psk, conn_no=0)
-    and then trigger the connection with:
-        wg.send_management_command(seq_num, 0, 0, conn_uuid)
+        (charger_public_b64, relay_private_b64, psk_b64) for the requested
+        ``connection_no``. ``relay_private_b64`` is the relay-side WireGuard
+        private key for this tunnel; the device expects the matching public
+        key (``relay_keys[i].pub``) on every handshake response it gets back,
+        so the test container must use this key as its ``wg0`` private key
+        (replacing the management-tunnel one) before driving the user tunnel.
 
     Raises:
-        RuntimeError: If WireGuard setup fails.
-        AssertionError: If registration fails within timeout.
+        AssertionError: If the expected user-tunnel entry is missing from the
+            registration body.
+        RuntimeError: If the sealed box cannot be opened.
     """
-    global _wg_peer
+    if _last_registration_nacl_priv is None:
+        raise AssertionError(
+            "No registration has been performed yet; call "
+            "_do_full_registration first"
+        )
 
-    wg = WireGuardTestPeer()
-    wg.generate_keys()
+    pk_bytes = _last_registration_nacl_priv.public_key().public_bytes_raw()
+    sk_bytes = _last_registration_nacl_priv.private_bytes_raw()
 
-    # Generate keys for the charger side of the user tunnel.
-    user_charger_private, user_charger_public = _generate_wg_keypair()
-    user_psk = _generate_wg_psk()
-    # The web (relay) side uses the same key as the management tunnel so the
-    # existing wg0 container instance can complete the user-tunnel handshake.
-    user_web_private = wg.relay_private
-    user_web_public = wg.relay_public
+    for entry in _get_request_log():
+        path = entry["path"]
+        if "/api/charger/add" not in path and "/api/add_with_token" not in path:
+            continue
+        try:
+            body = json.loads(entry["body"])
+        except json.JSONDecodeError:
+            continue
 
-    nacl_priv = X25519PrivateKey.generate()
-    nacl_pub_b64 = base64.b64encode(nacl_priv.public_key().public_bytes_raw()).decode()
+        for key in body.get("keys", []):
+            if int(key.get("connection_no", -1)) != conn_no:
+                continue
 
-    wg.start()
-    _wg_peer = wg
+            sealed_web_private = bytes(int(b) for b in key["web_private"])
+            sealed_psk = bytes(int(b) for b in key["psk"])
 
-    charger_uuid = str(uuid_mod.uuid4())
-    charger_password = base64.b64encode(os.urandom(16)).decode()
-    registration_received = threading.Event()
+            web_private = _sealed_box_open(sealed_web_private, pk_bytes, sk_bytes)
+            psk_bytes = _sealed_box_open(sealed_psk, pk_bytes, sk_bytes)
 
-    def relay_handler(method: str, path: str, body: bytes) -> tuple[int, str]:
-        _log_request(method, path, body)
-        if "/api/charger/add" in path or "/api/add_with_token" in path:
-            registration_received.set()
-            return (200, json.dumps({
-                "charger_uuid": charger_uuid,
-                "charger_password": charger_password,
-                "management_pub": wg.relay_public,
-                "user_id": str(uuid_mod.uuid4()),
-            }))
-        if "/api/management" in path:
-            return (200, json.dumps({
-                "configured_users": [1],
-                "configured_users_emails": ["test@example.com"],
-                "configured_users_uuids": [str(uuid_mod.uuid4())],
-            }))
-        return (404, '{"error": "not found"}')
+            return (
+                key["charger_public"],
+                web_private.decode("ascii"),
+                psk_bytes.decode("ascii"),
+            )
 
-    _server.set_response_fn(relay_handler)
+        raise AssertionError(
+            f"No entry for connection_no={conn_no} in registration keys"
+        )
 
-    registration_body = {
-        "config": {
-            "enable": True,
-            "relay_host": tc.get_local_ip(),
-            "relay_port": _server.port,
-            "email": "test@example.com",
-            "cert_id": TEST_CERT_ID,
-            "mtu": 1240,
-        },
-        "note": "",
-        "public_key": nacl_pub_b64,
-        "mgmt_charger_private": wg.device_private,
-        "mgmt_charger_public": wg.device_public,
-        "mgmt_psk": wg.psk,
-        "keys": [
-            {
-                "charger_private": user_charger_private,
-                "charger_public": user_charger_public,
-                "psk": user_psk,
-                "web_private": user_web_private,
-                "web_public": user_web_public,
-            },
-        ],
-        "user_uuid": "null",
-        "auth_token": "null",
-    }
+    raise AssertionError(
+        "No /api/charger/add or /api/add_with_token request found in request log"
+    )
 
-    tc.api("remote_access/register", registration_body, timeout=10)
 
-    if not registration_received.wait(timeout=15):
-        raise AssertionError("Device did not send registration request to mock relay")
+def _do_full_registration_with_user_tunnel(
+        tc: TestContext) -> tuple["WireGuardTestPeer", str, str, str]:
+    """Like _do_full_registration but also recovers the user-tunnel-0 keys.
 
-    return wg, user_charger_public, user_psk
+    Runs the full registration flow (including the management-tunnel
+    handshake) and then unseals the first user tunnel (``connection_no=0``)
+    using the NaCl X25519 keypair the device sealed against.  Tests can then
+    drive Connect/Disconnect management commands and observe the WireGuard
+    handshake via the test peer.
+
+    Returns:
+        (wg, charger_public, relay_private, psk) for the user tunnel at
+        ``connection_no=0``. ``relay_private`` is the (unsealed) relay-side
+        WireGuard private key for this tunnel; ``test_user_full_wg_handshake``
+        swaps it onto the container's wg0 so the user-tunnel handshake can
+        complete.
+
+    Raises:
+        RuntimeError: WireGuard setup fails.
+        AssertionError: Registration does not complete within timeout, or the
+            expected user-tunnel-0 entry is missing.
+    """
+    wg = _do_full_registration(tc)
+    charger_public, relay_private, psk = _extract_user_tunnel_keys(tc, conn_no=0)
+    return wg, charger_public, relay_private, psk
 
 
 def _wait_for_management_connected(tc: TestContext, *, timeout: float = 60.0) -> None:
     """Wait until the management connection slot (index 0) reports STATE_CONNECTED."""
-    def _check():
-        state = _get_connection_state(tc)
-        if state[0]["state"] != STATE_CONNECTED:
-            raise AssertionError(
-                f"Management slot state={state[0]['state']}, expected {STATE_CONNECTED} (connected)"
-            )
+    tc.wait_for(
+        lambda: tc.assert_eq(STATE_CONNECTED, _get_connection_state(tc)[0]["state"]),
+        timeout=timeout,
+    )
 
-    tc.wait_for(_check, timeout=timeout)
+    assert _wg_peer is not None
+    _wg_peer.discover_management()
 
 
 def _make_management_response_ok() -> str:
@@ -655,17 +1020,26 @@ def _make_response_fn(status: int = 200, body: str | None = None):
 
 
 def _make_config_update(tc: TestContext, enable: bool = True, **overrides) -> dict:
-    """Build a registration config update payload."""
+    """Build a config update payload for the local mock relay."""
     cfg = {
         "enable": enable,
         "relay_host": tc.get_local_ip(),
         "relay_port": _server.port if _server else 443,
         "email": "test@example.com",
         "cert_id": TEST_CERT_ID,
-        "mtu": 1240,
+        "mtu": WG_MTU,
     }
     cfg.update(overrides)
     return cfg
+
+
+def _point_at_local_relay(tc: TestContext, *, enable: bool = False) -> None:
+    """Configure the device to use the local HTTPS mock relay."""
+    tc.api(
+        "remote_access/config_update",
+        _make_config_update(tc, enable=enable),
+        timeout=3,
+    )
 
 
 def _get_connection_state(tc: TestContext) -> list[dict]:
@@ -685,13 +1059,211 @@ def _assert_all_disconnected(tc: TestContext) -> None:
 
 def _wait_for_management_request(tc: TestContext, *, timeout: float = 45.0) -> None:
     """Wait until the device sends at least one request to our mock relay server."""
-    def _check():
-        log = _get_request_log()
-        management_reqs = [r for r in log if "/api/management" in r["path"]]
-        if not management_reqs:
-            raise AssertionError("No management request received yet")
+    tc.wait_for(
+        lambda: tc.assert_true(any("/api/management" in r["path"] for r in _get_request_log())),
+        timeout=timeout,
+    )
 
-    tc.wait_for(_check, timeout=timeout)
+
+# ---------------------------------------------------------------------------
+# Service-token helpers
+# ---------------------------------------------------------------------------
+
+# Production relay used for service-token tests. The device must be configured
+# to point at this host before running the tests, otherwise the device cannot
+# fetch /api/auth/service_token and registration will fail.
+PRODUCTION_RELAY_HOST = "my.warp-charger.com"
+PRODUCTION_RELAY_PORT = 443
+
+# cert_id = -1 selects the system default CA bundle, which trusts the public CA
+# that signs my.warp-charger.com's certificate.
+PRODUCTION_CERT_ID = -1
+
+# Registration state values (from Registration State.uint8.enum, 0-indexed)
+REG_STATE_NONE = 0
+REG_STATE_IN_PROGRESS = 1
+REG_STATE_SUCCESS = 2
+REG_STATE_ERROR = 3
+
+
+def _point_at_production_relay(tc: TestContext, *, enable: bool = False) -> None:
+    """Reconfigure the device so it talks to the production relay (my.warp-charger.com).
+
+    The device keeps whatever charger UUID/password/MTU it already had. The
+    relay_host/relay_port/cert_id are overwritten so any subsequent relay
+    traffic goes to the production relay over the system-trusted CA bundle.
+
+    enable is False by default: most service-token tests trigger
+    service_token_register themselves, which flips enable=true via the
+    parse_service_token() path; starting enabled here would otherwise kick
+    off the periodic management polling against the production relay.
+    """
+    tc.api(
+        "remote_access/config_update",
+        {
+            "enable": enable,
+            "relay_host": PRODUCTION_RELAY_HOST,
+            "relay_port": PRODUCTION_RELAY_PORT,
+            "cert_id": PRODUCTION_CERT_ID,
+            "email": "test@example.com",
+            "mtu": WG_MTU,
+        },
+        timeout=3,
+    )
+
+
+def _get_registration_state(tc: TestContext) -> dict:
+    """Fetch the remote_access/registration_state."""
+    return tc.api("remote_access/registration_state")
+
+
+def _get_service_token_user_uuid(tc: TestContext) -> str:
+    """Return the current service_token_user_uuid from the device config."""
+    return tc.api("remote_access/config").get("service_token_user_uuid", "") or ""
+
+
+def _get_service_token_timestamp_minutes(tc: TestContext) -> int:
+    """Return the current service_token_timestamp_minutes from the device config.
+
+    This is the wall-clock minute (epoch / 60) when the service-token
+    registration was last refreshed. The device uses it together with the
+    24 h deadline in setup() to schedule the automatic removal task on the
+    next boot.
+    """
+    return tc.api("remote_access/config").get("service_token_timestamp_minutes", 0) or 0
+
+
+def _service_token_feature_available(tc: TestContext) -> bool:
+    """Return True if an embedded key is available for production service tokens.
+
+    Signed firmware embeds a sodium public key and sets
+    firmware_update/state.publisher (via signature_publisher). Unsigned debug
+    builds also provide the endpoint, but require an uploaded key and therefore
+    cannot exercise the production service-token tests below.
+
+    We probe via firmware_update/state instead of calling
+    /remote_access/service_token_register directly: that endpoint kicks off an
+    HTTPS GET to my.warp-charger.com in fetch_service_token() and the device
+    has only one AsyncHTTPSClient, so probing and then actually registering
+    races and the second call hits "AsyncHTTPSClient busy".
+    """
+    try:
+        state = tc.api("firmware_update/state")
+    except Exception:
+        # If we cannot reach firmware_update/state at all the device is in
+        # such a bad state that no remote-access test could pass; skip.
+        return False
+    return bool(state.get("publisher"))
+
+
+def _register_service_token(tc: TestContext, *, timeout: float = 30.0) -> None:
+    """Trigger /remote_access/service_token_register and wait for success."""
+    tc.http_request("PUT", "/remote_access/service_token_register", timeout=timeout)
+
+    tc.wait_for(
+        lambda: tc.assert_eq(REG_STATE_SUCCESS, _get_registration_state(tc)["state"]),
+        timeout=timeout,
+    )
+
+
+def _wait_for_remote_access_idle(tc: TestContext, *, timeout: float = 15.0) -> None:
+    """Wait until the firmware is ready to accept another remote_access HTTPS request.
+
+    The module shares a single AsyncHTTPSClient between all requests
+    (self-destruct, /api/auth/service_token, register, add_user, etc.). Tests
+    that issue requests back-to-back have to make sure the previous request
+    has fully released the client, otherwise the new request fails with
+    ESP_ERR_NOT_SUPPORTED / "AsyncHTTPSClient busy".
+
+    The registration state is set to InProgress at request start and only
+    updated when the next-stage callback runs, so a non-InProgress value is a
+    reliable signal that the shared client is idle.
+    """
+    tc.wait_for(
+        lambda: tc.assert_ne(REG_STATE_IN_PROGRESS, _get_registration_state(tc).get("state")),
+        timeout=timeout,
+    )
+
+
+def _reset_registration_state(tc: TestContext, *, timeout: float = 5.0) -> None:
+    """Clear the registration_state enum back to None."""
+    try:
+        tc.api("remote_access/reset_registration_state", timeout=timeout)
+    except (TimeoutError, OSError):
+        pass
+
+
+def _clear_service_token_registration(tc: TestContext) -> None:
+    """Reset the device's remote_access state so a fresh service-token
+    registration can run.
+
+    The service-token flow in firmware (parse_service_token) takes a
+    different relay path depending on whether users[] is empty:
+
+    * empty users[]   -> register_with_relay() POSTs /api/add_with_token
+                         using the auth_token from the signed service_token
+                         (the device's own credentials are not used).
+    * non-empty users -> allow_user_at_relay() PUTs /api/allow_user with
+                         the device's uuid+password. The production relay
+                         only accepts this when the device is registered with
+                         it; if the device was previously registered against
+                         the local mock relay (as happens when service-token
+                         tests run after a full_registration test in the same
+                         suite) the production relay returns 401, which the
+                         firmware surfaces as "ESP_ERR_NOT_SUPPORTED
+                         (error code 10)".
+
+    To get the device into the empty-users[] state, remove every user. The
+    last removal fires /api/selfdestruct. Point the device at the local mock
+    relay first so the self-destruct is observable via the test server's
+    request log, and wait for the request to be received before continuing.
+    """
+    # Point the device at the local mock relay so the eventual
+    # /api/selfdestruct is observable (and so any retry cannot reach the
+    # production relay).
+    _point_at_local_relay(tc, enable=False)
+    # Give the firmware time to apply the new config and stop talking to the
+    # previous relay.
+    time.sleep(1)
+    _wait_for_remote_access_idle(tc, timeout=20)
+
+    config = tc.api("remote_access/config")
+    users = list(config.get("users", []))
+    if not users:
+        _reset_registration_state(tc)
+        return
+
+    for user in users:
+        user_id = user.get("id")
+        if user_id is None or user_id == 255:
+            continue
+        _clear_request_log()
+        try:
+            tc.api("remote_access/remove_user", {"id": user_id}, timeout=10)
+        except (TimeoutError, OSError):
+            pass
+        # Wait for the local mock to receive the relay-side request
+        # (resolve_management for non-last removals, /api/selfdestruct for
+        # the last one). The default response handler logs every request.
+        try:
+            tc.wait_for(
+                lambda: tc.assert_true(bool(_get_request_log())),
+                timeout=10,
+            )
+        except Exception:
+            pass
+        # Give the firmware time to receive and process the response, and
+        # for the shared AsyncHTTPSClient to be released. The
+        # /api/management and /api/selfdestruct requests do not transition
+        # registration_state, so we cannot rely on the idle probe here.
+        time.sleep(2)
+        _wait_for_remote_access_idle(tc, timeout=20)
+
+    # After the self-destruct, the firmware's apply_config() runs and may
+    # reschedule the management loop. Give it time to settle.
+    time.sleep(1)
+    _wait_for_remote_access_idle(tc, timeout=20)
+    _reset_registration_state(tc)
 
 
 def suite_setup(tc: TestContext) -> None:
@@ -722,12 +1294,9 @@ def suite_teardown(tc: TestContext) -> None:
             errors.append(exc)
 
     # Stop the tunnel before removing the test user and its keys.
-    attempt(lambda: tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3))
-
-    # Give the device time to process the disable
+    attempt(lambda: _point_at_local_relay(tc, enable=False))
     time.sleep(2)
 
-    # Clean up the WireGuard interface
     if _wg_peer:
         attempt(_wg_peer.stop)
         _wg_peer = None
@@ -755,7 +1324,7 @@ def setup(tc: TestContext) -> None:
     _clear_request_log()
 
     # Ensure remote access is disabled before each test
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+    _point_at_local_relay(tc, enable=False)
     time.sleep(1)
 
 
@@ -764,7 +1333,7 @@ def teardown(tc: TestContext) -> None:
     global _wg_peer
 
     try:
-        tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+        _point_at_local_relay(tc, enable=False)
     except (TimeoutError, OSError):
         pass
     time.sleep(1)
@@ -800,6 +1369,18 @@ def test_all_disconnected_when_disabled(tc: TestContext) -> None:
     _assert_all_disconnected(tc)
 
 
+def test_mtu_below_ipv6_minimum_persists(tc: TestContext) -> None:
+    """Verify that the configuration accepts MTUs below 1280 and restores them after reboot."""
+    tc.set_test_timeout(60)
+    stored_mtu = 1279
+    for mtu in (576, 1240, stored_mtu):
+        tc.api("remote_access/config_update", _make_config_update(tc, enable=False, mtu=mtu), timeout=3)
+        tc.assert_eq(mtu, tc.api("remote_access/config")["mtu"])
+
+    tc.reboot()
+    tc.assert_eq(stored_mtu, tc.api("remote_access/config")["mtu"])
+
+
 def test_enable_triggers_management_request(tc: TestContext) -> None:
     """Enabling remote access should trigger a management request to the relay server."""
     tc.set_test_timeout(60)
@@ -807,7 +1388,7 @@ def test_enable_triggers_management_request(tc: TestContext) -> None:
     _server.set_response_fn(_make_response_fn(200))
     _clear_request_log()
 
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # The device should send a management request within ~30s (periodic interval + jitter)
     _wait_for_management_request(tc, timeout=45)
@@ -832,18 +1413,16 @@ def test_auth_failure_disables_module(tc: TestContext) -> None:
     _server.set_response_fn(_make_response_fn(401, '{"error":"unauthorized"}'))
     _clear_request_log()
 
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # Wait for the management request to happen
     _wait_for_management_request(tc, timeout=45)
 
     # After auth failure, the module should disable itself
-    def _check_disabled():
-        cfg = tc.api("remote_access/config")
-        if cfg["enable"] is True:
-            raise AssertionError(f"Expected enable=False after 401, got enable={cfg['enable']}")
-
-    tc.wait_for(_check_disabled, timeout=10)
+    tc.wait_for(
+        lambda: tc.assert_false(tc.api("remote_access/config")["enable"]),
+        timeout=10,
+    )
 
     # All connections should remain disconnected
     _assert_all_disconnected(tc)
@@ -872,19 +1451,15 @@ def test_server_error_retries(tc: TestContext) -> None:
     _server.set_response_fn(counting_handler)
     _clear_request_log()
 
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # Wait for at least 2 management requests (first fails, second succeeds on retry)
-    def _check_retried():
-        log = _get_request_log()
-        management_reqs = [r for r in log if "/api/management" in r["path"]]
-        if len(management_reqs) < 2:
-            raise AssertionError(
-                f"Expected at least 2 management requests (retry), got {len(management_reqs)}"
-            )
-
     # The retry happens after ~30s, so total wait needs to be >60s
-    tc.wait_for(_check_retried, timeout=90, poll_delay=2.0)
+    tc.wait_for(
+        lambda: tc.assert_ge(2, sum(1 for r in _get_request_log() if "/api/management" in r["path"])),
+        timeout=90,
+        poll_delay=2.0,
+    )
 
     # Verify the module is still enabled (did not give up)
     cfg = tc.api("remote_access/config")
@@ -899,19 +1474,16 @@ def test_disable_resets_state(tc: TestContext) -> None:
     _clear_request_log()
 
     # Enable remote access
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # Wait for at least one management request
     _wait_for_management_request(tc, timeout=45)
 
     # Now disable
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+    _point_at_local_relay(tc, enable=False)
 
     # All slots should be disconnected
-    def _check_all_disconnected():
-        _assert_all_disconnected(tc)
-
-    tc.wait_for(_check_all_disconnected, timeout=5)
+    tc.wait_for(lambda: _assert_all_disconnected(tc), timeout=5)
 
 
 def test_enable_disable_enable_cycle(tc: TestContext) -> None:
@@ -922,17 +1494,17 @@ def test_enable_disable_enable_cycle(tc: TestContext) -> None:
     _clear_request_log()
 
     # First enable
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
     _wait_for_management_request(tc, timeout=45)
 
     # Disable
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+    _point_at_local_relay(tc, enable=False)
     time.sleep(2)
     _assert_all_disconnected(tc)
 
     # Clear log and re-enable
     _clear_request_log()
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # Should make a new management request
     _wait_for_management_request(tc, timeout=45)
@@ -966,7 +1538,7 @@ def test_config_preserved_after_server_error(tc: TestContext) -> None:
     _server.set_response_fn(_make_response_fn(500, '{"error":"server error"}'))
     _clear_request_log()
 
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
     _wait_for_management_request(tc, timeout=45)
 
     # Wait a bit for error processing
@@ -998,20 +1570,25 @@ def test_reconnection(tc: TestContext) -> None:
     _clear_request_log()
 
     # The device should detect the timeout (after ~60s) and attempt to re-resolve
-    def _check_reconnect_attempt():
-        log = _get_request_log()
-        management_reqs = [r for r in log if "/api/management" in r["path"]]
-        if not management_reqs:
-            raise AssertionError("No management re-resolve request after timeout")
-
-    tc.wait_for(_check_reconnect_attempt, timeout=300, poll_delay=5.0)
+    tc.wait_for(
+        lambda: tc.assert_true(any("/api/management" in r["path"] for r in _get_request_log())),
+        timeout=300,
+        poll_delay=5.0,
+    )
 
     # Verify the module is still enabled (it should keep retrying)
     cfg = tc.api("remote_access/config")
     tc.assert_true(cfg["enable"])
 
 def test_fallback_reconnection(tc: TestContext) -> None:
-    """After management timeout (60s), the module should re-resolve and reconnect."""
+    """After the WireGuard tunnel is lost, the module should keep re-resolving
+    the management connection over multiple rounds, even after a successful
+    HTTP request that ultimately fails to establish the WireGuard tunnel.
+
+    Unlike test_reconnection (which only verifies one re-resolve attempt after
+    a single 60 s management timeout), this test asserts that the device
+    continues to retry across consecutive 60 s cycles.
+    """
     tc.set_test_timeout(400)
 
     # Perform a full registration so we have a working management connection
@@ -1026,26 +1603,24 @@ def test_fallback_reconnection(tc: TestContext) -> None:
 
     _clear_request_log()
 
-    # The device should detect the timeout (after ~60s) and attempt to re-resolve
-    def _check_reconnect_attempt():
-        log = _get_request_log()
-        management_reqs = [r for r in log if "/api/management" in r["path"]]
-        if not management_reqs:
-            raise AssertionError("No management re-resolve request after timeout")
+    # Round 1: device should detect the tunnel loss and attempt to re-resolve.
+    # Use a generous timeout (>60 s timeout + jitter) so the assertion actually
+    # observes the device's behaviour rather than timing out prematurely.
+    tc.wait_for(
+        lambda: tc.assert_true(any("/api/management" in r["path"] for r in _get_request_log())),
+        timeout=200,
+        poll_delay=5.0,
+    )
 
-    tc.wait_for(_check_reconnect_attempt, timeout=15, poll_delay=5.0)
-
-    # It should retry after not being able to connect the management-connection after successful http-request
+    # Round 2: after the next cycle the device should keep retrying even when
+    # the previous HTTP request succeeded but the WireGuard tunnel could not
+    # be rebuilt (the local mock relay is still up; only the WG interface is gone).
     _clear_request_log()
-
-    # The device should detect the timeout (after ~60s) and attempt to re-resolve
-    def _check_reconnect_attempt():
-        log = _get_request_log()
-        management_reqs = [r for r in log if "/api/management" in r["path"]]
-        if not management_reqs:
-            raise AssertionError("No management re-resolve request after timeout")
-
-    tc.wait_for(_check_reconnect_attempt, timeout=200, poll_delay=5.0)
+    tc.wait_for(
+        lambda: tc.assert_true(any("/api/management" in r["path"] for r in _get_request_log())),
+        timeout=200,
+        poll_delay=5.0,
+    )
 
     # Verify the module is still enabled (it should keep retrying)
     cfg = tc.api("remote_access/config")
@@ -1085,11 +1660,7 @@ def test_full_registration_wg_handshake(tc: TestContext) -> None:
         return
 
     # Wait for the WireGuard handshake to complete on our side
-    def _check_handshake():
-        if not wg.is_peer_connected():
-            raise AssertionError("WireGuard handshake not completed on relay side")
-
-    tc.wait_for(_check_handshake, timeout=60, poll_delay=2.0)
+    tc.wait_for(lambda: tc.assert_true(wg.is_peer_connected()), timeout=60, poll_delay=2.0)
 
     # Also verify via the device API
     _wait_for_management_connected(tc, timeout=10)
@@ -1100,16 +1671,17 @@ def test_full_registration_reconnect_after_disable_enable(tc: TestContext) -> No
     tc.set_test_timeout(120)
 
     try:
-        _do_full_registration(tc)
+        wg = _do_full_registration(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
 
     # Wait for management connection
     _wait_for_management_connected(tc, timeout=60)
+    previous_address = wg.device_ip
 
     # Disable remote access
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+    _point_at_local_relay(tc, enable=False)
     time.sleep(2)
 
     # Verify disconnected
@@ -1117,10 +1689,11 @@ def test_full_registration_reconnect_after_disable_enable(tc: TestContext) -> No
 
     # Re-enable (keys are still stored on the device)
     _clear_request_log()
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=True), timeout=3)
+    _point_at_local_relay(tc, enable=True)
 
     # Should re-establish management connection
     _wait_for_management_connected(tc, timeout=60)
+    tc.assert_ne(previous_address, wg.device_ip)
 
     state = _get_connection_state(tc)
     tc.assert_eq(STATE_CONNECTED, state[0]["state"])
@@ -1129,20 +1702,37 @@ def test_full_registration_reconnect_after_disable_enable(tc: TestContext) -> No
 # ---------------------------------------------------------------------------
 # User-level WireGuard tunnel tests
 # ---------------------------------------------------------------------------
+#
+# These tests verify that the Connect/Disconnect management commands drive
+# the user tunnels correctly. The management connection is established by
+# _do_full_registration_with_user_tunnel (full registration flow including
+# the WireGuard management handshake), then we unseal the user-tunnel keys
+# that the device shipped (sealed) in the registration body.
 
-# Helpers
 _CONN_COMMAND_CONNECT = 0
 _CONN_COMMAND_DISCONNECT = 1
 
 
 def _wait_for_any_user_slot_active(tc: TestContext, *, timeout: float = 15.0) -> None:
     """Wait until at least one user slot (index 1-5) has user != 255."""
-    def _check():
-        state = _get_connection_state(tc)
-        active = [s for s in state[1:] if s["user"] != 255]
-        if not active:
-            raise AssertionError(f"No active user slot yet, state={state[1:]}")
-    tc.wait_for(_check, timeout=timeout)
+    tc.wait_for(
+        lambda: tc.assert_true(any(
+            s["user"] != 255 for s in _get_connection_state(tc)[1:]
+        )),
+        timeout=timeout,
+    )
+
+
+def _assert_all_user_slots_cleared(tc: TestContext) -> None:
+    """Assert every user slot (index 1-5) is reset to user=255, connection=255,
+    and state=Disconnected."""
+    for i, slot in enumerate(_get_connection_state(tc)[1:], start=1):
+        if slot["user"] != 255 or slot["connection"] != 255:
+            raise AssertionError(f"Slot {i} not cleared after Disconnect: {slot}")
+        if slot["state"] != STATE_DISCONNECTED:
+            raise AssertionError(
+                f"Slot {i} not in Disconnected state after Disconnect: {slot}"
+            )
 
 
 def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password: bool) -> None:
@@ -1150,7 +1740,7 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
     tc.set_test_timeout(240 if use_password else 180)
 
     try:
-        wg = _do_full_registration(tc)
+        wg = _do_full_registration(tc, user_tunnels=True)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1161,22 +1751,14 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
     removed_user_id = initial_config["users"][0]["id"]
 
     remaining_uuid = str(uuid_mod.uuid4())
-    user_keys = []
-    for _ in range(2):
-        charger_private, charger_public = _generate_wg_keypair()
-        user_keys.append({
-            "charger_private": charger_private,
-            "charger_public": charger_public,
-            "psk": _generate_wg_psk(),
-            "web_private": wg.relay_private,
-            "web_public": wg.relay_public,
-        })
-    connection_numbers: list[int] = []
+    user_keys: list[dict] = []
     password = "test-user-password"
     login_salt = os.urandom(48)
     secret_salt = os.urandom(48)
     secret_nonce = os.urandom(24)
-    user_secret = X25519PrivateKey.generate().private_bytes_raw()
+    user_private = X25519PrivateKey.generate()
+    user_secret = user_private.private_bytes_raw()
+    user_public = user_private.public_key().public_bytes_raw()
     login_key = _password_key(password, login_salt, 24) if use_password else b""
     secret_key = _password_key(password, secret_salt, 32) if use_password else b""
     encrypted_secret = (_encrypt_user_secret(user_secret, secret_key, secret_nonce)
@@ -1201,7 +1783,6 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
             })
         if path == "/api/allow_user" and method == "PUT":
             request = json.loads(body)
-            connection_numbers.extend(key["connection_no"] for key in request["wg_keys"])
             if use_password:
                 if (request.get("user_auth") != {"LoginKey": base64.b64encode(login_key).decode()}
                         or request.get("email") != "remaining@example.com"
@@ -1210,6 +1791,7 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
             else:
                 if request.get("user_auth") != {"AuthToken": "test-token"}:
                     return 401, '{"error": "wrong credentials"}'
+            user_keys.extend(request["wg_keys"])
             return 200, json.dumps({"user_id": remaining_uuid})
         if path == "/api/management" and method == "PUT":
             users = json.loads(body)["data"]["V2"]["configured_users"]
@@ -1225,7 +1807,6 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
     add_user = {
         "email": "remaining@example.com",
         "note": "",
-        "wg_keys": user_keys,
     }
     if use_password:
         registration_config = _make_config_update(tc, email="remaining@example.com")
@@ -1260,7 +1841,7 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
         add_user.update({
             "user_uuid": remaining_uuid,
             "auth_token": "test-token",
-            "public_key": wg.relay_public,
+            "public_key": base64.b64encode(user_public).decode(),
         })
 
     tc.api("remote_access/add_user", add_user, timeout=10)
@@ -1272,11 +1853,13 @@ def _check_device_reachable_after_user_removal(tc: TestContext, *, use_password:
         return users[1]
 
     remaining_user = tc.wait_for(added_user, timeout=15)
-    tc.assert_eq(2, len(connection_numbers))
-    first_conn_no, second_conn_no = connection_numbers
+    tc.assert_ge(2, len(user_keys))
+    first_conn_no, second_conn_no = [key["connection_no"] for key in user_keys[:2]]
     tc.assert_eq(first_conn_no + 1, second_conn_no)
-    for key, conn_no in zip(user_keys, connection_numbers):
-        wg.add_user_peer(key["charger_public"], key["psk"], conn_no)
+    for key in user_keys[:2]:
+        relay_private = _sealed_box_open(bytes(key["web_private"]), user_public, user_secret).decode("ascii")
+        psk = _sealed_box_open(bytes(key["psk"]), user_public, user_secret).decode("ascii")
+        wg.add_user_tunnel(key["charger_public"], relay_private, psk, key["connection_no"])
 
     def assert_reachable(conn_no: int, expected_users: list[dict]):
         config = wg.get_user_tunnel_config(conn_no)
@@ -1363,7 +1946,7 @@ def test_user_connect_command_updates_state(tc: TestContext) -> None:
     tc.set_test_timeout(90)
 
     try:
-        wg, user_charger_public, user_psk = _do_full_registration_with_user_tunnel(tc)
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1380,8 +1963,7 @@ def test_user_connect_command_updates_state(tc: TestContext) -> None:
     # conn_id=0, Disconnected) after loading the key.  Wait for that.
     _wait_for_any_user_slot_active(tc, timeout=15)
 
-    state = _get_connection_state(tc)
-    active = [s for s in state[1:] if s["user"] != 255]
+    active = [s for s in _get_connection_state(tc)[1:] if s["user"] != 255]
     tc.assert_eq(1, len(active))
     tc.assert_eq(0, active[0]["user"])
     tc.assert_eq(0, active[0]["connection"])
@@ -1393,41 +1975,54 @@ def test_user_full_wg_handshake(tc: TestContext) -> None:
     tc.set_test_timeout(120)
 
     try:
-        wg, user_charger_public, user_psk = _do_full_registration_with_user_tunnel(tc)
+        wg, user_charger_public, user_relay_priv, user_psk = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
 
     _wait_for_management_connected(tc, timeout=60)
 
-    # Add the user peer BEFORE sending the Connect command so the container
-    # can respond to the WireGuard handshake initiation immediately.
-    wg.add_user_peer(user_charger_public, user_psk, conn_no=0)
-
+    # The device generates its own relay-side key per user tunnel at
+    # registration time. To complete the user-tunnel handshake, the
+    # container's wg0 must use the user tunnel's relay-side private key
+    # (not the management tunnel's). Sending the Connect command must
+    # happen while the management tunnel is still up (we use it to
+    # deliver the command) -- immediately afterwards we re-key wg0 and
+    # the user tunnel handshake can then complete.  The management tunnel
+    # is intentionally invalidated by the re-key; this test only cares
+    # about the user tunnel.
     conn_uuid = os.urandom(16)
     wg.send_management_command(
         seq_num=1, command_id=_CONN_COMMAND_CONNECT,
         connection_no=0, connection_uuid=conn_uuid,
     )
 
-    # Check handshake from the relay side.
-    def _check_handshake():
-        if not wg.is_user_peer_connected(user_charger_public):
-            raise AssertionError("User WireGuard handshake not completed on relay side")
+    # Give the device a moment to start its user-tunnel WG interface
+    # (DNS resolve + connect_remote_access); handshakes typically start
+    # immediately afterwards.
+    time.sleep(1)
 
-    tc.wait_for(_check_handshake, timeout=30, poll_delay=2.0)
+    wg.swap_wg0_private_key(user_relay_priv)
+    wg.add_user_peer(user_charger_public, user_psk, conn_no=0)
 
-    # Check that the device API also reflects Connected.
-    def _check_slot_connected():
-        state = _get_connection_state(tc)
-        connected = [s for s in state[1:] if s["state"] == STATE_CONNECTED]
-        if not connected:
-            raise AssertionError(f"No user slot in Connected state, state={state[1:]}")
+    # Wait for the WireGuard handshake from the relay side.
+    tc.wait_for(
+        lambda: tc.assert_true(wg.is_user_peer_connected(user_charger_public)),
+        timeout=30, poll_delay=1.0,
+    )
 
-    tc.wait_for(_check_slot_connected, timeout=15)
+    # A handshake alone does not establish the IPv6 address pair or HTTP access.
+    tc.assert_true(wg.get_user_tunnel_config(0)["enable"])
 
-    state = _get_connection_state(tc)
-    connected = [s for s in state[1:] if s["state"] == STATE_CONNECTED]
+    # Wait for the device API to reflect STATE_CONNECTED.
+    tc.wait_for(
+        lambda: tc.assert_true(any(
+            s["state"] == STATE_CONNECTED for s in _get_connection_state(tc)[1:]
+        )),
+        timeout=15,
+    )
+
+    connected = [s for s in _get_connection_state(tc)[1:] if s["state"] == STATE_CONNECTED]
     tc.assert_eq(1, len(connected))
     tc.assert_eq(0, connected[0]["user"])
     tc.assert_eq(0, connected[0]["connection"])
@@ -1438,7 +2033,7 @@ def test_user_disconnect_command_clears_state(tc: TestContext) -> None:
     tc.set_test_timeout(90)
 
     try:
-        wg, user_charger_public, user_psk = _do_full_registration_with_user_tunnel(tc)
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1461,19 +2056,50 @@ def test_user_disconnect_command_clears_state(tc: TestContext) -> None:
     )
 
     # All user slots should return to Disconnected with user=255 and connection=255.
-    def _check_all_user_slots_cleared():
-        state = _get_connection_state(tc)
-        for i, slot in enumerate(state[1:], start=1):
-            if slot["user"] != 255 or slot["connection"] != 255:
-                raise AssertionError(
-                    f"Slot {i} not cleared after Disconnect: {slot}"
-                )
-            if slot["state"] != STATE_DISCONNECTED:
-                raise AssertionError(
-                    f"Slot {i} not in Disconnected state after Disconnect: {slot}"
-                )
+    tc.wait_for(lambda: _assert_all_user_slots_cleared(tc), timeout=10)
 
-    tc.wait_for(_check_all_user_slots_cleared, timeout=10)
+
+def test_connect_repeated_after_disconnect_ignored(tc: TestContext) -> None:
+    """The relay repeats a Connect until the device answers it, so a repetition
+    may arrive after the Disconnect for it. It must not reopen the connection,
+    while a new Connect for the same connection number must still work."""
+    tc.set_test_timeout(90)
+
+    try:
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
+    except RuntimeError as exc:
+        tc.skip(f"WireGuard setup not available: {exc}")
+        return
+
+    _wait_for_management_connected(tc, timeout=60)
+
+    conn_uuid = os.urandom(16)
+    wg.send_management_command(
+        seq_num=1, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=0, connection_uuid=conn_uuid,
+    )
+    _wait_for_any_user_slot_active(tc, timeout=15)
+
+    wg.send_management_command(
+        seq_num=2, command_id=_CONN_COMMAND_DISCONNECT,
+        connection_no=0, connection_uuid=os.urandom(16),
+    )
+    tc.wait_for(lambda: _assert_all_user_slots_cleared(tc), timeout=10)
+
+    # Late repetition of the Connect that was just closed.
+    wg.send_management_command(
+        seq_num=3, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=0, connection_uuid=conn_uuid,
+    )
+    time.sleep(3)
+    _assert_all_user_slots_cleared(tc)
+
+    # A new client connecting to the same connection number.
+    wg.send_management_command(
+        seq_num=4, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=0, connection_uuid=os.urandom(16),
+    )
+    _wait_for_any_user_slot_active(tc, timeout=15)
 
 
 def test_duplicate_seq_num_ignored(tc: TestContext) -> None:
@@ -1482,7 +2108,7 @@ def test_duplicate_seq_num_ignored(tc: TestContext) -> None:
     tc.set_test_timeout(90)
 
     try:
-        wg, _, _ = _do_full_registration_with_user_tunnel(tc)
+        wg, _, _, _ = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1509,8 +2135,7 @@ def test_duplicate_seq_num_ignored(tc: TestContext) -> None:
     time.sleep(2)
 
     # Only connection_no=0 should be active; connection_no=1 must not have opened.
-    state = _get_connection_state(tc)
-    active = [s for s in state[1:] if s["user"] != 255]
+    active = [s for s in _get_connection_state(tc)[1:] if s["user"] != 255]
     tc.assert_eq(1, len(active))
     tc.assert_eq(0, active[0]["connection"])
 
@@ -1521,7 +2146,7 @@ def test_out_of_order_command_ignored(tc: TestContext) -> None:
     tc.set_test_timeout(90)
 
     try:
-        wg, _, _ = _do_full_registration_with_user_tunnel(tc)
+        wg, _, _, _ = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1530,26 +2155,76 @@ def test_out_of_order_command_ignored(tc: TestContext) -> None:
 
     conn_uuid = os.urandom(16)
 
-    # Connect with seq=2; this sets in_seq_number=2 on the device.
+    # Connect with seq=3; this sets in_seq_number=3 on the device.
     wg.send_management_command(
-        seq_num=2, command_id=_CONN_COMMAND_CONNECT,
+        seq_num=3, command_id=_CONN_COMMAND_CONNECT,
         connection_no=0, connection_uuid=conn_uuid,
     )
     _wait_for_any_user_slot_active(tc, timeout=15)
 
-    # Send Disconnect with seq=1 (lower than in_seq_number=2) – must be ignored.
+    # Send Disconnect with seq=2 (lower than in_seq_number=3) – must be ignored.
+    # (seq=1 would be accepted as a new sequence started by the relay.)
     wg.send_management_command(
-        seq_num=1, command_id=_CONN_COMMAND_DISCONNECT,
+        seq_num=2, command_id=_CONN_COMMAND_DISCONNECT,
         connection_no=0, connection_uuid=conn_uuid,
     )
 
     # Give the device time to process (or ignore) the out-of-order packet.
     time.sleep(2)
 
-    # The connection for connection_no=0 should still be active.
-    state = _get_connection_state(tc)
-    active = [s for s in state[1:] if s["user"] != 255]
+    # The connection for connection_no=0 should still be active (the
+    # out-of-order Disconnect with seq=2 must be ignored because in_seq_number
+    # is now 3).
+    active = [s for s in _get_connection_state(tc)[1:] if s["user"] != 255]
     tc.assert_ge(1, len(active))
+    tc.assert_eq(0, active[0]["connection"])
+
+
+def test_relay_new_sequence_accepted(tc: TestContext) -> None:
+    """The relay starts counting at 1 again when it recreates its side of the
+    management tunnel (e.g. after a restart or when the device's NAT address
+    changed), while the device's WireGuard connection stays up. A command with
+    seq=1 must then be accepted although it is not newer than the last seen
+    sequence number."""
+    tc.set_test_timeout(90)
+
+    try:
+        wg, _, _, _ = _do_full_registration_with_user_tunnel(tc)
+    except RuntimeError as exc:
+        tc.skip(f"WireGuard setup not available: {exc}")
+        return
+
+    _wait_for_management_connected(tc, timeout=60)
+
+    wg.send_management_command(
+        seq_num=11, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=0, connection_uuid=os.urandom(16),
+    )
+    _wait_for_any_user_slot_active(tc, timeout=15)
+
+    # Relay started a new sequence: seq=1 must be accepted and open connection_no=1.
+    wg.send_management_command(
+        seq_num=1, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=1, connection_uuid=os.urandom(16),
+    )
+
+    def assert_both_active() -> None:
+        active = [s for s in _get_connection_state(tc)[1:] if s["user"] != 255]
+        tc.assert_eq([0, 1], sorted(s["connection"] for s in active))
+
+    tc.wait_for(assert_both_active, timeout=15)
+
+    # The sequence continues from 1, so seq=2 must be accepted as well.
+    wg.send_management_command(
+        seq_num=2, command_id=_CONN_COMMAND_DISCONNECT,
+        connection_no=1, connection_uuid=os.urandom(16),
+    )
+
+    def assert_only_first_active() -> None:
+        active = [s for s in _get_connection_state(tc)[1:] if s["user"] != 255]
+        tc.assert_eq([0], [s["connection"] for s in active])
+
+    tc.wait_for(assert_only_first_active, timeout=15)
 
 
 def test_disable_closes_user_connections(tc: TestContext) -> None:
@@ -1558,7 +2233,7 @@ def test_disable_closes_user_connections(tc: TestContext) -> None:
     tc.set_test_timeout(90)
 
     try:
-        wg, user_charger_public, user_psk = _do_full_registration_with_user_tunnel(tc)
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
     except RuntimeError as exc:
         tc.skip(f"WireGuard setup not available: {exc}")
         return
@@ -1573,12 +2248,655 @@ def test_disable_closes_user_connections(tc: TestContext) -> None:
     _wait_for_any_user_slot_active(tc, timeout=15)
 
     # Disable remote access.  apply_config() calls close_all_remote_connections().
-    tc.api("remote_access/config_update", _make_config_update(tc, enable=False), timeout=3)
+    _point_at_local_relay(tc, enable=False)
+    tc.wait_for(lambda: _assert_all_disconnected(tc), timeout=10)
 
-    def _check_all_disconnected():
-        _assert_all_disconnected(tc)
 
-    tc.wait_for(_check_all_disconnected, timeout=10)
+def test_remove_user_prompt_removes_user(tc: TestContext) -> None:
+    """A `PacketType::RemoveUser` prompt from the relay must drop the matching
+    user from the device's configured-users list (and any of their active
+    WireGuard tunnels)."""
+    tc.set_test_timeout(90)
+
+    try:
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
+    except RuntimeError as exc:
+        tc.skip(f"WireGuard setup not available: {exc}")
+        return
+
+    _wait_for_management_connected(tc, timeout=60)
+
+    # Find the user that the full registration flow created. The device stores
+    # it with `id=1` because it's the first (and only) user in the array.
+    cfg = tc.api("remote_access/config")
+    tc.assert_eq(1, len(cfg["users"]))
+    user_uuid = uuid_mod.UUID(cfg["users"][0]["uuid"])
+
+    # Open a user tunnel so we can also verify that the prompt tears it down.
+    conn_uuid = os.urandom(16)
+    wg.send_management_command(
+        seq_num=1, command_id=_CONN_COMMAND_CONNECT,
+        connection_no=0, connection_uuid=conn_uuid,
+    )
+    _wait_for_any_user_slot_active(tc, timeout=15)
+
+    # Relay sends the user-removal prompt.
+    wg.send_remove_user_prompt(user_uuid)
+
+    # The user-tunnel slot must reset to Disconnected (the prompt closes any
+    # active tunnels for the removed user before dropping them locally).
+    tc.wait_for(lambda: _assert_all_user_slots_cleared(tc), timeout=10)
+
+    # The user must be gone from the configured-users list.
+    tc.wait_for(
+        lambda: tc.assert_eq(0, len(tc.api("remote_access/config")["users"])),
+        timeout=10,
+    )
+
+
+def test_remove_user_prompt_unknown_uuid_is_ignored(tc: TestContext) -> None:
+    """A `PacketType::RemoveUser` prompt for a UUID the device doesn't know
+    must be silently dropped without affecting existing users or tunnels."""
+    tc.set_test_timeout(90)
+
+    try:
+        wg, _charger_public, _relay_priv, _psk = _do_full_registration_with_user_tunnel(tc)
+    except RuntimeError as exc:
+        tc.skip(f"WireGuard setup not available: {exc}")
+        return
+
+    _wait_for_management_connected(tc, timeout=60)
+
+    # Confirm the user we registered with is still there before we send a
+    # prompt for a UUID that doesn't match.
+    cfg = tc.api("remote_access/config")
+    tc.assert_eq(1, len(cfg["users"]))
+    user_count_before = len(cfg["users"])
+
+    # Pick a UUID that doesn't match the registered user.
+    bogus_uuid = uuid_mod.uuid4()
+    while str(bogus_uuid) == cfg["users"][0]["uuid"]:
+        bogus_uuid = uuid_mod.uuid4()
+
+    wg.send_remove_user_prompt(bogus_uuid)
+
+    # Give the device time to process (and ignore) the prompt.
+    time.sleep(2)
+
+    # Existing users must still be there.
+    cfg = tc.api("remote_access/config")
+    tc.assert_eq(user_count_before, len(cfg["users"]))
+
+
+# ---------------------------------------------------------------------------
+# Service-token tests
+# ---------------------------------------------------------------------------
+#
+# Public-key upload tests use debug-fs and a locally signed service token.
+
+SERVICE_TOKEN_KEY_ENDPOINT = "/remote_access/service_token_public_key"
+SERVICE_TOKEN_KEY_FILE = "/remote-access-service-token-public-key"
+
+
+def _read_service_token_key(tc: TestContext) -> bytes | None:
+    try:
+        return tc.download_file(SERVICE_TOKEN_KEY_FILE)
+    except HTTPError as exc:
+        if exc.code != 404:
+            raise
+        return None
+
+
+def _restore_service_token_key(tc: TestContext, key: bytes | None) -> None:
+    # Use debug-fs so even a malformed pre-existing file is restored verbatim.
+    if key is None:
+        tc.http_request("DELETE", SERVICE_TOKEN_KEY_ENDPOINT)
+    else:
+        tc.upload_file(SERVICE_TOKEN_KEY_FILE, key)
+
+
+def test_service_token_public_key_upload_validation(tc: TestContext) -> None:
+    """Bad uploads preserve the current key; replacement and deletion take effect."""
+    saved_key = _read_service_token_key(tc)
+    try:
+        for _ in range(2):
+            key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+            tc.http_request("PUT", SERVICE_TOKEN_KEY_ENDPOINT, key)
+            tc.assert_eq(key, tc.download_file(SERVICE_TOKEN_KEY_FILE))
+
+            for bad_key in (b"", key[:-1], key + b"\0"):
+                try:
+                    tc.http_request("PUT", SERVICE_TOKEN_KEY_ENDPOINT, bad_key)
+                except HTTPError as exc:
+                    tc.assert_eq(400, exc.code)
+                else:
+                    raise AssertionError("Invalid public-key length was accepted")
+                tc.assert_eq(key, tc.download_file(SERVICE_TOKEN_KEY_FILE))
+
+        tc.http_request("DELETE", SERVICE_TOKEN_KEY_ENDPOINT)
+        tc.assert_eq(None, _read_service_token_key(tc))
+        tc.http_request("DELETE", SERVICE_TOKEN_KEY_ENDPOINT)  # Idempotent.
+    finally:
+        _restore_service_token_key(tc, saved_key)
+
+
+def test_service_token_public_key_verification(tc: TestContext) -> None:
+    """Only the uploaded key can authorize the mock relay's support account."""
+    tc.set_test_timeout(120)
+    with _mock_service_token_relay(tc) as expected_user:
+        public_key = _read_service_token_key(tc)
+
+        # An unknown key, a different trusted key, and a damaged override must
+        # all fail before the relay sees an account-registration request.
+        for key in (None, Ed25519PrivateKey.generate().public_key().public_bytes_raw(), b"broken"):
+            _restore_service_token_key(tc, key)
+            _reset_registration_state(tc)
+            tc.http_request("PUT", "/remote_access/service_token_register")
+            tc.wait_for(lambda: tc.assert_eq(REG_STATE_ERROR, _get_registration_state(tc)["state"]), timeout=15)
+            tc.assert_eq("remote_access.script.error.service_token_signature_failed", _get_registration_state(tc)["message"])
+            tc.assert_false(any("/api/add_with_token" in r["path"] for r in _get_request_log()))
+
+        tc.http_request("PUT", SERVICE_TOKEN_KEY_ENDPOINT, public_key)
+        _register_service_token(tc, timeout=30)
+        tc.assert_true(any("/api/add_with_token" in r["path"] for r in _get_request_log()))
+        tc.assert_eq(expected_user["uuid"], _get_service_token_user_uuid(tc))
+        user = tc.api("remote_access/config")["users"][0]
+        for field, value in expected_user.items():
+            tc.assert_eq(value, user[field])
+
+
+@contextmanager
+def _mock_service_token_relay(tc: TestContext):
+    """Install a test signing key and restore the device's trust after the test."""
+    saved_key = _read_service_token_key(tc)
+    signing_key = Ed25519PrivateKey.generate()
+    public_key = signing_key.public_key().public_bytes_raw()
+    user_id = str(uuid_mod.uuid4())
+    email = "support@example.com"
+    authorization = os.urandom(32)
+    user_key = X25519PrivateKey.generate().public_key().public_bytes_raw()
+    token_bytes = authorization + user_id.encode() + user_key + email.encode() + os.urandom(32)
+    leading_zeros = len(token_bytes) - len(token_bytes.lstrip(b"\0"))
+    token = ("1" * leading_zeros + base58encode(int.from_bytes(token_bytes, "big"))).encode()
+    signed_token = base64.b64encode(signing_key.sign(token) + token).decode()
+
+    def relay_handler(method: str, path: str, body: bytes) -> tuple[int, str]:
+        _log_request(method, path, body)
+        if "/api/auth/service_token" in path:
+            return 200, signed_token
+        if "/api/add_with_token" in path:
+            return 200, json.dumps({
+                "charger_uuid": str(uuid_mod.uuid4()),
+                "charger_password": base64.b64encode(os.urandom(16)).decode(),
+                "management_pub": base64.b64encode(X25519PrivateKey.generate().public_key().public_bytes_raw()).decode(),
+                "user_id": user_id,
+            })
+        return 200, _make_management_response_ok()
+
+    try:
+        _server.set_response_fn(_make_response_fn(200))
+        _clear_service_token_registration(tc)
+        _clear_request_log()
+        tc.http_request("PUT", SERVICE_TOKEN_KEY_ENDPOINT, public_key)
+        _server.set_response_fn(relay_handler)
+        yield {"uuid": user_id, "email": email, "public_key": base64.b64encode(user_key).decode()}
+    finally:
+        _server.set_response_fn(_make_response_fn(200))
+        try:
+            _clear_service_token_registration(tc)
+        finally:
+            _restore_service_token_key(tc, saved_key)
+
+
+def test_service_token_mock_register_sets_tracking(tc: TestContext) -> None:
+    """After successful service-token registration the device must populate
+    service_token_user_uuid so the user can be removed automatically later."""
+    tc.set_test_timeout(60)
+
+    with _mock_service_token_relay(tc) as expected_user:
+        # This issues a GET /api/auth/service_token
+        # against the local mock relay and then adds the user through
+        # /api/add_with_token.
+        _register_service_token(tc, timeout=30)
+
+        # service_token_user_uuid must now be non-empty.
+        uuid = _get_service_token_user_uuid(tc)
+        tc.assert_eq(expected_user["uuid"], uuid)
+
+
+def test_service_token_mock_register_enables_remote_access(tc: TestContext) -> None:
+    """A successful service-token registration must flip enable=true (it replaces
+    the manual config_update step)."""
+    tc.set_test_timeout(60)
+
+    with _mock_service_token_relay(tc):
+        _register_service_token(tc, timeout=30)
+        # The registration handler updates enable=true in-memory and parse_registration()
+        # persists it via API::writeConfig() before it sets registration_state=Success.
+        # _register_service_token() only waits for the latter, so there is a small
+        # window where state is Success but the writeConfig has not been picked up by
+        # the state reader yet (or the WebServer handler is running on a different
+        # task that hasn't released the lock). Poll until enable is actually True.
+
+        tc.wait_for(lambda: tc.assert_true(tc.api("remote_access/config").get("enable")), timeout=10)
+
+
+def test_service_token_mock_register_idempotent(tc: TestContext) -> None:
+    """Calling /remote_access/service_token_register again while a service user is
+    already registered must be a no-op: it must not re-issue a token and must
+    keep the existing tracking UUID intact. It must, however, refresh the
+    deadline so the automatic removal is rescheduled 24 h into the future."""
+    tc.set_test_timeout(120)
+
+    with _mock_service_token_relay(tc):
+        # Register the service user the first time so we can exercise the
+        # "already registered" branch on the second call.
+        _register_service_token(tc, timeout=30)
+
+        # The second call should not change the tracked UUID: the existing-user
+        # branch in handle_service_token_register() returns early and only
+        # refreshes the timestamp and re-schedules the removal.
+        first_uuid = _get_service_token_user_uuid(tc)
+        tc.assert_ne("", first_uuid)
+
+        # Capture the deadline timestamp before the second call so we can verify
+        # that the second call moves it forward. The field is stored as epoch
+        # minutes (epoch / 60), so two calls within the same minute would be
+        # indistinguishable.
+        initial_ts = _get_service_token_timestamp_minutes(tc)
+        tc.assert_gt(0, initial_ts)  # Must be set after the first registration.
+
+        time.sleep(61)  # Wait for a minute to ensure the timestamp can advance.
+
+        # The second call should not change the tracked UUID: the existing-user
+        # branch in handle_service_token_register() returns early and only
+        # refreshes the timestamp and re-schedules the removal.
+        tc.api("remote_access/service_token_register", {}, timeout=10)
+
+        tc.wait_for(
+            lambda: tc.assert_eq(first_uuid, _get_service_token_user_uuid(tc)),
+            timeout=10,
+        )
+
+        # The removal deadline must have been pushed forward: the timestamp
+        # that drives setup()'s 24 h removal scheduler should now be later than
+        # the one we observed after the initial registration.
+        tc.wait_for(
+            lambda: tc.assert_gt(initial_ts, _get_service_token_timestamp_minutes(tc)),
+            timeout=10,
+        )
+
+
+def test_service_token_mock_removal_clears_tracking(tc: TestContext) -> None:
+    """Manually removing the service-token user via /remote_access/remove_user
+    must cancel the pending automatic removal (via cancel_service_token_removal())
+    and clear the tracking UUID. The retry loop in remove_service_token_user()
+    must not re-populate the tracking field after this.
+    """
+    tc.set_test_timeout(120)
+
+    with _mock_service_token_relay(tc):
+        # Register first so we have a service-token user to remove.
+        _register_service_token(tc, timeout=30)
+        uuid = _get_service_token_user_uuid(tc)
+        tc.assert_ne("", uuid)
+
+        # Look up the user id by uuid and remove it via the regular endpoint.
+        cfg = tc.api("remote_access/config")
+        user_id = None
+        for u in cfg["users"]:
+            if u["uuid"] == uuid:
+                user_id = u["id"]
+                break
+        tc.assert_ne(None, user_id)
+
+        tc.api("remote_access/remove_user", {"id": user_id}, timeout=10)
+
+        # The tracking UUID must be cleared promptly. The retry loop in
+        # remove_service_token_user() must terminate on a manual removal.
+        tc.wait_for(
+            lambda: tc.assert_eq("", _get_service_token_user_uuid(tc)),
+            timeout=20,
+        )
+
+        # Give the retry loop time to misbehave (it must not re-populate the
+        # field). The first backoff is 1 minute; 5 s is well below it.
+        time.sleep(5)
+        tc.assert_eq("", _get_service_token_user_uuid(tc))
+
+
+# The following registration/removal tests use the production relay. They
+# require signed firmware with its embedded production key and a reachable
+# relay willing to issue a service token for the test device.
+
+
+def test_service_token_register_sets_tracking(tc: TestContext) -> None:
+    """After successful service-token registration the device must populate
+    service_token_user_uuid so the user can be removed automatically later."""
+    if not _service_token_feature_available(tc):
+        tc.skip("Service-token endpoint not compiled in (firmware is likely unsigned)")
+        return
+
+    tc.set_test_timeout(60)
+
+    # Point the device at the production relay before exercising the flow.
+    _clear_service_token_registration(tc)
+    _point_at_production_relay(tc, enable=False)
+
+    # This issues a GET /api/auth/service_token
+    # against my.warp-charger.com and then adds the user through
+    # /api/add_with_token.
+    _register_service_token(tc, timeout=30)
+
+    # service_token_user_uuid must now be non-empty.
+    uuid = _get_service_token_user_uuid(tc)
+    tc.assert_ne("", uuid)
+
+
+def test_service_token_register_enables_remote_access(tc: TestContext) -> None:
+    """A successful service-token registration must flip enable=true (it replaces
+    the manual config_update step)."""
+    if not _service_token_feature_available(tc):
+        tc.skip("Service-token endpoint not compiled in (firmware is likely unsigned)")
+        return
+
+    tc.set_test_timeout(60)
+
+    _clear_service_token_registration(tc)
+    _point_at_production_relay(tc, enable=False)
+
+    _register_service_token(tc, timeout=30)
+    # The registration handler updates enable=true in-memory and parse_registration()
+    # persists it via API::writeConfig() before it sets registration_state=Success.
+    # _register_service_token() only waits for the latter, so there is a small
+    # window where state is Success but the writeConfig has not been picked up by
+    # the state reader yet (or the WebServer handler is running on a different
+    # task that hasn't released the lock). Poll until enable is actually True.
+
+    tc.wait_for(lambda: tc.assert_true(tc.api("remote_access/config").get("enable")), timeout=10)
+
+
+def test_service_token_register_idempotent(tc: TestContext) -> None:
+    """Calling /remote_access/service_token_register again while a service user is
+    already registered must be a no-op: it must not re-issue a token and must
+    keep the existing tracking UUID intact. It must, however, refresh the
+    deadline so the automatic removal is rescheduled 24 h into the future."""
+    if not _service_token_feature_available(tc):
+        tc.skip("Service-token endpoint not compiled in (firmware is likely unsigned)")
+        return
+
+    tc.set_test_timeout(120)
+
+    _clear_service_token_registration(tc)
+    _point_at_production_relay(tc, enable=False)
+
+    # Register the service user the first time so we can exercise the
+    # "already registered" branch on the second call.
+    _register_service_token(tc, timeout=30)
+
+    # The second call should not change the tracked UUID: the existing-user
+    # branch in handle_service_token_register() returns early and only
+    # refreshes the timestamp and re-schedules the removal.
+    first_uuid = _get_service_token_user_uuid(tc)
+    tc.assert_ne("", first_uuid)
+
+    # Capture the deadline timestamp before the second call so we can verify
+    # that the second call moves it forward. The field is stored as epoch
+    # minutes (epoch / 60), so two calls within the same minute would be
+    # indistinguishable.
+    initial_ts = _get_service_token_timestamp_minutes(tc)
+    tc.assert_gt(0, initial_ts)  # Must be set after the first registration.
+
+    time.sleep(61)  # Wait for a minute to ensure the timestamp can advance.
+
+    # The second call should not change the tracked UUID: the existing-user
+    # branch in handle_service_token_register() returns early and only
+    # refreshes the timestamp and re-schedules the removal.
+    tc.api("remote_access/service_token_register", {}, timeout=10)
+
+    tc.wait_for(
+        lambda: tc.assert_eq(first_uuid, _get_service_token_user_uuid(tc)),
+        timeout=10,
+    )
+
+    # The removal deadline must have been pushed forward: the timestamp
+    # that drives setup()'s 24 h removal scheduler should now be later than
+    # the one we observed after the initial registration.
+    tc.wait_for(
+        lambda: tc.assert_gt(initial_ts, _get_service_token_timestamp_minutes(tc)),
+        timeout=10,
+    )
+
+
+def test_service_token_removal_clears_tracking(tc: TestContext) -> None:
+    """Manually removing the service-token user via /remote_access/remove_user
+    must cancel the pending automatic removal (via cancel_service_token_removal())
+    and clear the tracking UUID. The retry loop in remove_service_token_user()
+    must not re-populate the tracking field after this.
+    """
+    if not _service_token_feature_available(tc):
+        tc.skip("Service-token endpoint not compiled in (firmware is likely unsigned)")
+        return
+
+    tc.set_test_timeout(120)
+
+    _clear_service_token_registration(tc)
+    _point_at_production_relay(tc, enable=False)
+
+    # Register first so we have a service-token user to remove.
+    _register_service_token(tc, timeout=30)
+    uuid = _get_service_token_user_uuid(tc)
+    tc.assert_ne("", uuid)
+
+    # Look up the user id by uuid and remove it via the regular endpoint.
+    cfg = tc.api("remote_access/config")
+    user_id = None
+    for u in cfg["users"]:
+        if u["uuid"] == uuid:
+            user_id = u["id"]
+            break
+    tc.assert_ne(None, user_id)
+
+    tc.api("remote_access/remove_user", {"id": user_id}, timeout=10)
+
+    # The tracking UUID must be cleared promptly. The retry loop in
+    # remove_service_token_user() must terminate on a manual removal.
+    tc.wait_for(
+        lambda: tc.assert_eq("", _get_service_token_user_uuid(tc)),
+        timeout=20,
+    )
+
+    # Give the retry loop time to misbehave (it must not re-populate the
+    # field). The first backoff is 1 minute; 5 s is well below it.
+    time.sleep(5)
+    tc.assert_eq("", _get_service_token_user_uuid(tc))
+
+
+# ---------------------------------------------------------------------------
+# Auth-token (non-service-token) registration tests
+# ---------------------------------------------------------------------------
+#
+# These tests verify that enabling remote access via a normal user
+# auth-token -- the path taken when an existing warp-charger.com user adds a
+# new charger to their account -- goes through the same /api/add_with_token
+# endpoint as the service-token flow, but is parameterized with
+# is_service_token=false. The two paths share the relay handshake but the
+# auth-token one must NOT touch the service_token_user_uuid tracking field,
+# because that field is only meaningful for support accounts that have to be
+# removed automatically after 24 h.
+
+
+def _do_auth_token_register(tc: TestContext, *, timeout: float = 15.0) -> str:
+    """Register a new charger via /remote_access/register using an auth-token.
+
+    Points the device at the local mock relay, issues the auth-token register
+    call and waits for registration_state=Success. The mock returns the
+    minimal response shape parse_registration() needs.
+
+    Returns the user_id the relay assigned (taken from the response body), so
+    callers can compare it against service_token_user_uuid.
+    """
+    # Generate a NaCl X25519 key pair that the device will seal the relay-side
+    # WireGuard keys and charger name/note against. We hold on to it so we can
+    # also verify the management-tunnel keys afterwards (mirrors the pattern in
+    # _do_full_registration).
+    global _last_registration_nacl_priv, _last_registration_nacl_pub_b64
+    nacl_priv = X25519PrivateKey.generate()
+    nacl_pub_b64 = base64.b64encode(nacl_priv.public_key().public_bytes_raw()).decode()
+    _last_registration_nacl_priv = nacl_priv
+    _last_registration_nacl_pub_b64 = nacl_pub_b64
+
+    assigned_user_id = str(uuid_mod.uuid4())
+    registration_received = threading.Event()
+
+    def relay_handler(method: str, path: str, body: bytes) -> tuple[int, str]:
+        _log_request(method, path, body)
+        # The auth-token register path goes to /api/add_with_token (when
+        # user_uuid and auth_token are both set in the body). It must NOT use
+        # /api/charger/add -- if we observe /api/charger/add, the firmware
+        # ignored the auth-token fields and the test is meaningless.
+        if "/api/add_with_token" in path or "/api/charger/add" in path:
+            registration_received.set()
+            return (200, json.dumps({
+                "charger_uuid": str(uuid_mod.uuid4()),
+                "charger_password": base64.b64encode(os.urandom(16)).decode(),
+                # management_pub is required by parse_registration() but we
+                # don't drive the WireGuard handshake here; a syntactically
+                # valid base64 32-byte X25519 public key is enough.
+                "management_pub": base64.b64encode(os.urandom(32)).decode(),
+                "user_id": assigned_user_id,
+            }))
+        # Subsequent periodic management polling (the device enables itself
+        # once registration succeeds) must also get a valid response so the
+        # connection state machine does not loop with errors.
+        if "/api/management" in path:
+            return (200, _make_management_response_ok())
+        return (404, '{"error": "not found"}')
+
+    _server.set_response_fn(relay_handler)
+
+    _point_at_local_relay(tc, enable=False)
+    _clear_request_log()
+
+    register_body = {
+        "config": _make_config_update(tc),
+        "note": "",
+        "public_key": nacl_pub_b64,
+        # Non-null user_uuid + auth_token selects the /api/add_with_token
+        # (auth-token) path in register_urls(); see use_token_path at
+        # remote_access.cpp:1345.
+        "user_uuid": str(uuid_mod.uuid4()),
+        "auth_token": "test-auth-token-" + os.urandom(8).hex(),
+    }
+
+    tc.api("remote_access/register", register_body, timeout=10)
+
+    if not registration_received.wait(timeout=timeout):
+        raise AssertionError("Device did not send registration request to mock relay")
+
+    tc.wait_for(
+        lambda: tc.assert_eq(REG_STATE_SUCCESS, _get_registration_state(tc)["state"]),
+        timeout=timeout,
+    )
+
+    return assigned_user_id
+
+
+def test_auth_token_register_enables_remote_access(tc: TestContext) -> None:
+    """Enabling remote access via /remote_access/register with a normal
+    auth_token must flip enable=true (the register endpoint applies the
+    submitted config's enable flag via parse_registration()) and must NOT
+    populate service_token_user_uuid.
+
+    The service_token_user_uuid field is only written by the service-token
+    branch of register_with_relay() / allow_user_at_relay() (the is_service_token
+    argument). The auth-token branch is parameterized with is_service_token=false
+    and must leave the tracking field empty, otherwise the 24 h automatic
+    removal task would also remove this user's account.
+
+    The invariant is checked both right after registration and after the
+    device has had time to run at least one periodic management poll, so a
+    bug that lazily populates the field later (for example from the management
+    response) would still be caught.
+    """
+    tc.set_test_timeout(60)
+
+    _clear_service_token_registration(tc)
+
+    assigned_user_id = _do_auth_token_register(tc)
+
+    # The relay's response must have populated a new user in the config.
+    cfg = tc.wait_for(lambda: _get_remote_access_config_with_user(tc, assigned_user_id), timeout=10)
+
+    # remote access must be enabled after a successful registration. The
+    # config_update we sent inside the register body contains enable=true and
+    # parse_registration() writes it back into the live config.
+    tc.assert_true(cfg["enable"])
+
+    # The newly-added user must be present (sanity check that the relay
+    # response was actually applied, not that we just flipped enable locally).
+    tc.assert_eq(1, len(cfg.get("users", [])))
+    tc.assert_eq(assigned_user_id, cfg["users"][0]["uuid"])
+
+    # The auth-token branch must NOT populate the service-token tracking
+    # fields. Both must stay empty/zero: the user_uuid that came back from the
+    # relay belongs to a real user, not to the support account, so it would be
+    # a bug if the firmware treated it as a service-token user.
+    tc.assert_eq("", _get_service_token_user_uuid(tc))
+    tc.assert_eq(0, _get_service_token_timestamp_minutes(tc))
+
+    # The auth-token register path goes straight to /api/add_with_token and
+    # must not hit the production-only /api/auth/service_token endpoint that
+    # service-token registrations use. If we observed such a request, the
+    # firmware took the wrong branch.
+    log = _get_request_log()
+    service_token_requests = [r for r in log if "/api/auth/service_token" in r["path"]]
+    tc.assert_eq(0, len(service_token_requests))
+
+    # The relay must have observed the auth-token registration on the
+    # /api/add_with_token endpoint, not /api/charger/add (which is the path
+    # used when the client did not supply user_uuid + auth_token).
+    add_with_token_requests = [r for r in log if "/api/add_with_token" in r["path"]]
+    tc.assert_ge(1, len(add_with_token_requests))
+
+    # /api/charger/add must NOT have been called: that endpoint is used when
+    # the client supplies only secret_key/public_key without an auth_token,
+    # i.e. a charger-only registration flow that knows nothing about a user
+    # account. Using it here would mean the firmware ignored our
+    # user_uuid + auth_token fields.
+    charger_add_requests = [r for r in log if "/api/charger/add" in r["path"]]
+    tc.assert_eq(0, len(charger_add_requests))
+
+    # The body we received must contain the auth_token we submitted so the
+    # relay can verify it.
+    body = json.loads(add_with_token_requests[0]["body"])
+    tc.assert_("token" in body)
+    tc.assert_("user_id" in body)
+
+    # The service-token tracking field must stay empty even after the device
+    # has had a chance to do some work: wait for at least one periodic
+    # management poll to arrive at the mock relay, then re-check both the
+    # tracking UUID and the timestamp. This catches any race where the field
+    # is populated lazily from a later code path (e.g. a buggy management
+    # response handler that copies user_id into the tracking field).
+    _wait_for_management_request(tc, timeout=30)
+    tc.assert_eq("", _get_service_token_user_uuid(tc))
+    tc.assert_eq(0, _get_service_token_timestamp_minutes(tc))
+
+
+def _get_remote_access_config_with_user(tc: TestContext, user_uuid: str) -> dict:
+    """Fetch remote_access/config and assert that ``user_uuid`` is in users[].
+
+    Returns the full config dict so callers can chain more assertions on it
+    without re-reading the API.
+    """
+    cfg = tc.api("remote_access/config")
+    for user in cfg.get("users", []):
+        if user.get("uuid") == user_uuid:
+            return cfg
+    raise AssertionError(
+        f"User with uuid={user_uuid} not found in remote_access/config users[]"
+    )
 
 
 if __name__ == "__main__":

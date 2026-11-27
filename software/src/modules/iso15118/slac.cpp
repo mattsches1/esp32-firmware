@@ -42,6 +42,11 @@ static uint32_t ms_since(const micros_t t)
     return (now_us() - t).to<millis_t>().as<uint32_t>();
 }
 
+static seconds_t slac_init_timeout()
+{
+    return iso15118.is_fast_timeout() ? SLAC_TT_EVSE_SLAC_INIT_FAST : SLAC_TT_EVSE_SLAC_INIT;
+}
+
 void SLAC::pre_setup()
 {
     api_state = Config::Object({
@@ -398,12 +403,12 @@ void SLAC::handle_cm_slac_parm_request(const CM_SLACParmRequest &cm_slac_parm_re
     iso15118.common.detect_evcc_vendor_from_mac(pev_mac);
 
 #if OPTIONS_ISO15118_ENABLE_TESTING_OPTIONS()
-    iso15118.trace("ISO15118: SLAC attempt: autocharge=%d read_soc=%d charge_via_iso15118=%d; experimental: ef_teardown=%d nonegotiation_autocharge=%d nonegotiation_after_soc=%d ignore_soc_compatibility=%d prefer_din=%d",
+    iso15118.trace("ISO15118: SLAC attempt: autocharge=%d read_soc=%d charge_via_iso15118=%d; experimental: ef_teardown=%d nonegotiation_autocharge=%d nonegotiation_after_soc=%d ignore_soc_compatibility=%d prefer_din=%d shutdown_omit_schedule=%d shutdown_nonzero_pmax=%d",
                    iso15118.is_autocharge(), iso15118.config.get("read_soc")->asBool(),
                    iso15118.config.get("charge_via_iso15118")->asBool(),
                    iso15118.use_ef_teardown(), iso15118.use_nonegotiation_autocharge(),
                    iso15118.use_nonegotiation_after_soc(), iso15118.config_experimental.get("ignore_soc_compatibility")->asBool(),
-                   iso15118.use_prefer_din());
+                   iso15118.use_prefer_din(), iso15118.use_shutdown_omit_schedule(), iso15118.use_shutdown_nonzero_pmax());
 #endif
 
     memcpy(pev_run_id, cm_slac_parm_request.run_id, SLAC_RUN_ID_LENGTH);
@@ -797,8 +802,21 @@ void SLAC::handle_cm_qualcomm_op_attr_request()
 void SLAC::handle_cm_qualcomm_get_sw_confirmation(const CM_QualcommGetSwConfirmation &cm_qualcomm_get_sw_confirmation)
 {
     log_cm_qualcomm_get_sw_confirmation(cm_qualcomm_get_sw_confirmation);
+
+    if (cm_qualcomm_get_sw_confirmation.status == 0) {
+        size_t version_length = cm_qualcomm_get_sw_confirmation.version_length;
+        if (version_length > sizeof(cm_qualcomm_get_sw_confirmation.version)) {
+            version_length = sizeof(cm_qualcomm_get_sw_confirmation.version);
+        }
+
+        // The version string may contain trailing NUL bytes.
+        version_length = strnlen(reinterpret_cast<const char *>(cm_qualcomm_get_sw_confirmation.version), version_length);
+        iso15118.modem_firmware.handle_sw_version(cm_qualcomm_get_sw_confirmation.version, version_length);
+    } else {
+        iso15118.trace("VS_SW_VER.CNF status %u", cm_qualcomm_get_sw_confirmation.status);
+    }
+
     if (state != SLACState::WaitForCMQualcommGetSwResponse) {
-        iso15118.trace("VS_SW_VER.CNF ignored in state %s", get_slac_state_name(state));
         return;
     }
     next_timeout = now_us() + 100_ms;
@@ -849,6 +867,10 @@ void SLAC::handle_cm_qualcomm_host_action_indication(const CM_QualcommHostAction
 
     iso15118.trace("SLAC: VS_HOST_ACTION.IND: %s (action=0x%02x, version=%u.%u)",
                    name, ind.maction, ind.major_version, ind.minor_version);
+
+    if (ind.maction == 0x0B) {
+        iso15118.handle_avln_disconnected();
+    }
 }
 
 void SLAC::handle_vs_module_operation_confirmation(const uint8_t *data, size_t length)
@@ -941,6 +963,7 @@ void SLAC::check_modem_detected_invariant(void)
         case SLACState::ModemReset:
         case SLACState::ModemInitialization:
         case SLACState::ModemDisabled:
+        case SLACState::ModemUpdate:
             return;
         default:
             break;
@@ -1031,7 +1054,8 @@ void SLAC::state_machine_loop()
     }
 
     // In ModemDisabled state the PLC modem is held in hardware reset.
-    if (state == SLACState::ModemDisabled) {
+    // In ModemUpdate state the PLC modem firmware is written, the modem must not be used.
+    if (state == SLACState::ModemDisabled || state == SLACState::ModemUpdate) {
         api_state.get("state")->updateEnum(state);
         return;
     }
@@ -1044,8 +1068,8 @@ void SLAC::state_machine_loop()
         uint32_t iec_state = evse_common.get_state().get("iec61851_state")->asUint();
         if (iec_state != 0) { // Not State A: EV is connected
             iso15118.trace("SLAC: EV connected (IEC state %lu), starting TT_EVSE_SLAC_init timeout (%llus)",
-                            iec_state, SLAC_TT_EVSE_SLAC_INIT.as<uint64_t>());
-            next_timeout = now_us() + SLAC_TT_EVSE_SLAC_INIT;
+                            iec_state, slac_init_timeout().as<uint64_t>());
+            next_timeout = now_us() + slac_init_timeout();
         }
     }
 
@@ -1176,7 +1200,7 @@ void SLAC::state_machine_loop()
             // T_step_EF expired: return to 5% duty and restart TT_EVSE_SLAC_init.
             iso15118.trace("SLAC: T_step_EF expired, returning to 5%% duty cycle");
             iso15118.set_charging_protocol(TF_EVSE_V2_CHARGING_PROTOCOL_ISO15118, 50);
-            next_timeout = now_us() + SLAC_TT_EVSE_SLAC_INIT;
+            next_timeout = now_us() + slac_init_timeout();
             state = SLACState::WaitForSlacParamRequest;
         } else {
             handle_modem_reset();

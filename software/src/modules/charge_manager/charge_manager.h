@@ -71,7 +71,6 @@ class ChargeManager final : public IModule
 #endif
 {
 public:
-    ChargeManager(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -95,16 +94,13 @@ public:
 
     uint32_t get_maximum_available_current();
 
-    CurrentLimits *get_limits() {
-        // TODO: Maybe add separate function for this?
-        static_cm = false;
-        return &limits;
-    }
+    CurrentLimits *get_limits() {return &limits;}
     const Cost *get_allocated_currents() {return &allocated_currents;}
 
     void trigger_allocator_run(bool force);
     void skip_global_hysteresis();
-    void enable_fast_single_charger_mode();
+    void enable_fast_single_charger_mode(bool enable);
+    void enable_static_cm(bool enable);
 
     const ChargerState *get_charger_state(uint8_t idx);
     ChargerState *get_mutable_charger_state(uint8_t idx);
@@ -127,6 +123,8 @@ private:
     bool seen_all_chargers();
     void start_manager_task();
     void check_watchdog();
+    void toggle_watchdog();
+    void reset_limits();
 
     void update_charger_state_config(uint8_t idx);
     void update_charger_state_from_mode(ChargerState *state, int charger_idx);
@@ -153,14 +151,7 @@ private:
           A managed charger can request a charge mode change.
           This is the same as if this charger's value in charge_manager/charge_modes was updated:a charge move override for a single charging session.
 
-        - power_manager/config contains the "default_mode":
-          This is the default mode that will be used to de-override a charger's mode.
-
-          The default_mode can be ConfigChargeMode::Default.
-          This is used as a marker that power_manager/charge_mode should be persistent.
-
-          If power_manager/charge_mode is persistent, a charger's mode will be set to the **current** value of power_manager/charge_mode when unplugging the vehicle.
-          If it is not, the charger's mode will be set to power_manager/config["default_mode"]
+          A charger's mode will be set to the **current** value of power_manager/charge_mode when unplugging the vehicle.
 
         - The currently selected and all supported modes are sent to managed chargers (see cm_networking)
           The charger responds with a requested charge mode override or ConfigChargeMode::Default if it does not want to request an override.
@@ -225,7 +216,6 @@ private:
     uint16_t requested_current_margin;
 
     uint32_t guaranteed_pv_current;
-    ConfigChargeMode pm_default_charge_mode;
 
     ChargerAllocationState *charger_allocation_state = nullptr;
     CurrentAllocatorConfig *ca_config = nullptr;
@@ -237,6 +227,7 @@ private:
 
     uint64_t allocate_task_id = 0;
     uint64_t send_client_task_id = 0;
+    uint64_t watchdog_task_id = 0;
 
     int16_t override_next_client_send = 0;
 

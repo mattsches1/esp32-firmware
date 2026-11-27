@@ -117,7 +117,7 @@ extern "C" void mbedtls_ssl_export_keys_default_cb(void *p_expkey,
         logger.format_timestamp(timestamp_buf);
 
         logger.tracefln_plain(
-            debug.ssl_key_trace_buffer_index,
+            debug.get_ssl_key_trace_buffer_index(),
             "\n# %s p_expkey %p prf_type %s server_random %s ",
             timestamp_buf, p_expkey, prf_type[tls_prf_type], server_random_hex.get());
 
@@ -127,7 +127,7 @@ extern "C" void mbedtls_ssl_export_keys_default_cb(void *p_expkey,
     switch (type) {
         case MBEDTLS_SSL_KEY_EXPORT_TLS12_MASTER_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "CLIENT_RANDOM %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
@@ -135,42 +135,42 @@ extern "C" void mbedtls_ssl_export_keys_default_cb(void *p_expkey,
 #if defined(MBEDTLS_SSL_PROTO_TLS1_3)
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_CLIENT_EARLY_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "CLIENT_EARLY_TRAFFIC_SECRET %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
 
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_EARLY_EXPORTER_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "EARLY_EXPORTER_SECRET %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
 
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_CLIENT_HANDSHAKE_TRAFFIC_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "CLIENT_HANDSHAKE_TRAFFIC_SECRET %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
 
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_SERVER_HANDSHAKE_TRAFFIC_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "SERVER_HANDSHAKE_TRAFFIC_SECRET %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
 
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_CLIENT_APPLICATION_TRAFFIC_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "CLIENT_TRAFFIC_SECRET_0 %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
 
         case MBEDTLS_SSL_KEY_EXPORT_TLS1_3_SERVER_APPLICATION_TRAFFIC_SECRET:
             logger.tracefln_plain(
-                debug.ssl_key_trace_buffer_index,
+                debug.get_ssl_key_trace_buffer_index(),
                 "SERVER_TRAFFIC_SECRET_0 %s %s",
                 client_random_hex.get(), secret_hex.get());
             break;
@@ -218,7 +218,7 @@ static void malloc_failed_hook(size_t size, uint32_t caps, const char *function_
     }
 }
 
-static constexpr int CONFIG_TYPES = 12;
+static constexpr int CONFIG_TYPES = 13;
 
 static void (*const slot_debug_info_fns[CONFIG_TYPES])(SlotDebugInfo *slot_info) = {
     &get_slot_debug_info<Config::ConfUint>,
@@ -233,6 +233,7 @@ static void (*const slot_debug_info_fns[CONFIG_TYPES])(SlotDebugInfo *slot_info)
     &get_slot_debug_info<Config::ConfTuple>,
     &get_slot_debug_info<Config::ConfObject>,
     &get_slot_debug_info<Config::ConfUnion>,
+    &get_slot_debug_info<Config>,
 };
 
 void Debug::pre_setup()
@@ -305,6 +306,7 @@ void Debug::pre_setup()
         {"largest_free_iram_block",  Config::Uint32(0)},
         {"largest_free_psram_block", Config::Uint32(0)},
         {"heap_integrity_ok", Config::Bool(true)},
+        {"slot_accounting_ok", Config::Bool(true)},
         {"loop_max_us", Config::Uint32(0)},
         {"loop_max_fn_file", Config::Str("", 0, 0)},
         {"loop_max_fn_line", Config::Uint32(0)},
@@ -323,6 +325,7 @@ void Debug::pre_setup()
         {"conf_tuple_buf_size", Config::Uint32(0)},
         {"conf_object_buf_size", Config::Uint32(0)},
         {"conf_union_buf_size", Config::Uint32(0)},
+        {"config_buf_size", Config::Uint32(0)},
         {"ipsock_cur", Config::Uint8(0)},
         {"ipsock_hwm", Config::Uint8(0)},
         {"api_states",    Config::Uint16(0)},
@@ -409,6 +412,7 @@ void Debug::setup()
         state_slow.get("conf_tuple_buf_size" )->updateUint(get_allocated_slot_memory<Config::ConfTuple>());
         state_slow.get("conf_object_buf_size")->updateUint(get_allocated_slot_memory<Config::ConfObject>());
         state_slow.get("conf_union_buf_size" )->updateUint(get_allocated_slot_memory<Config::ConfUnion>());
+        state_slow.get("config_buf_size" )->updateUint(get_allocated_slot_memory<Config>());
 
         for (size_t i = 0; i < CONFIG_TYPES; i++) {
             SlotDebugInfo slot_info;
@@ -727,7 +731,7 @@ static esp_err_t write_and_verify_boot_data(BootloaderAccess access_type, const 
         return read_protect_err;
     }
 
-    uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc_prefer(length, 1, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+    uint8_t *buf = static_cast<uint8_t *>(malloc_prefer(length, DRAM));
 
     if (buf == nullptr) {
         return ESP_ERR_NO_MEM;
@@ -1060,7 +1064,7 @@ void Debug::register_urls()
     server.on_HTTPThread("/debug/bootloader", HTTP_GET, [](WebServerRequest req) {
         constexpr size_t BOOTLOADER_SIZE = CONFIG_PARTITION_TABLE_OFFSET - CONFIG_BOOTLOADER_OFFSET_IN_FLASH;
 
-        uint8_t *buf = static_cast<uint8_t *>(heap_caps_malloc_prefer(BOOTLOADER_SIZE, 1, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+        uint8_t *buf = static_cast<uint8_t *>(malloc_prefer(BOOTLOADER_SIZE, DRAM));
 
         if (buf == nullptr) {
             return req.send_plain(500, "No memory");
@@ -1210,25 +1214,52 @@ void Debug::register_events()
     register_task("wpsT",            0, ExpectMissing);
 }
 
+static constexpr const char * const heap_names[] {
+    "DRAM heap",
+    "IRAM heap",
 #if defined(BOARD_HAS_PSRAM)
-#define CHECK_PSRAM 1
-#else
-#define CHECK_PSRAM 0
+    "PSRAM heap",
 #endif
+    "DRAM arena",
+    "IRAM arena",
+#if defined(BOARD_HAS_PSRAM)
+    "PSRAM arena"
+#endif
+};
 
 void Debug::task_scheduler_idle_call()
 {
-    micros_t start = now_us();
-    if (CHECK_PSRAM && check_psram_next) {
-        psram_heap_valid = heap_caps_check_integrity(MALLOC_CAP_SPIRAM, integrity_check_print_errors);
-        check_psram_next = false;
-    } else {
-        internal_heap_valid = heap_caps_check_integrity(MALLOC_CAP_INTERNAL, integrity_check_print_errors);
-        if (CHECK_PSRAM) {
-            check_psram_next = true;
+    micros_t start;
+    bool heap_valid;
+
+    if (check_heap_next < HeapCheckStage::ArenaDRAM) {
+        uint32_t check_caps;
+        if (check_heap_next == HeapCheckStage::DRAM) {
+            check_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        } else if (check_heap_next == HeapCheckStage::IRAM) {
+            check_caps = MALLOC_CAP_IRAM;
+        } else {
+            check_caps = MALLOC_CAP_SPIRAM;
         }
+
+        start = now_us();
+        heap_valid = heap_caps_check_integrity(check_caps, integrity_check_print_errors);
+    } else {
+        Arena *arena;
+        if (check_heap_next == HeapCheckStage::DRAM) {
+            arena = &dram_arena;
+        } else if (check_heap_next == HeapCheckStage::IRAM) {
+            arena = &iram_arena;
+#if defined(BOARD_HAS_PSRAM)
+        } else {
+            arena = &psram_arena;
+#endif
+        }
+        start = now_us();
+        heap_valid = arena->check_integrity();
     }
-    uint32_t runtime = (now_us() - start).as<uint32_t>();
+
+    const uint32_t runtime = (now_us() - start).as<uint32_t>();
 
     integrity_check_runs++;
     integrity_check_runtime_sum += runtime;
@@ -1237,10 +1268,15 @@ void Debug::task_scheduler_idle_call()
         integrity_check_runtime_max = runtime;
     }
 
-    if (!(internal_heap_valid & psram_heap_valid)) {
+    if (!heap_valid) {
         state_slow.get("heap_integrity_ok")->updateBool(false);
         integrity_check_print_errors = false;
+        logger.printfln("%s failed integrity check!", heap_names[to_underlying(check_heap_next)]);
     }
+
+    check_heap_next = static_cast<HeapCheckStage>(to_underlying(check_heap_next) + 1);
+    if (check_heap_next == HeapCheckStage::_max)
+        check_heap_next = HeapCheckStage::DRAM;
 }
 
 void Debug::task_scheduler_task_accounting_call(const char *file, uint_least32_t line, micros_t runtime)
@@ -1374,6 +1410,13 @@ void Debug::deregister_task_internal(size_t i)
     state_hwm.remove(i);
 }
 
+#ifdef DEBUG_FS_ENABLE
+void Debug::report_slot_accounting_error()
+{
+    this->state_slow.get("slot_accounting_ok")->updateBool(false);
+}
+#endif
+
 [[gnu::noinline]]
 static float benchmark_spi_flash()
 {
@@ -1500,8 +1543,8 @@ static void get_spi_settings(uint32_t spi_num, uint32_t apb_clk, uint32_t *spi_c
 
 void Debug::TaskAccounting::init(size_t max_entries)
 {
-    tinfo = static_cast<decltype(tinfo)>(heap_caps_malloc_prefer(max_entries * sizeof(TaskInfo), 1,                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    tdata = static_cast<decltype(tdata)>(heap_caps_malloc_prefer(max_entries * sizeof(TaskData), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    tinfo = static_cast<decltype(tinfo)>(malloc_to(max_entries * sizeof(TaskInfo), DRAM));
+    tdata = static_cast<decltype(tdata)>(malloc_prefer(max_entries * sizeof(TaskData), PSRAM, DRAM));
 
     if (tinfo == nullptr || tdata == nullptr) {
         logger.printfln("Failed to allocate memory for task accounting: %p %p", static_cast<void *>(tinfo), static_cast<void *>(tdata));
