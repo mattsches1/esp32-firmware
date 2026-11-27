@@ -81,15 +81,22 @@ void MqttAutoDiscovery::stop()
     task_scheduler.cancel(this->refresh_task_id);
     this->refresh_task_id = 0;
 
-    // <discovery_prefix>/+/<node_id>/+/config
-    String discovery_topic;
-    discovery_topic.reserve(256); // no need to be efficient here: esp_mqtt_client_subscribe copies this string
+    if (this->discovery_topic_subscribed) {
+        // <discovery_prefix>/+/<node_id>/+/config
+        String discovery_topic;
+        discovery_topic.reserve(256); // no need to be efficient here: esp_mqtt_client_subscribe copies this string
 
-    discovery_topic.concat(this->prefix);
-    discovery_topic.concat("/+/");
-    discovery_topic.concat(mqtt.client_name);
-    discovery_topic.concat("/+/config");
-    mqtt.unsubscribe(discovery_topic);
+        discovery_topic.concat(this->prefix);
+        discovery_topic.concat("/+/");
+        discovery_topic.concat(mqtt.client_name);
+        discovery_topic.concat("/+/config");
+        mqtt.unsubscribe(discovery_topic);
+        this->discovery_topic_subscribed = false;
+    }
+
+    // Already stopped.
+    if (mqtt_discovery_topic_lengths == nullptr)
+        return;
 
     for (size_t topic_num = 0; topic_num < MQTT_DISCOVERY_TOPIC_COUNT; ++topic_num) {
         CoolString topic;
@@ -102,6 +109,8 @@ void MqttAutoDiscovery::stop()
     }
 
     mqtt_discovery_topic_lengths = nullptr;
+    this->announced_language = Language::Default;
+    this->language_transition = false;
 }
 
 void MqttAutoDiscovery::start()
@@ -114,6 +123,20 @@ void MqttAutoDiscovery::start()
 
     prepare_topic_lengths();
 
+    // Fails if there is no MQTT client yet. Retried in on_mqtt_connect.
+    subscribe_discovery_topic();
+
+    this->next_topic = 0;
+    task_id = task_scheduler.scheduleWithFixedDelay([this](){
+        this->announce_next_topic();
+    }, 1_s);
+}
+
+void MqttAutoDiscovery::subscribe_discovery_topic()
+{
+    if (this->discovery_topic_subscribed)
+        return;
+
     // <discovery_prefix>/+/<node_id>/+/config
     String discovery_topic;
     discovery_topic.reserve(256); // no need to be efficient here: esp_mqtt_client_subscribe copies this string
@@ -123,13 +146,24 @@ void MqttAutoDiscovery::start()
     discovery_topic.concat(mqtt.client_name);
     discovery_topic.concat("/+/config");
 
-    mqtt.subscribe(discovery_topic, [this](const char *topic, size_t topic_len, char *data, size_t data_len) {
+    // Run the check in the MQTT thread: The broker echoes every announced topic back to us.
+    // Handing each one to the main thread blocks receiving any other MQTT messages
+    // (for example meter updates) for multiple seconds.
+    this->discovery_topic_subscribed = mqtt.subscribe(discovery_topic, [this](const char *topic, size_t topic_len, char *data, size_t data_len) {
         check_discovery_topic(topic, topic_len, data_len);
-    }, Mqtt::Retained::Accept);
+    }, Mqtt::Retained::Accept, Mqtt::CallbackInThread::Mqtt);
+}
 
-    task_id = task_scheduler.scheduleWithFixedDelay([this](){
-        this->announce_next_topic();
-    }, 1_s);
+void MqttAutoDiscovery::on_mqtt_connect()
+{
+    if (this->mode == MqttAutoDiscoveryMode::Disabled || this->task_id == 0)
+        return;
+
+    subscribe_discovery_topic();
+
+    // The broker might be a different one or might have lost the retained discovery topics: Announce everything again.
+    this->next_topic = 0;
+    task_scheduler.rescheduleNow(this->task_id);
 }
 
 void MqttAutoDiscovery::register_urls()
@@ -141,6 +175,14 @@ void MqttAutoDiscovery::register_events()
 {
 #if MODULE_SYSTEM_AVAILABLE()
     event.registerEvent("system/i18n_config", {"language"}, [this](const Config */*language*/) {
+        if (this->task_id == 0 || this->announced_language == Language::Default || this->announced_language == default_language)
+            return EventResult::OK;
+
+        // Home Assistant immediately validates its cached state (in the old language) against new options.
+        // Announce the options of both languages first; finish_pass resends the states and then announces the final options.
+        // A language change during a running pass is not handled.
+        this->language_transition = true;
+        this->next_topic = 0;
         task_scheduler.rescheduleNow(this->task_id);
         return EventResult::OK;
     });
@@ -194,30 +236,50 @@ void MqttAutoDiscovery::prepare_topic_lengths()
     }
 }
 
+static bool consume_suffix(const char *topic, size_t *topic_len, const char *suffix, size_t suffix_len)
+{
+    if (*topic_len < suffix_len || memcmp(topic + *topic_len - suffix_len, suffix, suffix_len) != 0)
+        return false;
+
+    *topic_len -= suffix_len;
+    return true;
+}
+
+// Called in the MQTT thread. Must not access this->prefix or mqtt_discovery_topic_lengths:
+// Both are replaced in the main thread when the config changes.
+// The discovery prefix was already matched by the subscription's topic filter.
+// mqtt.client_name can't change while the MQTT client is running.
 void MqttAutoDiscovery::check_discovery_topic(const char *topic, size_t topic_len, size_t data_len)
 {
-    for (size_t i = 0; i < MQTT_DISCOVERY_TOPIC_COUNT; ++i) {
-        if (mqtt_discovery_topic_lengths[i] != topic_len)
-            continue;
+    // Zero-length data is either an echo of us removing a topic or a topic removed by someone else.
+    // Ignore it to avoid an infinite loop.
+    if (data_len == 0)
+        return;
 
-        char buf[255];
-        this->get_discovery_topic(i, buf, 255);
+    const String &client_name = mqtt.client_name;
+    const size_t client_name_len = client_name.length();
 
-        if (memcmp(buf, topic, topic_len) == 0) {
+    // <discovery_prefix>/<component>/<node_id>/<object_id>/config
+    for (const auto &info : mqtt_discovery_topic_infos) {
+        size_t len = topic_len;
+
+        if (consume_suffix(topic, &len, "/config", 7)
+         && consume_suffix(topic, &len, info.object_id, strlen(info.object_id))
+         && consume_suffix(topic, &len, "/", 1)
+         && consume_suffix(topic, &len, client_name.c_str(), client_name_len)
+         && consume_suffix(topic, &len, "/", 1)
+         && consume_suffix(topic, &len, info.component, strlen(info.component))
+         && len >= 2 && topic[len - 1] == '/') {
             // Discovery topic is known; nothing to do.
             return;
         }
     }
 
-    // Unknown discovery topic with zero-length data probably caused by us removing it. Catch it to avoid an infinite loop.
-    if (data_len == 0)
-        return;
-
-    // topic is not null-terminated and needs to be copied to terminate properly.
-    String tp(topic, topic_len);
-
     // Unknown discovery topic with data; needs to be removed by sending a retained empty payload.
-    mqtt.publish(tp, String(), true);
+    // topic is not null-terminated and needs to be copied to terminate properly.
+    task_scheduler.scheduleOnce([tp = String{topic, topic_len}]() {
+        mqtt.publish(tp, String(), true);
+    });
 }
 
 void MqttAutoDiscovery::announce_next_topic()
@@ -231,17 +293,7 @@ void MqttAutoDiscovery::announce_next_topic()
     auto topic_idx = this->next_topic;
     if (++this->next_topic >= MQTT_DISCOVERY_TOPIC_COUNT) {
         this->next_topic = 0;
-        task_scheduler.updateCurrentTaskDelay(15_min);
-        // HA does not re-evaluate old state messages when discovery changes a template.
-        // Allow discovery processing to finish, then resend through the normal API backend.
-        task_scheduler.cancel(this->refresh_task_id);
-        this->refresh_task_id = task_scheduler.scheduleOnce([this]() {
-            this->refresh_task_id = 0;
-            for (const auto &info : mqtt_discovery_topic_infos) {
-                if (info.type != MqttDiscoveryType::CommandOnly)
-                    mqtt.refresh_state(info.path);
-            }
-        }, 1_s);
+        finish_pass();
     } else {
         task_scheduler.updateCurrentTaskDelay(0_us);
     }
@@ -424,6 +476,12 @@ void MqttAutoDiscovery::announce_next_topic()
     // Inject pre-formatted static_info as raw JSON object members
     json._addJson(static_info, strlen(static_info));
 
+    if (info.options_union != nullptr) {
+        const char *options = this->language_transition ? info.options_union
+                            : default_language == Language::English ? info.options_en : info.options_de;
+        json._addJson(options, strlen(options));
+    }
+
     if (info.check_type == MqttDiscoveryCheckType::ChargeModeSelect) {
         String value_template = "{% set m = {";
         json.addMemberArray("options");
@@ -462,4 +520,33 @@ void MqttAutoDiscovery::announce_next_topic()
 
     mqtt.publish(topic, json_str, true);
     free(buf);
+}
+
+void MqttAutoDiscovery::finish_pass()
+{
+    const bool transition = this->language_transition;
+    this->announced_language = default_language;
+
+    // After a language transition, announce the final options once the states were resent.
+    task_scheduler.updateCurrentTaskDelay(transition ? 3_s : 15_min);
+
+    // HA does not re-evaluate old state messages when discovery changes a template.
+    // Allow discovery processing to finish, then resend the states.
+    task_scheduler.cancel(this->refresh_task_id);
+    this->refresh_task_id = task_scheduler.scheduleOnce([this, transition]() {
+        this->refresh_task_id = 0;
+        // Not earlier: This runs after the last topic of the pass was announced.
+        this->language_transition = false;
+        for (const auto &info : mqtt_discovery_topic_infos) {
+            if (info.type == MqttDiscoveryType::CommandOnly)
+                continue;
+
+            if (transition && info.options_union != nullptr) {
+                // Must arrive before the final options: Don't wait for the send interval.
+                mqtt.publish_state(info.path);
+            } else {
+                mqtt.refresh_state(info.path);
+            }
+        }
+    }, 1_s);
 }

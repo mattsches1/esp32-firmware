@@ -254,10 +254,27 @@ void ChargeManager::pre_setup()
 
     charge_mode = Config::Array({}, new Config{Config::Enum(ConfigChargeMode::Default)}, 0, MAX_CONTROLLED_CHARGERS);
 
-    pm_charge_mode = Config::Object({
+    pm_charge_mode = ConfigRoot{Config::Object({
         {"mode", Config::Enum(ConfigChargeMode::Fast)},
-    });
-    pm_charge_mode_update = pm_charge_mode;
+    }), [this](Config &cfg, ConfigSource /*source*/) -> String {
+        auto new_ccm = cfg.get("mode")->asEnum<ConfigChargeMode>();
+        auto old_ccm = this->pm_charge_mode.get("mode")->asEnum<ConfigChargeMode>();
+
+        if (new_ccm == ConfigChargeMode::Default) {
+            new_ccm = old_ccm;
+            cfg.get("mode")->updateEnum(old_ccm);
+        }
+
+        auto new_mode = config_cm_to_cm(new_ccm);
+
+        for (size_t i = 0; i < charger_count; ++i) {
+            charger_state[i].charge_mode = new_mode;
+            this->charge_mode.get(i)->updateEnum(this->cm_to_config_cm(new_mode));
+        }
+
+        return "";
+    }};
+
 
     supported_charge_modes = Config::Tuple({Config::Enum(ConfigChargeMode::Off), Config::Enum(ConfigChargeMode::Fast)});
 
@@ -727,23 +744,21 @@ void ChargeManager::start_manager_task()
 
     millis_t cm_send_delay = 1_s / millis_t{charger_count};
 
-    send_client_task_id = task_scheduler.scheduleUncancelable([this](){
-        static int i = 0;
-
-        if (i >= charger_count)
-            i = 0;
-
+    send_client_task_id = task_scheduler.scheduleUncancelable([this, charger_index = static_cast<uint8_t>(0)]() mutable {
         if (this->override_next_client_send != -1) {
             if (this->send_client_packet((uint8_t) this->override_next_client_send))
                 this->override_next_client_send = -1;
             return;
         }
 
-        this->charger_state[i].last_send_was_urgent = false;
+        this->charger_state[charger_index].last_send_was_urgent = false;
 
-        if (this->send_client_packet(i))
-            ++i;
-
+        if (this->send_client_packet(charger_index)) {
+            ++charger_index;
+            if (charger_index >= charger_count) {
+                charger_index = 0;
+            }
+        }
     }, cm_send_delay);
 }
 
@@ -941,17 +956,7 @@ void ChargeManager::setup()
         charger_state[i].authenticated_user_id = NOT_AUTHORIZED;
     }
 
-    // TODO: Change all currents everywhere to int32_t or int16_t.
-    int def_cur = (int) default_current;
-    this->limits.raw = {0, def_cur, def_cur, def_cur};
-    this->limits.min = {0, def_cur, def_cur, def_cur};
-    this->limits.spread = {0, def_cur, def_cur, def_cur};
-    this->limits.max_pv = 0;
-
-    for (size_t i = 0; i < ARRAY_SIZE(this->limits.min_expiration_ts); i++) {
-        this->limits.min_expiration_ts[i] = 0_us;
-    }
-    this->limits.max_pv_expiration_ts = 0_us;
+    reset_limits();
 
     start_manager_task();
 
@@ -1280,22 +1285,11 @@ void ChargeManager::register_urls()
 #if MODULE_POWER_MANAGER_AVAILABLE()
     // PowerManager::setup() runs after ChargeManager::setup()
     this->guaranteed_pv_current = (power_manager.get_guaranteed_power_w() * 1000) / 230;
-    this->pm_default_charge_mode = power_manager.get_default_charge_mode();
 #else
     this->guaranteed_pv_current = 0;
-    this->pm_default_charge_mode = ConfigChargeMode::Fast;
 #endif
 
-    if (this->pm_default_charge_mode == ConfigChargeMode::Default) {
-        if (api.restorePersistentConfig("power_manager/charge_mode", &this->pm_charge_mode, API::SavedDefaultConfig::Keep)) {
-            // The default's default is Fast. This is used if the default charge mode is set to Default, i.e. persistent,
-            // but the charge_mode was never written.
-            this->pm_charge_mode.get("mode")->updateEnum(ConfigChargeMode::Fast);
-        }
-    }
-    else {
-        this->pm_charge_mode.get("mode")->updateEnum(this->pm_default_charge_mode);
-    }
+    api.restorePersistentConfig("power_manager/charge_mode", &this->pm_charge_mode);
 
     auto default_mode = config_cm_to_cm(this->pm_charge_mode.get("mode")->asEnum<ConfigChargeMode>());
     for (size_t i = 0; i < charger_count; ++i) {
@@ -1359,33 +1353,7 @@ void ChargeManager::register_urls()
     api.addState("charge_manager/supported_charge_modes", &supported_charge_modes);
 
     // This is power_manager API that is now handled by the charge manager.
-    api.addState("power_manager/charge_mode", &pm_charge_mode);
-    api.addCommand("power_manager/charge_mode_update", &pm_charge_mode_update, {}, [this](Language /*language*/, String &errmsg) {
-        auto new_ccm = this->pm_charge_mode_update.get("mode")->asEnum<ConfigChargeMode>();
-        auto mode_is_persistent = this->pm_default_charge_mode == ConfigChargeMode::Default;
-
-        if (new_ccm == ConfigChargeMode::Default) {
-            if (mode_is_persistent)
-                return;  // Setting the mode to default is a nop if the mode is persistent. The default mode *is* the current value of the (persistent) charge mdoe.
-
-            new_ccm = this->pm_default_charge_mode;
-        }
-
-        this->pm_charge_mode.get("mode")->updateEnum(new_ccm);
-
-        auto new_mode = config_cm_to_cm(new_ccm);
-
-        for (size_t i = 0; i < charger_count; ++i) {
-            charger_state[i].charge_mode = new_mode;
-            this->charge_mode.get(i)->updateEnum(this->cm_to_config_cm(new_mode));
-        }
-
-        if (mode_is_persistent)
-            api.writeConfig("power_manager/charge_mode", &pm_charge_mode);
-
-        //logger.printfln("Charging mode %u requested but it was ignored", new_mode);
-        //errmsg = "Charge mode switch ignored";
-    }, false);
+    api.addPersistentConfig("power_manager/charge_mode", &pm_charge_mode);
 
     api.addCommand("charge_manager/authorize_charger", &authorize_charger, {}, [this](Language /*language*/, String &errmsg) {
         uint8_t charger_idx = this->authorize_charger.get("charger_idx")->asUint();
@@ -1502,9 +1470,7 @@ void ChargeManager::register_urls()
     });
 #endif
 
-    if (static_cm && config.get("enable_watchdog")->asBool()) {
-        task_scheduler.scheduleUncancelable([this](){this->check_watchdog();}, 1_s, 1_s);
-    }
+    toggle_watchdog();
 }
 
 void ChargeManager::update_supported_charge_modes(bool pv, bool eco) {
@@ -1552,12 +1518,7 @@ void ChargeManager::update_supported_charge_modes(bool pv, bool eco) {
 }
 
 ConfigChargeMode ChargeManager::get_default_mode() {
-    if (this->pm_default_charge_mode != ConfigChargeMode::Default)
-        return this->pm_default_charge_mode;
-    // default mode == default means persistent.
-    // Use the currently selected charge mode (for all chargers)
-
-    return this->pm_charge_mode.get("mode")->asEnum<ConfigChargeMode>();
+   return this->pm_charge_mode.get("mode")->asEnum<ConfigChargeMode>();
 }
 
 void ChargeManager::register_events() {
@@ -1713,20 +1674,69 @@ int8_t ChargeManager::get_charger_state_index(const ChargerState *state)
     return static_cast<int8_t>(state - this->charger_state);
 }
 
-void ChargeManager::enable_fast_single_charger_mode()
+void ChargeManager::enable_fast_single_charger_mode(bool enable)
 {
     if (!config.get("enable_charge_manager")->asBool()) {
         logger.printfln("Cannot enable fast single charger mode because the charge manager is disabled");
-        return;
+        enable = false;
     }
 
     if (charger_count != 1) {
         logger.printfln("Cannot enable fast single charger mode because %zu chargers are configured", charger_count);
-        return;
+        enable = false;
     }
 
-    ca_config->allocation_interval = 5_s;
-    low_level_config.get("allocation_interval")->updateUint(5);
+    if (enable) {
+        ca_config->allocation_interval = 5_s;
+        logger.printfln("Enabled fast single charger mode");
+    } else {
+        ca_config->allocation_interval = seconds_t{low_level_config.get("allocation_interval")->asUint()};
+        logger.printfln("Disabled fast single charger mode");
+    }
 
-    logger.printfln("Enabled fast single charger mode");
+    if (allocate_task_id != 0) {
+        task_scheduler.updateDelay(allocate_task_id, ca_config->allocation_interval);
+    }
+}
+
+void ChargeManager::enable_static_cm(bool enable)
+{
+    static_cm = enable;
+    toggle_watchdog();
+
+    if (enable) {
+        reset_limits();
+    }
+}
+
+void ChargeManager::toggle_watchdog()
+{
+    if (static_cm && config.get("enable_watchdog")->asBool()) {
+        // Want watchdog
+        if (watchdog_task_id == 0) {
+            watchdog_task_id = task_scheduler.scheduleWithFixedDelay([this](){this->check_watchdog();}, 1_s, 1_s);
+        }
+    } else {
+        // Don't want watchdog
+        if (watchdog_task_id != 0) {
+            task_scheduler.cancel(watchdog_task_id);
+            watchdog_task_id = 0;
+        }
+    }
+}
+
+void ChargeManager::reset_limits()
+{
+    // TODO: Change all currents everywhere to int32_t or int16_t.
+    const int def_cur = static_cast<int>(config.get("default_available_current")->asUint());
+
+    this->limits.raw    = {0, def_cur, def_cur, def_cur};
+    this->limits.min    = {0, def_cur, def_cur, def_cur};
+    this->limits.spread = {0, def_cur, def_cur, def_cur};
+    this->limits.max_pv = 0;
+
+    for (size_t i = 0; i < ARRAY_SIZE(this->limits.min_expiration_ts); i++) {
+        this->limits.min_expiration_ts[i] = 0_us;
+    }
+    this->limits.max_pv_expiration_ts = 0_us;
 }

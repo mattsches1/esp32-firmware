@@ -141,16 +141,21 @@
 //
 // Real-world EV behaviors
 // -----------------------
-// For now we were able to observe two distinct behaviors:
+// For now we were able to observe three distinct behaviors:
 //    1. EV closes TCP connection immediately after EVSE_Shutdown response
 //    2. EV does not react on *any* EVSE failure responses and keeps the
 //       session alive.
+//    3. EV (e.g. BMW iX2) stops sending requests after EVSE_Shutdown without
+//       SessionStopReq or TCP close and leaves the logical network ~10s later.
 //
-// The former will close the socket on the second ChargeParameterDiscoveryReq
-// and cleanly transition to IEC 61851 mode. For the latter we rely on the
+// The first will close the socket on the second ChargeParameterDiscoveryReq
+// and cleanly transition to IEC 61851 mode. For the second we rely on the
 // internal timeout that is triggered after ~10s of receiving the "ongoing"
 // ChargeParameterDiscoveryRes in a loop. After that the EV will give up
 // and send a SessionStopReq, after which we can transition to IEC 61851 mode.
+// For the third the PLC modem reports "AVLN disconnected" (VS_HOST_ACTION.IND),
+// on which we transition to IEC 61851 mode immediately instead of waiting for
+// the 60s V2G_SECC_SequenceTimeout.
 // ============================================================================
 
 
@@ -175,7 +180,7 @@
 //
 // Per ISO 15118-3 [V2G3-M06-07], we implement the following fallback:
 //
-//   1. After EV connects (IEC State A -> B), start the 7s
+//   1. After EV connects (IEC State A -> B), start the 60s
 //      TT_EVSE_SLAC_init timer.
 //   2. If no CM_SLAC_PARM.REQ is received within TT_EVSE_SLAC_init:
 //      a. Set CP to State E/F (0% duty, -12V) for T_step_EF (4s).
@@ -185,13 +190,14 @@
 //      via begin_iec_transition() and disable PLC modem.
 //
 // Timeline for non-ISO EV:
-//   t=0s    EV plugs in, timeout starts (7s)
-//   t=7s    Timeout #1: CP -> E/F for 4s, then back to 5%
-//   t=18s   Timeout #2: CP -> E/F for 4s, then back to 5%
-//   t=29s   Timeout #3: retries exhausted -> IEC fallback
-//   t=31s   CP -> IEC 61851 PWM, non-ISO EV can charge
+//   t=0s    EV plugs in, timeout starts (60s)
+//   t=60s   Timeout #1: CP -> E/F for 4s, then back to 5%
+//   t=124s  Timeout #2: CP -> E/F for 4s, then back to 5%
+//   t=188s  Timeout #3: retries exhausted -> IEC fallback
+//   t=190s  CP -> IEC 61851 PWM, non-ISO EV can charge
 //
-// The optional fast_timeout config uses a single attempt without E/F cycling:
+// The optional fast_timeout config uses a shorter timeout (7s) and a single
+// attempt without E/F cycling:
 //   t=0s    EV plugs in, timeout starts (7s)
 //   t=7s    Timeout: no retries -> IEC fallback
 //   t=9s    CP -> IEC 61851 PWM, non-ISO EV can charge
@@ -286,7 +292,7 @@ void ISO15118::trace(const char *fmt, ...)
 #if defined(BOARD_HAS_PSRAM)
     uint32_t secs = now_us().to<millis_t>().as<uint32_t>();
     char buffer[32];
-    size_t len = snprintf_u(buffer, sizeof(buffer), "%04lu ", secs % 10000);
+    size_t len = snprintf_u(buffer, sizeof(buffer), "%lu ", secs);
     logger.trace_plain(trace_buffer_index, buffer, len);
 
     va_list args;
@@ -308,13 +314,16 @@ void ISO15118::pre_setup()
         {"nonegotiation_after_soc", Config::Bool(false)},
         {"ignore_soc_compatibility", Config::Bool(false)},
         {"prefer_din", Config::Bool(false)},
+        {"shutdown_omit_schedule", Config::Bool(false)},
+        {"shutdown_nonzero_pmax", Config::Bool(false)},
     }), [this](Config &update, ConfigSource source) -> String {
         // Restoring settings at boot must also work with a vehicle connected.
         if (source == ConfigSource::File) {
             return "";
         }
 
-        for (const char *key : {"ef_teardown", "nonegotiation_autocharge", "nonegotiation_after_soc", "ignore_soc_compatibility", "prefer_din"}) {
+        for (const char *key : {"ef_teardown", "nonegotiation_autocharge", "nonegotiation_after_soc", "ignore_soc_compatibility", "prefer_din",
+                                "shutdown_omit_schedule", "shutdown_nonzero_pmax"}) {
             if (update.get(key)->asBool() != config_experimental.get(key)->asBool()) {
                 const auto *evse_state = api.getState("evse/state", false);
                 if (evse_state == nullptr || evse_state->get("charger_state")->asUint() != 0) {
@@ -339,7 +348,12 @@ void ISO15118::pre_setup()
                                      update.get("read_soc")->asBool() ||
                                      update.get("charge_via_iso15118")->asBool();
 
-        if (will_be_enabled != was_enabled) {
+        // The config restore at boot also passes through here. setup() and register_urls() handle the boot case.
+        if (initialized && will_be_enabled != was_enabled) {
+            if (!will_be_enabled && modem_firmware.is_flashing()) {
+                return "PLC modem firmware update in progress, try again later.";
+            }
+
             if (will_be_enabled) {
                 if (!is_setup) {
                     task_scheduler.scheduleOnce([this]() {
@@ -359,15 +373,9 @@ void ISO15118::pre_setup()
                 //       If IEC 61851 charge is ongoing, we should only change the protocol after the charge is done.
                 //       If no charge is ongoing, we can change the protocol immediately.
                 //       If the EVSE Bricklet is already in ISO 15118 mode, we can continue with the state it is already in.
-                if (initialized) {
-                    // Re-enabled at runtime.
-                    // SLAC may still be in ModemDisabled from an earlier session and an unplug while disabled skipped the state A cleanup.
-                    iso15118.trace("ISO15118: Enabled, rearming for next EV");
-                    rearm_for_next_ev();
-                } else {
-                    evse_v2.set_plc_modem(true);
-                    iso15118.set_charging_protocol(TF_EVSE_V2_CHARGING_PROTOCOL_ISO15118, 50);
-                }
+                // SLAC may still be in ModemDisabled from an earlier session and an unplug while disabled skipped the state A cleanup.
+                iso15118.trace("ISO15118: Enabled, rearming for next EV");
+                rearm_for_next_ev();
             } else {
                 // TODO: Close sockets and set is_setup = false
                 task_scheduler.cancel(state_machine_task);
@@ -386,6 +394,8 @@ void ISO15118::pre_setup()
                 //       If the EVSE Bricklet is already in IEC 61851 mode, we can continue with the state it is already in.
                 iso15118.set_charging_protocol(TF_EVSE_V2_CHARGING_PROTOCOL_IEC61851_PERMANENT, 1000);
                 evse_v2.set_plc_modem(false);
+                slac.state = SLACState::ModemDisabled;
+                qca700x.disable();
             }
         }
         return "";
@@ -398,6 +408,7 @@ void ISO15118::pre_setup()
     iso2.pre_setup();
     iso20.pre_setup();
     debug_mode.pre_setup();
+    modem_firmware.pre_setup();
 }
 
 void ISO15118::setup()
@@ -413,6 +424,8 @@ void ISO15118::setup()
     api.restorePersistentConfig("iso15118/config_experimental", &config_experimental);
 #endif
     api.restorePersistentConfig("iso15118/config", &config);
+
+    modem_firmware.setup();
 
     // Generate EVSEID for ISO 15118-2 / ISO 15118-20
     // Format: "DEWRPE" + base32(local_uid_num)
@@ -468,9 +481,11 @@ void ISO15118::register_urls()
         debug_mode.handle_update(language, errmsg);
     }, true);
 
+    modem_firmware.register_urls();
+
     // PIB read endpoint: Blocking GET (only used during testing and provisioning)
     server.on_HTTPThread("/iso15118/pib_read", HTTP_GET, [this](WebServerRequest request) {
-        if (pib_manager.is_busy()) {
+        if (pib_manager.is_busy() || modem_firmware.is_busy()) {
             return request.send_plain(409, "PIB operation already in progress");
         }
 
@@ -507,7 +522,7 @@ void ISO15118::register_urls()
 
     // PIB write endpoint: POST with raw PIB binary body. Starts async write.
     server.on_HTTPThread("/iso15118/pib_write", HTTP_POST, [this](WebServerRequest request) {
-        if (pib_manager.is_busy()) {
+        if (pib_manager.is_busy() || modem_firmware.is_busy()) {
             return request.send_plain(409, "PIB operation already in progress");
         }
 
@@ -613,6 +628,8 @@ void ISO15118::register_events()
             cancel_pending_tasks();
 
             if (!is_enabled()) {
+                // In IEC61851_TEMPORARY the EVSE Bricklet switches itself back to ISO 15118 on State A.
+                iso15118.set_charging_protocol(TF_EVSE_V2_CHARGING_PROTOCOL_IEC61851_PERMANENT, 1000);
                 return EventResult::OK;
             }
 
@@ -634,10 +651,17 @@ void ISO15118::rearm_for_next_ev()
     // Clean up session state
     common.reset_active_socket();
     common.reset_evcc_vendor();
-    qca700x.link_down();
-    slac.cancel_link_up_task();
-    slac.state = SLACState::ModemReset;
-    slac.api_state.get("modem_initialization_tries")->updateUint(0);
+
+    // While the PLC modem firmware is updated, the modem must not be reset.
+    if (modem_firmware.is_flashing()) {
+        iso15118.trace("ISO15118: PLC modem firmware update in progress, not resetting modem");
+    } else {
+        qca700x.link_down();
+        slac.cancel_link_up_task();
+        slac.state = SLACState::ModemReset;
+        slac.api_state.get("modem_initialization_tries")->updateUint(0);
+    }
+
     iso2.reset_dc_soc_done();
     iso2.reset_session();
     din70121.reset_session();
@@ -660,6 +684,9 @@ void ISO15118::state_machines_loop()
 
     // SLAC state machine for timeouts and protocol handling
     slac.state_machine_loop();
+
+    // PLC modem firmware check and update
+    modem_firmware.state_machine_loop();
 
     // If the EV did not reconnect (re-SLAC or SDP/TCP) within the deadline after a
     // gracefully ended SoC session, fall back to IEC 61851 PWM charging.
@@ -709,7 +736,9 @@ void ISO15118::state_machines_loop()
         if (static_cast<unsigned short>(fds[FDS_TAP_INDEX].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
             iso15118.trace("ISO15118: L2TAP error (revents=0x%x)", static_cast<unsigned>(fds[FDS_TAP_INDEX].revents));
             // L2TAP error likely means modem issue, trigger SLAC reset
-            slac.state = SLACState::ModemReset;
+            if (!modem_firmware.is_flashing()) {
+                slac.state = SLACState::ModemReset;
+            }
         } else if (static_cast<unsigned short>(fds[FDS_TAP_INDEX].revents) & POLLIN) {
             slac.handle_tap();
         }
@@ -927,6 +956,11 @@ void ISO15118::disable_plc_modem()
 {
     plc_modem_off_task = 0;
 
+    if (modem_firmware.is_flashing()) {
+        iso15118.trace("ISO15118: PLC modem firmware update in progress, not disabling PLC modem");
+        return;
+    }
+
     iso15118.trace("ISO15118: Disabling PLC modem");
     evse_v2.set_plc_modem(false);
     slac.state = SLACState::ModemDisabled;
@@ -935,6 +969,26 @@ void ISO15118::disable_plc_modem()
     if (fds[FDS_ACTIVE_INDEX].fd >= 0) {
         common.reset_active_socket();
     }
+
+    qca700x.disable();
+}
+
+void ISO15118::stop_modem_if_disabled()
+{
+    if (is_enabled()) {
+        return;
+    }
+
+    iso15118.trace("ISO15118: Disabled, powering off PLC modem after firmware check");
+
+    if (state_machine_task != 0) {
+        task_scheduler.cancel(state_machine_task);
+        state_machine_task = 0;
+    }
+
+    evse_v2.set_plc_modem(false);
+    slac.state = SLACState::ModemDisabled;
+    qca700x.disable();
 }
 
 void ISO15118::schedule_delayed_modem_off()
@@ -1105,6 +1159,26 @@ bool ISO15118::end_hlc_after_session_stop(uint64_t &next_timeout)
     // tell if we close the socket on any MEB EV, it will not reconnect via ISO 15118
     // and not react to PWM changes anymore until re-plugged.
     return false;
+}
+
+// Called when the PLC modem reports that the EV left the logical network (AVLN).
+// Per [V2G3-M07-03] the loss of the data link has to be handled by HLE.
+void ISO15118::handle_avln_disconnected()
+{
+    if (iec_temporary_active || nonegotiation_pending || !is_read_soc_only()) {
+        return;
+    }
+
+    if (slac.state != SLACState::LinkDetected) {
+        return;
+    }
+
+    if (!iso2.soc_was_read() && !din70121.soc_was_read()) {
+        return;
+    }
+
+    iso15118.trace("ISO15118: EV left logical network after SoC read, beginning IEC transition");
+    begin_iec_transition(ModemOff::Immediate);
 }
 
 // TODO: Upgrade to per-phase power control based on protocol version and EV capabilities.

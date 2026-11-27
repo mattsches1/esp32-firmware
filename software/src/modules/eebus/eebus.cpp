@@ -632,7 +632,7 @@ void EEBus::setup()
         []() {
             update_limit();
         },
-        10_s, // Start after 10 seconds
+        0_s,  // Start immediately, so that the LPC failsafe limit applies right after boot (LPC-901)
         1_s); // Check every second
 }
 
@@ -948,6 +948,9 @@ void EEBus::toggle_module()
 #if EEBUS_MODE_EM()
         update_lpc_constraints();
 #endif
+#if EEBUS_ENABLE_LPP_USECASE()
+        usecases->lpp->set_preconfigured_failsafe(lpp_preconfigured_failsafe_w);
+#endif
         data_handler = make_unique_psram<SpineDataTypeHandler>();
         ship.enable_ship();
         logger.printfln("Module enabled");
@@ -961,8 +964,38 @@ void EEBus::toggle_module()
         // update_limit() does not run without usecases. Remove the last EEBUS limit, otherwise §14a would keep it forever.
         p14a_enwg.set_eebus_limit(false, 0);
 #endif
+#if EEBUS_ENABLE_LPP_USECASE()
+        // Without use cases the production is not limited by EEBUS anymore
+        report_lpp_limited(false, 0);
+#endif
     }
 }
+
+void EEBus::set_lpp_preconfigured_failsafe(int power_w)
+{
+    lpp_preconfigured_failsafe_w = power_w;
+#if EEBUS_ENABLE_LPP_USECASE()
+    if (usecases != nullptr) {
+        usecases->lpp->set_preconfigured_failsafe(power_w);
+    }
+#endif
+}
+
+#if EEBUS_ENABLE_LPP_USECASE()
+void EEBus::report_lpp_limited(bool limited, int limit_w)
+{
+#if MODULE_P9_EEG_AVAILABLE()
+    // Deferred, so that §9 EEG does not switch relays and run automation actions while a SPINE message is processed.
+    // The state is captured, so that every change is reported in order.
+    task_scheduler.scheduleOnce([this, limited, limit_w]() {
+        p9_eeg.set_eebus_limit(module_enabled, limited, static_cast<uint32_t>(std::max(limit_w, 0)));
+    });
+#else
+    (void)limited;
+    (void)limit_w;
+#endif
+}
+#endif
 
 // ManufacturerName-Model-UniqueID
 String EEBus::get_eebus_name()

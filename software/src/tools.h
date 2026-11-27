@@ -195,12 +195,13 @@ struct CoolArray {
     T *end() { return val + used; }
     const T *cend() const { return val + used; }
 
-    void add(T &&elem) {
+    T &add(T &&elem) {
         if (used >= capacity_)
             esp_system_abort("CoolArray was full!");
 
         val[used] = std::move(elem);
         ++used;
+        return val[used - 1];
     }
 
     [[nodiscard]]
@@ -213,12 +214,25 @@ struct CoolArray {
         return true;
     }
 
-    void push_back(T elem) {
+    T &push_back(T elem) {
         if (used >= capacity_)
             esp_system_abort("CoolArray was full!");
 
         val[used] = elem;
         ++used;
+        return val[used - 1];
+    }
+
+    bool remove(size_t i) {
+        if (i >= used)
+            return false;
+
+        if (i != used - 1)
+            val[i] = std::move(val[used - 1]);
+        else
+            val[used - 1] = T();
+        --used;
+        return true;
     }
 
     T *data() { return val; }

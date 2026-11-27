@@ -25,10 +25,7 @@ table_prototypes = [
 ]
 
 table_lookup_extras = [
-    ('Huawei SUN2000', '''
-        huawei_sun2000.energy_storage_product_model = -1;
-        huawei_sun2000.number_of_pv_strings = -1;'''
-    ),
+    ('Huawei SUN2000', 'huawei_sun2000.energy_storage_product_model = -1;'),
     ('Huawei SUN2000 Smart Dongle', 'huawei_sun2000_smart_dongle.energy_storage_product_model = -1;'),
 ]
 
@@ -41,7 +38,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Huawei SUN2000 Inverter',
-        'virtual_meter': ('Huawei SUN2000', 'Inverter'),
+        'table_id': 'Huawei SUN2000',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -109,6 +108,13 @@ specs = [
                 'scale_factor': -0.001,
             },
             {
+                'name': 'Peak active power of current day [W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32078,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
                 'name': 'Active power [W]',
                 'value_id': 'PowerActiveLSumImExDiff',  # FIXME: direction?
                 'start_address': 32080,
@@ -136,6 +142,13 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Efficiency [0.01 %]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32086,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
                 'name': 'Internal temperature [0.1 °C]',
                 'value_id': 'Temperature',
                 'start_address': 32087,
@@ -146,7 +159,9 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Grid',
-        'virtual_meter': ('Huawei SUN2000', 'Grid'),
+        'table_id': 'Huawei SUN2000',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -241,6 +256,12 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Meter type',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37125,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'A-B line voltage [0.1 V]',
                 'value_id': 'VoltageL1L2',
                 'start_address': 37126,
@@ -250,14 +271,14 @@ specs = [
             {
                 'name': 'B-C line voltage [0.1 V]',
                 'value_id': 'VoltageL2L3',
-                'start_address': 37126,
+                'start_address': 37128,
                 'value_type': 'S32BE',
                 'scale_factor': 0.1,
             },
             {
                 'name': 'C-A line voltage [0.1 V]',
                 'value_id': 'VoltageL3L1',
-                'start_address': 37126,
+                'start_address': 37130,
                 'value_type': 'S32BE',
                 'scale_factor': 0.1,
             },
@@ -286,7 +307,9 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Battery Product Model',
-        'virtual_meter': ('Huawei SUN2000', 'Battery'),
+        'table_id': 'Huawei SUN2000',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -311,6 +334,8 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Battery Huawei LUNA2000',  # two can be connected, use combined registers
+        'table_id': 'Huawei SUN2000',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -331,6 +356,18 @@ specs = [
                 'start_address': 37760,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
+            },
+            {
+                'name': 'Undocumented',  # this value is undocumented, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37761,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Energy storage - running status',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37762,
+                'value_type': 'U16',
             },
             {
                 'name': 'Energy storage - bus voltage [0.1 V]',
@@ -370,6 +407,8 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Battery LG RESU',  # only one can be connected, use unit 1 registers
+        'table_id': 'Huawei SUN2000',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -425,7 +464,9 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 PV String Count',
-        'virtual_meter': ('Huawei SUN2000', 'PV'),
+        'table_id': 'Huawei SUN2000',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -438,8 +479,10 @@ specs = [
         ],
     },
     {
-        'name': 'Huawei SUN2000 PV {variant}',
         'variants': ['No Strings', '1 String', '2 Strings', '3 Strings', '4 Strings', '5 Strings', '6 Strings', '7 Strings', '8 Strings', '9 Strings'],
+        'name': 'Huawei SUN2000 PV {variant}',
+        'table_id': 'Huawei SUN2000',
+        'selection': 'secondary',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -604,10 +647,12 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Smart Dongle Grid',
-        'virtual_meter': ('Huawei SUN2000 Smart Dongle', 'Grid'),
+        'table_id': 'Huawei SUN2000 Smart Dongle',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
-        'values': [
+        'values': [  # only read minimum register set, because the Smart Dongle seems to have limited throughput
             {
                 'name': 'Grid current A phase [0.01 A]',
                 'value_id': 'CurrentL1ImExDiff',
@@ -640,7 +685,9 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Smart Dongle Battery Product Model',
-        'virtual_meter': ('Huawei SUN2000 Smart Dongle', 'Battery'),
+        'table_id': 'Huawei SUN2000 Smart Dongle',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -665,14 +712,42 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Smart Dongle Battery Huawei LUNA2000',  # two can be connected, use combined registers
+        'table_id': 'Huawei SUN2000 Smart Dongle',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
-        'values': [
+        'values': [  # only read minimum register set, because the Smart Dongle seems to have limited throughput
             {
                 'name': 'Energy storage - SOC [0.1 %]',
                 'value_id': 'StateOfCharge',
                 'start_address': 37760,
                 'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Undocumented',  # this value is undocumented, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37761,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Energy storage - running status',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37762,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Energy storage - bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37763,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Energy storage - bus current [0.1 A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37764,
+                'value_type': 'S16',
                 'scale_factor': 0.1,
             },
             {
@@ -685,14 +760,23 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Smart Dongle Battery LG RESU',  # only one can be connected, use unit 1 registers
+        'table_id': 'Huawei SUN2000 Smart Dongle',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
-        'values': [
+        'values': [  # only read minimum register set, because the Smart Dongle seems to have limited throughput
             {
                 'name': 'Energy storage unit 1 - charge discharge power [W]',
                 'value_id': 'PowerDCChaDisDiff',
                 'start_address': 37001,
                 'value_type': 'S32BE',
+            },
+            {
+                'name': 'Energy storage unit 1 - bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37003,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Energy storage unit 1 - SOC [0.1 %]',
@@ -705,10 +789,12 @@ specs = [
     },
     {
         'name': 'Huawei SUN2000 Smart Dongle PV',
-        'virtual_meter': ('Huawei SUN2000 Smart Dongle', 'PV'),
+        'table_id': 'Huawei SUN2000 Smart Dongle',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
-        'values': [
+        'values': [  # only read minimum register set, because the Smart Dongle seems to have limited throughput
             {
                 'name': 'Input power [W]',
                 'value_id': 'PowerPVSumExport',
@@ -719,7 +805,9 @@ specs = [
     },
     {
         'name': 'Huawei EMMA Inverter',
-        'virtual_meter': ('Huawei EMMA', 'Inverter'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -748,7 +836,9 @@ specs = [
     },
     {
         'name': 'Huawei EMMA Grid Internal Sensor',
-        'virtual_meter': ('Huawei EMMA', 'Grid Internal Sensor'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'Grid Internal Sensor',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -822,6 +912,12 @@ specs = [
                 'value_type': 'S32BE',
             },
             {
+                'name': 'Undocumented 1',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31659,
+                'value_type': 'S32BE',
+            },
+            {
                 'name': 'Power factor of built-in electric energy sensor [0.001]',
                 'value_id': 'PowerFactorLSumDirectional',
                 'start_address': 31661,
@@ -861,11 +957,23 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Undocumented 2',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31675,
+                'value_type': 'S64BE',
+            },
+            {
                 'name': 'Total negative active energy of built-in electric energy sensor [0.01 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 31679,
                 'value_type': 'S64BE',
                 'scale_factor': 0.01,
+            },
+            {
+                'name': 'Undocumented 3',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31683,
+                'value_type': 'S64BE',
             },
             {
                 'name': 'Total positive active energy of built-in electric energy sensor [0.01 kWh]',
@@ -878,7 +986,9 @@ specs = [
     },
     {
         'name': 'Huawei EMMA Grid External Sensor',
-        'virtual_meter': ('Huawei EMMA', 'Grid External Sensor'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'Grid External Sensor',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -952,6 +1062,12 @@ specs = [
                 'value_type': 'S32BE',
             },
             {
+                'name': 'Undocumented 1',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31915,
+                'value_type': 'S32BE',
+            },
+            {
                 'name': 'Power factor of external electric energy sensor [0.001]',
                 'value_id': 'PowerFactorLSumDirectional',
                 'start_address': 31917,
@@ -991,11 +1107,23 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Undocumented 2',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31931,
+                'value_type': 'S64BE',
+            },
+            {
                 'name': 'Total negative active energy of external electric energy sensor [0.01 kWh]',
                 'value_id': 'EnergyActiveLSumExport',
                 'start_address': 31935,
                 'value_type': 'S64BE',
                 'scale_factor': 0.01,
+            },
+            {
+                'name': 'Undocumented 3',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 31939,
+                'value_type': 'S64BE',
             },
             {
                 'name': 'Total positive active energy of external electric energy sensor [0.01 kWh]',
@@ -1008,7 +1136,9 @@ specs = [
     },
     {
         'name': 'Huawei EMMA Battery',
-        'virtual_meter': ('Huawei EMMA', 'Battery'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -1017,6 +1147,13 @@ specs = [
                 'value_id': 'EnergyDCCharge',
                 'start_address': 30308,
                 'value_type': 'U64BE',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'Energy discharged today [0.01 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 30312,
+                'value_type': 'U32BE',
                 'scale_factor': 0.01,
             },
             {
@@ -1043,7 +1180,9 @@ specs = [
     },
     {
         'name': 'Huawei EMMA Load',
-        'virtual_meter': ('Huawei EMMA', 'Load'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -1056,13 +1195,17 @@ specs = [
             {
                 'name': 'Load power signed [W]',
                 'value_id': 'PowerActiveLSumImExDiff',
-                'start_address': 'START_ADDRESS_VIRTUAL',
+                'start_address': 30356,
+                'value_type': 'U32BE',
+                'duplicate': True,
             },
         ],
     },
     {
         'name': 'Huawei EMMA PV',
-        'virtual_meter': ('Huawei EMMA', 'PV'),
+        'table_id': 'Huawei EMMA',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -1074,6 +1217,12 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Undocumented',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 30352,
+                'value_type': 'U32BE',
+            },
+            {
                 'name': 'PV output power [W]',
                 'value_id': 'PowerPVSumExport',
                 'start_address': 30354,
@@ -1083,7 +1232,9 @@ specs = [
     },
     {
         'name': 'Huawei Smart Logger 3000 Grid',
-        'virtual_meter': ('Huawei Smart Logger 3000', 'Grid'),
+        'table_id': 'Huawei Smart Logger 3000',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -1130,21 +1281,21 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
-                'name': 'Phase A current [0.01 A]',
+                'name': 'Phase A current [0.1 A]',
                 'value_id': 'CurrentL1ImExDiff',
                 'start_address': 32272,
                 'value_type': 'S32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Phase B current [0.01 A]',
+                'name': 'Phase B current [0.1 A]',
                 'value_id': 'CurrentL2ImExDiff',
                 'start_address': 32274,
                 'value_type': 'S32BE',
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Phase C current [0.01 A]',
+                'name': 'Phase C current [0.1 A]',
                 'value_id': 'CurrentL3ImExDiff',
                 'start_address': 32276,
                 'value_type': 'S32BE',
@@ -1163,11 +1314,25 @@ specs = [
                 'value_type': 'S32BE',
             },
             {
+                'name': 'Active electricity (reserved) [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32282,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Power factor [0.001]',
                 'value_id': 'PowerFactorLSumDirectional',  # FIXME: direction?
                 'start_address': 32284,
                 'value_type': 'S16',
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Reactive electricity (reserved) [0.1 kvarh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 32285,
+                'value_type': 'S32BE',
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Apparent power [VA]',
@@ -1239,7 +1404,9 @@ specs = [
     },
     {
         'name': 'Huawei Smart Logger 3000 PV',
-        'virtual_meter': ('Huawei Smart Logger 3000', 'PV'),
+        'table_id': 'Huawei Smart Logger 3000',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [

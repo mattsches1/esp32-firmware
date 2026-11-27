@@ -41,13 +41,15 @@ struct StateRegistration {
     [[gnu::always_inline]] uint8_t get_path_len()                           const { asm("" : : "r" (data)); return (data >> 24) & 0xFF; }
     [[gnu::always_inline]] uint8_t get_keys_to_censor_len()                 const { asm("" : : "r" (data)); return (data >> 16) & 0xFF; }
     [[gnu::always_inline]] uint8_t get_keys_to_censor_in_debug_report_len() const { asm("" : : "r" (data)); return (data >>  8) & 0xFF; }
-    [[gnu::always_inline]] bool    get_low_latency()                        const { asm("" : : "r" (data)); return (data >>  0) & 0xFF; }
+    [[gnu::always_inline]] bool    get_low_latency()                        const { asm("" : : "r" (data)); return (data >>  0) & 0x80; }
+    [[gnu::always_inline]] bool    get_is_persistent_config()               const { asm("" : : "r" (data)); return (data >>  0) & 0x40; }
 
     /*
     const uint8_t path_len;
     const uint8_t keys_to_censor_len;
     const uint8_t keys_to_censor_in_debug_report_len;
     const bool low_latency;
+    const bool persistent_config;
     */
     const uint32_t data;
 };
@@ -127,8 +129,6 @@ public:
         CoolArray<Config::Key, Config::MAX_NESTING> path;
     };
 
-    API() = default;
-
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -153,10 +153,12 @@ public:
     void addCommand(const char * const path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor_in_debug_report, CommandCallback &&callback, bool is_action);
     void addCommand(const String &path,      ConfigRoot *config, const std::vector<const char *> &keys_to_censor_in_debug_report, CommandCallback &&callback, bool is_action);
 
-    void addState(const char * const path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {}, bool low_latency = false);
-    void addState(const String &path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {}, bool low_latency = false);
+    void addState(const char * const path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {}, bool low_latency = false, bool persistent_config = false);
+    void addState(const String &path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {}, bool low_latency = false, bool persistent_config = false);
 
+    bool addPersistentConfig(const char *path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {});
     bool addPersistentConfig(const String &path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {});
+
     void addResponse(const char * const path, ConfigRoot *config, const std::vector<const char *> &keys_to_censor_in_debug_report, ResponseCallback &&callback);
 
     bool hasFeature(const char *name);
@@ -214,7 +216,15 @@ public:
 
     static const char *build_suffix_path(SuffixPath &suffix_path, const char *suffix, size_t suffix_len);
 
+    static constexpr size_t MAX_PATH_LEN = std::min({
+        std::numeric_limits<std::invoke_result<decltype(&StateRegistration::get_path_len), StateRegistration>::type>::max(),
+        std::numeric_limits<std::invoke_result<decltype(&CommandRegistration::get_path_len), CommandRegistration>::type>::max(),
+        std::numeric_limits<std::invoke_result<decltype(&ResponseRegistration::get_path_len), ResponseRegistration>::type>::max()
+    });
+
 private:
+    bool addPersistentConfig(const char *path, size_t path_len, ConfigRoot *config, const std::vector<const char *> &keys_to_censor = {}, const std::vector<const char *> &keys_to_censor_in_debug_report = {});
+
     void push_state_updates();
     bool already_registered(const char *path, size_t path_len, const char *api_type);
 

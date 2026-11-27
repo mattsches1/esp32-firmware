@@ -55,6 +55,8 @@ void EVSEV2::pre_setup()
 {
     this->DeviceModule::pre_setup();
 
+    auto enabled_cfg = Config::Object({{"enabled", Config::Bool(false)}});
+
     // States
     evse_common.state = Config::Object({
         {"iec61851_state", Config::Uint8(0)},
@@ -99,33 +101,6 @@ void EVSEV2::pre_setup()
         {"password", Config::Uint32(0)} // 0xDC42FA23
     });
 
-    // EVSE configs
-    gpio_configuration = Config::Object({
-        {"shutdown_input", Config::Uint8(0)},
-        {"input", Config::Uint8(0)},
-        {"output", Config::Uint8(0)}
-    });
-
-    gpio_configuration_update = gpio_configuration;
-
-    button_configuration = Config::Object({
-        {"button", Config::Uint8(2)}
-    });
-    button_configuration_update = button_configuration;
-
-    ev_wakeup = Config::Object({
-        {"enabled", Config::Bool(false)}
-    });
-    ev_wakeup_update = ev_wakeup;
-
-    phase_auto_switch = ev_wakeup;
-    phase_auto_switch_update = ev_wakeup;
-
-    phases_connected = Config::Object({
-        {"phases", Config::Uint8(0)}
-    });
-    phases_connected_update = phases_connected;
-
     control_pilot_disconnect = Config::Object({
         {"disconnect", Config::Bool(false)}
     });
@@ -138,15 +113,98 @@ void EVSEV2::pre_setup()
 
     gp_output_update = gp_output;
 
-    phase_switch_wait_time = Config::Object({
-        {"time", Config::Uint8(0)}
-    });
-    phase_switch_wait_time_update = phase_switch_wait_time;
+    // EVSE configs
+    gpio_configuration = ConfigRoot{Config::Object({
+            {"shutdown_input", Config::Uint8(0)},
+            {"input", Config::Uint8(0)},
+            {"output", Config::Uint8(0)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
 
-    energy_meter_display_backlight = Config::Object({
-        {"backlight", Config::Uint(TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_AUTOMATIC, TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_OFF, TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_AUTOMATIC)}
-    });
-    energy_meter_display_backlight_update = energy_meter_display_backlight;
+            const uint8_t shutdown_input = cfg.get("shutdown_input")->asUint();
+            const uint8_t input = cfg.get("input")->asUint();
+            const uint8_t output = cfg.get("output")->asUint();
+            is_in_bootloader(io_scheduler.hal_call([this, shutdown_input, input, output]() {
+                return tf_evse_v2_set_gpio_configuration(&device, shutdown_input, input, output);
+            }));
+            return "";
+        }
+    };
+
+    button_configuration = ConfigRoot{Config::Object({
+            {"button", Config::Uint8(2)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const uint8_t button = cfg.get("button")->asUint();
+            is_in_bootloader(io_scheduler.hal_call([this, button]() { return tf_evse_v2_set_button_configuration(&device, button); }));
+            return "";
+        }
+    };
+
+    ev_wakeup = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const bool enabled = cfg.get("enabled")->asBool();
+            is_in_bootloader(io_scheduler.hal_call([this, enabled]() { return tf_evse_v2_set_ev_wakeup(&device, enabled); }));
+            return "";
+        }
+    };
+
+    phase_auto_switch = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const bool enabled = cfg.get("enabled")->asBool();
+            is_in_bootloader(io_scheduler.hal_call([this, enabled]() { return tf_evse_v2_set_phase_auto_switch(&device, enabled); }));
+            return "";
+        }
+    };
+
+    phases_connected = ConfigRoot{Config::Object({
+            {"phases", Config::Uint8(0)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const uint8_t phases = cfg.get("phases")->asUint();
+            is_in_bootloader(io_scheduler.hal_call([this, phases]() { return tf_evse_v2_set_phases_connected(&device, phases); }));
+            return "";
+        }
+    };
+
+    phase_switch_wait_time = ConfigRoot{Config::Object({
+            {"time", Config::Uint8(0)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const uint8_t time = cfg.get("time")->asUint();
+            is_in_bootloader(io_scheduler.hal_call([this, time]() { return tf_evse_v2_set_phase_switch_wait_time(&device, time); }));
+            return "";
+        }
+    };
+
+    energy_meter_display_backlight = ConfigRoot{Config::Object({
+            {"backlight", Config::Uint(TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_AUTOMATIC,
+                                    TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_OFF,
+                                    TF_EVSE_V2_ENERGY_METER_DISPLAY_BACKLIGHT_AUTOMATIC)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!this->is_initialized())
+                return "";
+
+            const uint8_t backlight = cfg.get("backlight")->asUint();
+            is_in_bootloader(io_scheduler.hal_call([this, backlight]() { return tf_evse_v2_set_energy_meter_display_backlight(&device, backlight); }));
+            return "";
+        }
+    };
 
 #if MODULE_AUTOMATION_AVAILABLE()
     // Create a temporary config that allocates a schema.
@@ -181,6 +239,20 @@ void EVSEV2::pre_setup()
 #endif
 
 #endif
+}
+
+void EVSEV2::setup()
+{
+    // Intentionally don't set initialized to true here: we want EvseCommon to decide this.
+
+    // If any config is not persisted yet, write them all after the first call to update_all_data
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/gpio_configuration", &gpio_configuration, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/button_configuration", &button_configuration, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/ev_wakeup", &ev_wakeup, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/phase_auto_switch", &phase_auto_switch, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/phases_connected", &phases_connected, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/phase_switch_wait_time", &phase_switch_wait_time, API::SavedDefaultConfig::Keep);
+    evse_common.evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/energy_meter_display_backlight", &energy_meter_display_backlight, API::SavedDefaultConfig::Keep);
 }
 
 void EVSEV2::post_setup()
@@ -249,46 +321,6 @@ void EVSEV2::post_register_urls()
         }
     }, true);
 
-    // Configurations. Note that those are _not_ configs in the api.addPersistentConfig sense:
-    // The configs are stored on the EVSE itself, not the ESP's flash.
-    // All _update APIs that write the EVSEs flash without checking first if this was a change
-    // are marked as actions to make sure the flash is not written unnecessarily.
-
-    api.addState("evse/gpio_configuration", &gpio_configuration);
-    api.addCommand("evse/gpio_configuration_update", &gpio_configuration_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const uint8_t shutdown_input = gpio_configuration_update.get("shutdown_input")->asUint();
-        const uint8_t input = gpio_configuration_update.get("input")->asUint();
-        const uint8_t output = gpio_configuration_update.get("output")->asUint();
-        is_in_bootloader(io_scheduler.hal_call([this, shutdown_input, input, output]() {
-            return tf_evse_v2_set_gpio_configuration(&device, shutdown_input, input, output);
-        }));
-    }, true);
-
-    api.addState("evse/button_configuration", &button_configuration);
-    api.addCommand("evse/button_configuration_update", &button_configuration_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const uint8_t button = button_configuration_update.get("button")->asUint();
-        is_in_bootloader(io_scheduler.hal_call([this, button]() { return tf_evse_v2_set_button_configuration(&device, button); }));
-    }, true);
-
-    api.addState("evse/ev_wakeup", &ev_wakeup);
-    api.addCommand("evse/ev_wakeup_update", &ev_wakeup_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const bool enabled = ev_wakeup_update.get("enabled")->asBool();
-        is_in_bootloader(io_scheduler.hal_call([this, enabled]() { return tf_evse_v2_set_ev_wakeup(&device, enabled); }));
-    }, true);
-
-    api.addState("evse/phase_auto_switch", &phase_auto_switch);
-    api.addCommand("evse/phase_auto_switch_update", &phase_auto_switch_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const bool enabled = phase_auto_switch_update.get("enabled")->asBool();
-        is_in_bootloader(io_scheduler.hal_call([this, enabled]() { return tf_evse_v2_set_phase_auto_switch(&device, enabled); }));
-    }, true);
-
-
-    api.addState("evse/phases_connected", &phases_connected);
-    api.addCommand("evse/phases_connected_update", &phases_connected_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const uint8_t phases = phases_connected_update.get("phases")->asUint();
-        is_in_bootloader(io_scheduler.hal_call([this, phases]() { return tf_evse_v2_set_phases_connected(&device, phases); }));
-    }, true);
-
     api.addState("evse/control_pilot_disconnect", &control_pilot_disconnect);
     api.addCommand("evse/control_pilot_disconnect_update", &control_pilot_disconnect_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
         if (evse_common.management_enabled.get("enabled")->asBool()) { // Disallow updating control pilot configuration if management is enabled because the charge manager will override the CP config every second.
@@ -308,17 +340,13 @@ void EVSEV2::post_register_urls()
     }, true);
 #endif
 
-    api.addState("evse/phase_switch_wait_time", &phase_switch_wait_time);
-    api.addCommand("evse/phase_switch_wait_time_update", &phase_switch_wait_time_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const uint8_t time = phase_switch_wait_time_update.get("time")->asUint();
-        is_in_bootloader(io_scheduler.hal_call([this, time]() { return tf_evse_v2_set_phase_switch_wait_time(&device, time); }));
-    }, true);
-
-    api.addState("evse/energy_meter_display_backlight", &energy_meter_display_backlight);
-    api.addCommand("evse/energy_meter_display_backlight_update", &energy_meter_display_backlight_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        const uint8_t backlight = energy_meter_display_backlight_update.get("backlight")->asUint();
-        is_in_bootloader(io_scheduler.hal_call([this, backlight]() { return tf_evse_v2_set_energy_meter_display_backlight(&device, backlight); }));
-    }, true);
+    api.addPersistentConfig("evse/gpio_configuration", &gpio_configuration);
+    api.addPersistentConfig("evse/button_configuration", &button_configuration);
+    api.addPersistentConfig("evse/ev_wakeup", &ev_wakeup);
+    api.addPersistentConfig("evse/phase_auto_switch", &phase_auto_switch);
+    api.addPersistentConfig("evse/phases_connected", &phases_connected);
+    api.addPersistentConfig("evse/phase_switch_wait_time", &phase_switch_wait_time);
+    api.addPersistentConfig("evse/energy_meter_display_backlight", &energy_meter_display_backlight);
 }
 
 void EVSEV2::register_events()
@@ -641,13 +669,9 @@ size_t EVSEV2::get_debug_line_length() const
 
 void EVSEV2::get_debug_line(StringBuilder *sb)
 {
-    if (!io_scheduler.await([this, sb]() { this->get_debug_line_impl(sb); })) {
-        sb->puts("io await failed");
-    }
-}
-
-void EVSEV2::get_debug_line_impl(StringBuilder *sb)
-{
+    // Only the Bricklet getters run on the IO task.
+    // The results stay on this (main) task's stack and are formatted here.
+    // The printf doesn't always fit on the IO task's small stack.
     uint8_t iec61851_state;
     uint8_t charger_state;
     uint8_t contactor_state;
@@ -682,7 +706,14 @@ void EVSEV2::get_debug_line_impl(StringBuilder *sb)
     uint16_t max_current[20];
     uint8_t active_and_clear_on_disconnect[20];
 
-    int rc = tf_evse_v2_get_all_data_1(&device,
+    float all_values[METER_ALL_VALUES_RESETTABLE_MAX_COUNT];
+    uint16_t all_values_len = 0;
+
+    int rc = TF_E_OK;
+    const char *failed_getter = nullptr;
+
+    const bool executed = io_scheduler.await([&]() {
+        rc = tf_evse_v2_get_all_data_1(&device,
                                        &iec61851_state,
                                        &charger_state,
                                        &contactor_state,
@@ -701,49 +732,52 @@ void EVSEV2::get_debug_line_impl(StringBuilder *sb)
                                        phases_connected,
                                        error_count);
 
-    if (rc != TF_E_OK) {
-        logger.printfln("get_all_data_1 %d", rc);
-        is_in_bootloader(rc);
-        sb->puts("get_all_data_1 failed");
+        if (rc != TF_E_OK) {
+            failed_getter = "get_all_data_1";
+            return;
+        }
+
+        rc = tf_evse_v2_get_low_level_state(&device,
+                                            &led_state,
+                                            &cp_pwm_duty_cycle,
+                                            adc_values,
+                                            voltages,
+                                            resistances,
+                                            gpio,
+                                            &car_stopped_charging,
+                                            &time_since_state_change,
+                                            &time_since_dc_fault_check,
+                                            &uptime);
+
+        if (rc != TF_E_OK) {
+            failed_getter = "get_low_level_state";
+            return;
+        }
+
+        rc = tf_evse_v2_get_all_charging_slots(&device, max_current, active_and_clear_on_disconnect);
+
+        if (rc != TF_E_OK) {
+            failed_getter = "get_all_charging_slots";
+            return;
+        }
+
+        rc = tf_evse_v2_get_all_energy_meter_values(&device, all_values, &all_values_len);
+
+        if (rc != TF_E_OK) {
+            failed_getter = "get_all_energy_meter_values";
+            return;
+        }
+    });
+
+    if (!executed) {
+        sb->puts("io await failed");
         return;
     }
 
-    rc = tf_evse_v2_get_low_level_state(&device,
-                                        &led_state,
-                                        &cp_pwm_duty_cycle,
-                                        adc_values,
-                                        voltages,
-                                        resistances,
-                                        gpio,
-                                        &car_stopped_charging,
-                                        &time_since_state_change,
-                                        &time_since_dc_fault_check,
-                                        &uptime);
-
     if (rc != TF_E_OK) {
-        logger.printfln("get_low_level_state %d", rc);
+        logger.printfln("%s %d", failed_getter, rc);
         is_in_bootloader(rc);
-        sb->puts("get_low_level_state failed");
-        return;
-    }
-
-    rc = tf_evse_v2_get_all_charging_slots(&device, max_current, active_and_clear_on_disconnect);
-
-    if (rc != TF_E_OK) {
-        logger.printfln("get_all_charging_slots %d", rc);
-        is_in_bootloader(rc);
-        sb->puts("get_all_charging_slots failed");
-        return;
-    }
-
-    float all_values[METER_ALL_VALUES_RESETTABLE_MAX_COUNT];
-    uint16_t all_values_len = 0;
-    rc = tf_evse_v2_get_all_energy_meter_values(&device, all_values, &all_values_len);
-
-    if (rc != TF_E_OK) {
-        logger.printfln("get_all_energy_meter_values %d", rc);
-        is_in_bootloader(rc);
-        sb->puts("get_all_energy_meter_values failed");
+        sb->printf("%s failed", failed_getter);
         return;
     }
 
@@ -1052,6 +1086,32 @@ void EVSEV2::fetch_all_data()
     d.valid = true;
 }
 
+static const char *error_state_to_string(uint8_t error_state)
+{
+    switch (error_state) {
+        case TF_EVSE_V2_ERROR_STATE_OK:            return "OK";
+        case TF_EVSE_V2_ERROR_STATE_SWITCH:        return "Switch error";
+        case TF_EVSE_V2_ERROR_STATE_DC_FAULT:      return "DC fault protector error";
+        case TF_EVSE_V2_ERROR_STATE_CONTACTOR:     return "Contactor/PE error";
+        case TF_EVSE_V2_ERROR_STATE_COMMUNICATION: return "Communication error";
+        default:                                   return "Unknown error";
+    }
+}
+
+static const char *dc_fault_current_state_to_string(uint8_t dc_fault_current_state)
+{
+    switch (dc_fault_current_state) {
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_NORMAL_CONDITION:             return "OK";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_6_MA_DC_ERROR:                return "6 mA DC fault";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_SYSTEM_ERROR:                 return "Sensor system error";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_UNKNOWN_ERROR:                return "Unknown error";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_CALIBRATION_ERROR:            return "Self-test/calibration failed";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_20_MA_AC_ERROR:               return "20 mA AC fault";
+        case TF_EVSE_V2_DC_FAULT_CURRENT_STATE_6_MA_AC_AND_20_MA_AC_ERROR:   return "6 mA DC and 20 mA AC fault";
+        default:                                                             return "Invalid state";
+    }
+}
+
 void EVSEV2::publish_all_data()
 {
     if (!all_data.valid) {
@@ -1097,6 +1157,7 @@ void EVSEV2::publish_all_data()
     const uint8_t phases_connected_ = d.phases_connected;
     const uint8_t enumerate_value = d.enumerate_value;
     const uint32_t enumerate_value_change_time = d.enumerate_value_change_time;
+    const uint8_t phase_switch_wait_time_ = d.phase_switch_wait_time;
     const uint8_t energy_meter_display_backlight_ = d.energy_meter_display_backlight;
 
     const uint8_t led_state = d.led_state;
@@ -1156,13 +1217,21 @@ void EVSEV2::publish_all_data()
             }
 
             auto print_contactor_error = [](const uint8_t error, const bool contactor, const bool phase_switch, const bool contactor_aux, const bool phase_switch_aux) {
-                logger.printfln("Contactor error (%u): Set C1 to '%s' and C2 to '%s' [%s] but see AuxC1 as '%s' and AuxC2 as '%s'",
+                // C2 can only close if C1 is closed too.
+                const bool expected_contactor_aux    = contactor;
+                const bool expected_phase_switch_aux = contactor && phase_switch;
+
+                logger.printfln("Contactor error (%u): Requested %s (C1 %s, C2 %s). Expected AuxC1 %s, AuxC2 %s. Measured AuxC1 %s (%s), AuxC2 %s (%s)",
                                 error,
-                                contactor        ? "closed" : "open",
-                                phase_switch     ? "closed" : "open",
-                                !contactor       ? "no charging" : (contactor_aux ? "3-phase charging" : "1-phase charging"),
-                                contactor_aux    ? "closed" : "open",
-                                phase_switch_aux ? "closed" : "open");
+                                !contactor ? "no charging" : (phase_switch ? "3-phase charging" : "1-phase charging"),
+                                contactor                 ? "closed" : "open",
+                                phase_switch              ? "closed" : "open",
+                                expected_contactor_aux    ? "closed" : "open",
+                                expected_phase_switch_aux ? "closed" : "open",
+                                contactor_aux             ? "closed" : "open",
+                                contactor_aux    == expected_contactor_aux    ? "ok" : "wrong",
+                                phase_switch_aux          ? "closed" : "open",
+                                phase_switch_aux == expected_phase_switch_aux ? "ok" : "wrong");
             };
 
 
@@ -1201,7 +1270,7 @@ void EVSEV2::publish_all_data()
 
     if (error_state_changed) {
         if (error_state != 0) {
-            logger.printfln("Error state %d", error_state);
+            logger.printfln("Error state %u: %s", error_state, error_state_to_string(error_state));
         } else {
             logger.printfln("Error state cleared");
         }
@@ -1209,13 +1278,32 @@ void EVSEV2::publish_all_data()
 
     if (dc_fault_current_state_changed) {
         if (dc_fault_current_state != 0) {
-            logger.printfln("DC Fault current state %u (%s %u; sensor type %u)",
-                            dc_fault_current_state,
-                            dc_fault_current_state == 4 ? "calibration error code" : "pins",
-                            dc_fault_pins,
-                            dc_sensor_type);
+            const char *sensor_name = dc_sensor_type == 0 ? "X904" : "X804";
+            const bool pin0 = dc_fault_pins & 1;
+            const bool pin1 = dc_fault_pins & 2;
+            const bool pin2 = dc_fault_pins & 4;
+
+            if (dc_fault_current_state == TF_EVSE_V2_DC_FAULT_CURRENT_STATE_CALIBRATION_ERROR) {
+                // Pin bits hold the self-test results: X6 tripped, X30 tripped, both released afterwards.
+                logger.printfln("DC fault protector state %u: %s (sensor %s; self-test results: X6 trip %s, X30 trip %s, release %s)",
+                                dc_fault_current_state,
+                                dc_fault_current_state_to_string(dc_fault_current_state),
+                                sensor_name,
+                                pin0 ? "OK" : "FAILED",
+                                pin1 ? "OK" : "FAILED",
+                                pin2 ? "OK" : "FAILED");
+            } else {
+                // Pin bits hold the sensor outputs at the time of the fault.
+                logger.printfln("DC fault protector state %u: %s (sensor %s; outputs: X6 %s, X30 %s, ERR %s)",
+                                dc_fault_current_state,
+                                dc_fault_current_state_to_string(dc_fault_current_state),
+                                sensor_name,
+                                pin0 ? "active" : "inactive",
+                                pin1 ? "active" : "inactive",
+                                pin2 ? "active" : "inactive");
+            }
         } else {
-            logger.printfln("DC Fault current state cleared");
+            logger.printfln("DC fault protector state cleared");
         }
     }
 
@@ -1295,9 +1383,6 @@ void EVSEV2::publish_all_data()
         evse_common.slots.get(i)->get("clear_on_disconnect")->updateBool(SLOT_CLEAR_ON_DISCONNECT(active_and_clear_on_disconnect[i]));
     }
 
-    evse_common.auto_start_charging.get("auto_start_charging")->updateBool(
-        !evse_common.slots.get(CHARGING_SLOT_AUTOSTART_BUTTON)->get("clear_on_disconnect")->asBool());
-
     // get_gpio_configuration
     gpio_configuration.get("shutdown_input")->updateUint(shutdown_input_configuration);
     gpio_configuration.get("input")->updateUint(input_configuration);
@@ -1374,9 +1459,7 @@ void EVSEV2::publish_all_data()
     gp_output.get("gp_output")->updateUint(gpio[10] ? TF_EVSE_V2_OUTPUT_CONNECTED_TO_GROUND : TF_EVSE_V2_OUTPUT_HIGH_IMPEDANCE);
 #endif
 
-#if OPTIONS_PRODUCT_ID_IS_WARP3() || OPTIONS_PRODUCT_ID_IS_WARP4() || OPTIONS_PRODUCT_ID_IS_ELTAKO()
-    phase_switch_wait_time.get("time")->updateUint(d.phase_switch_wait_time);
-#endif
+    phase_switch_wait_time.get("time")->updateUint(phase_switch_wait_time_);
 
     // get_energy_meter_display_backlight. Only relevant with Iskra WM3M4/WM3M4C energy meters.
     energy_meter_display_backlight.get("backlight")->updateUint(energy_meter_display_backlight_);
@@ -1402,6 +1485,40 @@ void EVSEV2::publish_all_data()
 #if MODULE_OVE_R37_AVAILABLE()
     ove_r37.update_state_from_all_data(d.ove_r37_state, d.ove_r37_trip_reason, d.ove_r37_flags);
 #endif
+
+    if (!evse_common.evse_configs_in_esp_flash) {
+        API::writeConfig("evse/boost_mode", &evse_common.boost_mode);
+        API::writeConfig("evse/auto_start_charging", &evse_common.auto_start_charging);
+        API::writeConfig("evse/global_current", &evse_common.global_current);
+        API::writeConfig("evse/management_enabled", &evse_common.management_enabled);
+        API::writeConfig("evse/user_enabled", &evse_common.user_enabled);
+        API::writeConfig("evse/external_enabled", &evse_common.external_enabled);
+        API::writeConfig("evse/external_defaults", &evse_common.external_defaults);
+        API::writeConfig("evse/modbus_tcp_enabled", &evse_common.modbus_enabled);
+        API::writeConfig("evse/ocpp_enabled", &evse_common.ocpp_enabled);
+        API::writeConfig("evse/eebus_enabled", &evse_common.eebus_enabled);
+        API::writeConfig("evse/p14a_enwg_enabled", &evse_common.p14a_enwg_enabled);
+
+        API::writeConfig("evse/gpio_configuration", &gpio_configuration);
+        API::writeConfig("evse/button_configuration", &button_configuration);
+        API::writeConfig("evse/ev_wakeup", &ev_wakeup);
+        API::writeConfig("evse/phase_auto_switch", &phase_auto_switch);
+        API::writeConfig("evse/phases_connected", &phases_connected);
+        API::writeConfig("evse/phase_switch_wait_time", &phase_switch_wait_time);
+        API::writeConfig("evse/energy_meter_display_backlight", &energy_meter_display_backlight);
+
+        evse_common.evse_configs_in_esp_flash = true;
+    }
+}
+
+void EVSEV2::write_persistent_config_to_evse()
+{
+    gpio_configuration.validate(ConfigSource::File);
+    button_configuration.validate(ConfigSource::File);
+    ev_wakeup.validate(ConfigSource::File);
+    phase_auto_switch.validate(ConfigSource::File);
+    phases_connected.validate(ConfigSource::File);
+    phase_switch_wait_time.validate(ConfigSource::File);
 }
 
 uint16_t EVSEV2::get_all_energy_meter_values(float *ret_values)

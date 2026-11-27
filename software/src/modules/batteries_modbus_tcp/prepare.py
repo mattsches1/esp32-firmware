@@ -11,6 +11,7 @@ import sax_power
 import growatt
 import kostal
 import chint_power
+import solaredge
 
 tfutil.create_parent_module(__file__, 'software')
 
@@ -28,6 +29,7 @@ modules = [
     growatt,
     kostal,
     chint_power,
+    solaredge,
 ]
 
 display_names = {}
@@ -61,6 +63,16 @@ for module in modules:
 
         table_ids.append(table_id)
 
+        for member in table_prototype[1]:
+            if not isinstance(member, dict):
+                continue
+
+            if 'default_backend' not in member:
+                member['default_backend'] = member['default']
+
+            if 'default_frontend' not in member:
+                member['default_frontend'] = member['default']
+
         if table_prototype[1] == None:
             table_prototypes.append(f'\n    table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, *Config::Null()}});')
 
@@ -82,7 +94,7 @@ for module in modules:
                     member_prototype = f'Config::Uint8(DefaultDeviceAddress::{table_id.camel})'
                     standard_table_members.setdefault(table_id.space, []).append(member_name)
                 elif isinstance(member, dict):
-                    member_prototype = f"Config::{member['type']}({member['default']})"
+                    member_prototype = f"Config::{member['type']}({member['default_backend']})"
                 else:
                     print(f'Error: Table prototype {table_id.space} has unknown member {member_name}')
                     sys.exit(1)
@@ -114,7 +126,7 @@ for module in modules:
                 if member_name == 'device_address':
                     member_default = (f'DefaultDeviceAddress.{table_id.camel}')
                 elif isinstance(member, dict):
-                    member_default = member['default']
+                    member_default = member['default_frontend']
                 else:
                     print(f'Error: Table prototype {table_id.space} has unknown member {member_name}')
                     sys.exit(1)
@@ -268,6 +280,8 @@ for spec in specs:
 
             if function_code in ['ReadCoils', 'ReadDiscreteInputs', 'WriteSingleCoil', 'WriteMultipleCoils', 'IfDifferentWriteSingleCoil', 'IfDifferentWriteMultipleCoils']:
                 buffer_length = (values_count + 7) // 8
+            elif function_code.startswith('Copy'):
+                buffer_length = 2 * 2
             else:
                 buffer_length = values_count * 2
 
@@ -328,6 +342,23 @@ for spec in specs:
                     specs_cpp.append(f'        values[{k}] = {value};\r')
             elif function_code in ['ReadMaskWriteMultipleRegisters', 'IfDifferentReadMaskWriteMultipleRegisters']:
                 assert False  # FIXME
+            elif function_code.startswith('Copy'):
+                specs_cpp.append(f'        uint16_t *values = static_cast<uint16_t *>(register_blocks[{i}].buffer);')
+
+                if len(register_block['values']) != 2:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if not isinstance(value, str) and (register_block['values'][0] < 0 or register_block['values'][0] > 65535):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if not isinstance(value, str) and (register_block['values'][1] < 0 or register_block['values'][1] > (123 if 'Register' in function_code else 1968)):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                for k, value in enumerate(register_block['values']):
+                    specs_cpp.append(f'        values[{k}] = {value};\r')
             else:
                 print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block['description']} has invalid function code: {function_code}')
                 sys.exit(1)
@@ -420,6 +451,20 @@ for spec in specs:
                 values_count_scale = 2
             elif function_code in ['ReadMaskWriteMultipleRegisters', 'IfDifferentReadMaskWriteMultipleRegisters']:
                 assert False  # FIXME
+            elif function_code.startswith('Copy'):
+                if len(register_block['values']) != 2:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if register_block['values'][0] < 0 or register_block['values'][0] > 65535:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if register_block['values'][1] < 0 or register_block['values'][1] > (123 if 'Register' in function_code else 1968):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                specs_cpp.append(f'static const uint16_t {group.under}{variant_name_under}_{mode.under}_register_block_{i}_values[] = {{\n{"\n".join([f"    {value}," for value in register_block["values"]])}\n}};')
             else:
                 print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block['description']} has invalid function code: {function_code}')
                 sys.exit(1)
@@ -554,7 +599,7 @@ for group, modes in all_modes.items():
             print(f'Error: Table prototype {group.space} has unknown member {member_name}')
             sys.exit(1)
 
-    setup_inc.append(f'        repeat_interval = {repeat_intervals[group]};\n'
+    setup_inc.append(f'        repeat_interval = {repeat_intervals[group]}_s;\n'
                       '        break;\n\n')
 
     load_tables_inc.append(f'    case BatteryModbusTCPTableID::{group.camel}:\n'
@@ -571,7 +616,7 @@ for group, modes in all_modes.items():
             print(f'Error: Table prototype {group.space} has unknown member {member_name}')
             sys.exit(1)
 
-    test_setup_inc.append(f'        test->repeat_interval = {repeat_intervals[group]};\n'
+    test_setup_inc.append(f'        test->repeat_interval = {repeat_intervals[group]}_s;\n'
                            '        break;\n\n')
 
     test_load_table_inc.append(f'    case BatteryModbusTCPTableID::{group.camel}:\n'

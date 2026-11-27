@@ -105,6 +105,7 @@ export class Debug extends Component {
             "ConfTuple",
             "ConfObject",
             "ConfUnion",
+            "Config",
         ];
 
         const flash_id_device = state_static.flash_id & 0xFFFF;
@@ -273,7 +274,20 @@ export class Debug extends Component {
                 <Row label="ConfUnion"
                      l={<OutputBytes value={state_slow.conf_union_buf_size} />}/>
 
+                 <Row label="Config"
+                     l={<OutputBytes value={state_slow.config_buf_size} />}/>
+
                 <FormSeparator heading={__("debug.content.config_slots")} />
+
+                <FormRow label={__("debug.content.slot_accounting_result")}>
+                    <IndicatorGroup
+                        value={state_slow.slot_accounting_ok ? 0 : 1} // intentionally inverted, OK is first
+                        items={[
+                            ["success", __("debug.content.slot_accounting_ok")],
+                            ["danger", __("debug.content.slot_accounting_fail")],
+                        ]}
+                    />
+                </FormRow>
 
                 <FormRow class="d-none d-sm-flex">
                     <div class="row gx-2 gy-1">

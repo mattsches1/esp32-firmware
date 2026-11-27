@@ -52,11 +52,16 @@ public:
     bool supports_currents()      override {return true;}
 
 private:
+    enum class PhaseVoltageCheckState {
+        Disabled,
+        Pending,
+        Finished,
+    };
+
     void connect_callback(TFGenericTCPClientConnectResult result, TFGenericTCPClientPoolShareLevel share_level) override;
     void disconnect_callback(TFGenericTCPClientDisconnectReason reason, TFGenericTCPClientPoolShareLevel share_level) override;
 
     bool alloc_read_buffer(size_t model_regcount);
-    void trace_response();
     void read_start(size_t start_address, size_t model_regcount);
     void read_done();
     void record_timeout();
@@ -87,11 +92,11 @@ private:
     IMetersSunSpecParser *model_parser;
     MeterLocation location;
 
-    bool check_phase_voltages = false;
-    uint32_t phase_voltage_index_cache[3];
+    PhaseVoltageCheckState phase_voltage_check_state = PhaseVoltageCheckState::Disabled;
+    uint32_t phase_voltage_indices[3];
 
     micros_t last_connect = 0_us;
-    micros_t last_successful_parse = 0_us;
+    micros_t last_update = 0_us;
 };
 
 #if defined(__GNUC__)

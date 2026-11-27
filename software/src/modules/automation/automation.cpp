@@ -54,14 +54,11 @@ static bool action_starts_charge(AutomationActionID id, const Config *cfg)
 }
 #endif
 
-Automation::Automation()
+void Automation::pre_setup()
 {
     trigger_prototypes.push_back({AutomationTriggerID::None, *Config::Null()});
     action_prototypes.push_back({AutomationActionID::None, *Config::Null()});
-}
 
-void Automation::pre_setup()
-{
     register_action(
         AutomationActionID::Print,
         Config::Object({
@@ -115,7 +112,7 @@ void Automation::setup()
         }
     }
 
-    // Create Config::Objects here and not during pre-setup so that other module can registertriggers and actions
+    // Create Config::Objects here and not during pre-setup so that other module can register triggers and actions
     // but the automation config can still be loaded at the beginning of the setup stage.
 
     config_tasks_prototype = Config::Object({
@@ -209,9 +206,7 @@ void Automation::handle_cron_task()
     bool need_cron = has_task_with_trigger(AutomationTriggerID::Cron);
 
     if (need_cron && cron_task_id == 0) {
-        cron_task_id = task_scheduler.scheduleWithFixedDelay([this]() {
-            static int last_min = 0;
-            static bool was_synced = false;
+        cron_task_id = task_scheduler.scheduleWithFixedDelay([this, last_min = static_cast<uint8_t>(0), was_synced = false]() mutable {
             timeval tv;
             bool is_synced = rtc.clock_synced(&tv);
             tm time_struct;

@@ -20,7 +20,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Solis Hybrid Inverter',
-        'virtual_meter': ('Solis Hybrid Inverter', 'Inverter'),
+        'table_id': 'Solis Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
         'values': [
@@ -75,15 +77,17 @@ specs = [
             },
             {
                 'name': 'Reactive power [var]',
-                'value_id': 'PowerReactiveLSumIndCapDiff',  # FIXME: sign?
+                'value_id': 'PowerReactiveLSumIndCapDiff',
                 'start_address': 33081,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Apparent power [VA]',
-                'value_id': 'PowerApparentLSumImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentLSumImExSum',
                 'start_address': 33083,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Inverter temperature [0.1 °C]',
@@ -103,7 +107,9 @@ specs = [
     },
     {
         'name': 'Solis Hybrid Inverter Grid',
-        'virtual_meter': ('Solis Hybrid Inverter', 'Grid'),
+        'table_id': 'Solis Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'InputRegister',
         'values': [
@@ -179,51 +185,57 @@ specs = [
             },
             {
                 'name': 'Meter reactive power A [var]',
-                'value_id': 'PowerReactiveL1IndCapSum',  # FIXME: sign?
+                'value_id': 'PowerReactiveL1IndCapSum',
                 'start_address': 33265,
                 'value_type': 'S32BE',
             },
             {
                 'name': 'Meter reactive power B [var]',
-                'value_id': 'PowerReactiveL2IndCapSum',  # FIXME: sign?
+                'value_id': 'PowerReactiveL2IndCapSum',
                 'start_address': 33267,
                 'value_type': 'S32BE',
             },
             {
                 'name': 'Meter reactive power C [var]',
-                'value_id': 'PowerReactiveL3IndCapSum',  # FIXME: sign?
+                'value_id': 'PowerReactiveL3IndCapSum',
                 'start_address': 33269,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter total reactive power [var]',
-                'value_id': 'PowerReactiveLSumIndCapSum',  # FIXME: sign?
+                'value_id': 'PowerReactiveLSumIndCapSum',
                 'start_address': 33271,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter apparent power A [VA]',
-                'value_id': 'PowerApparentL1ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL1ImExSum',
                 'start_address': 33273,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter apparent power B [VA]',
-                'value_id': 'PowerApparentL2ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL2ImExSum',
                 'start_address': 33275,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter apparent power C [VA]',
-                'value_id': 'PowerApparentL3ImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentL3ImExSum',
                 'start_address': 33277,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter total apparent power [VA]',
-                'value_id': 'PowerApparentLSumImExSum',  # FIXME: sign?
+                'value_id': 'PowerApparentLSumImExSum',
                 'start_address': 33279,
                 'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: sign?
             },
             {
                 'name': 'Meter power factor [0.01]',
@@ -257,7 +269,9 @@ specs = [
     },
     {
         'name': 'Solis Hybrid Inverter Battery',
-        'virtual_meter': ('Solis Hybrid Inverter', 'Battery'),
+        'table_id': 'Solis Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
@@ -272,7 +286,8 @@ specs = [
                 'name': 'Battery current [0.1 A]',
                 'value_id': 'VALUE_ID_META',
                 'start_address': 33134,
-                'value_type': 'S16',  # value is actually unsigned
+                'value_type': 'S16',
+                'drop_sign': True,  # value is actually unsigned, play it safe and force unsigned
                 'scale_factor': 0.1,
             },
             {
@@ -287,6 +302,27 @@ specs = [
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
+                'name': 'LLC bus voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 33136,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Backup AC voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 33137,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Backup AC current [0.1 A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 33138,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Battery capacity SOC [%]',
                 'value_id': 'StateOfCharge',
                 'start_address': 33139,
@@ -296,7 +332,8 @@ specs = [
                 'name': 'Battery power [W]',
                 'value_id': 'VALUE_ID_META',
                 'start_address': 33149,
-                'value_type': 'S32BE',  # value is actually unsigned
+                'value_type': 'S32BE',
+                'drop_sign': True,  # value is actually unsigned, play it safe and force unsigned
             },
             {
                 'name': 'Battery power signed [W]',
@@ -310,6 +347,18 @@ specs = [
                 'value_type': 'U32BE',
             },
             {
+                'name': 'Today battery charge [kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 33163,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Yesterday battery charge [kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 33164,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Total battery discharge [kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 33165,
@@ -319,7 +368,9 @@ specs = [
     },
     {
         'name': 'Solis Hybrid Inverter Load',
-        'virtual_meter': ('Solis Hybrid Inverter', 'Load'),
+        'table_id': 'Solis Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'InputRegister',
         'values': [
@@ -355,7 +406,9 @@ specs = [
     },
     {
         'name': 'Solis Hybrid Inverter PV',
-        'virtual_meter': ('Solis Hybrid Inverter', 'PV'),
+        'table_id': 'Solis Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'InputRegister',
         'values': [

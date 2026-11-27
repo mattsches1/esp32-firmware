@@ -26,8 +26,8 @@
 #include "generated/module_dependencies.h"
 #include "model_parser_160.h"
 #include "model_parser_714.h"
+#include "modules/sun_spec/sun_spec_resolver.h"
 
-#include "options.h"
 #include "gcc_warnings.h"
 
 IMetersSunSpecParser *MetersSunSpecParser::new_parser(uint32_t slot, const char *manufacturer_name, const char *model_name, uint16_t model_id, DCPortType dc_port_type)
@@ -52,7 +52,7 @@ IMetersSunSpecParser *MetersSunSpecParser::new_parser(uint32_t slot, const char 
             }
         }
 
-        return new MetersSunSpecParser160(slot, mode);
+        return new MetersSunSpecParser160(mode);
     }
 
     if (model_id == 714) {
@@ -61,7 +61,7 @@ IMetersSunSpecParser *MetersSunSpecParser::new_parser(uint32_t slot, const char 
             return nullptr;
         }
 
-        return new MetersSunSpecParser714(slot, dc_port_type);
+        return new MetersSunSpecParser714(dc_port_type);
     }
 
     for (size_t i = 0; i < meters_sun_spec_all_model_data.model_count; i++) {
@@ -94,26 +94,65 @@ IMetersSunSpecParser *MetersSunSpecParser::new_parser(uint32_t slot, const char 
                 actual_model_data = patched_model_data;
             }
 
-            return new MetersSunSpecParser(slot, actual_model_data);
+            // KOSTAL Smart Energy Meter reports its power factors as non-directional, despite the documentation listing them as directional
+            if (sun_spec_is_kostal(manufacturer_name) && sun_spec_is_kostal_smart_energy_meter(model_name) && model_id == 203) {
+                logger.printfln_meter("Mapping power factors as non-directional for KOSTAL Smart Energy Meter");
+
+                size_t model_data_length = sizeof(ModelData) + sizeof(ValueData) * model_data->value_count;
+
+                // FIXME: leaking this, as meter instances are not destroyed
+                ModelData *patched_model_data = static_cast<ModelData *>(malloc(model_data_length));
+                memcpy(patched_model_data, model_data, model_data_length);
+
+                for (size_t k = 0; k < patched_model_data->value_count; ++k) {
+                    MeterValueID value_id = patched_model_data->value_data[k].value_id;
+
+                    if      (value_id == MeterValueID::PowerFactorL1Directional)   value_id = MeterValueID::PowerFactorL1;
+                    else if (value_id == MeterValueID::PowerFactorL2Directional)   value_id = MeterValueID::PowerFactorL2;
+                    else if (value_id == MeterValueID::PowerFactorL3Directional)   value_id = MeterValueID::PowerFactorL3;
+                    else if (value_id == MeterValueID::PowerFactorLSumDirectional) value_id = MeterValueID::PowerFactorLSum;
+
+                    patched_model_data->value_data[k].value_id = value_id;
+                }
+
+                actual_model_data = patched_model_data;
+            }
+
+            return new MetersSunSpecParser(actual_model_data);
         }
     }
 
     return nullptr;
 }
 
-bool MetersSunSpecParser::detect_values(const uint16_t *const register_data[2], uint32_t quirks, size_t *registers_to_read)
+bool MetersSunSpecParser::detect_values(uint32_t slot, const uint16_t *const register_data, uint32_t quirks, size_t *registers_to_read, uint32_t phase_voltage_indices[3])
 {
-    if (!model->validator(register_data))
-        return false;
+    phase_voltage_indices[0] = UINT32_MAX;
+    phase_voltage_indices[1] = UINT32_MAX;
+    phase_voltage_indices[2] = UINT32_MAX;
 
-    const uint16_t *data = model->read_twice ? register_data[1] : register_data[0];
+    if (!model->validator(register_data)) {
+        return false;
+    }
+
     uint8_t max_register = 0;
 
     detected_values.reserve(model->value_count);
 
-    for (size_t i = 0; i < model->value_count; i++) {
+    for (uint32_t i = 0; i < model->value_count; i++) {
         const ValueData *value_data = &model->value_data[i];
-        if (!model->is_meter || !isnan(value_data->get_value(data, quirks, true))) {
+
+        if (value_data->value_id == MeterValueID::VoltageL1N) {
+            phase_voltage_indices[0] = i;
+        }
+        else if (value_data->value_id == MeterValueID::VoltageL2N) {
+            phase_voltage_indices[1] = i;
+        }
+        else if (value_data->value_id == MeterValueID::VoltageL3N) {
+            phase_voltage_indices[2] = i;
+        }
+
+        if (!model->is_meter || !isnan(value_data->get_value(register_data, quirks, true))) {
             detected_values.push_back(value_data);
 
             if (value_data->max_register > max_register) {
@@ -131,31 +170,25 @@ bool MetersSunSpecParser::detect_values(const uint16_t *const register_data[2], 
     for (uint16_t i = 0; i < detected_value_count; i++) {
         ids[i] = detected_values[i]->value_id;
     }
-    meters.declare_value_ids(meter_slot, ids, detected_value_count);
+    meters.declare_value_ids(slot, ids, detected_value_count);
     free(ids);
 
     return true;
 }
 
-bool MetersSunSpecParser::parse_values(const uint16_t *const register_data[2], uint32_t quirks)
+bool MetersSunSpecParser::parse_values(float *values, const uint16_t *const register_data, uint32_t quirks)
 {
-    if (!model->validator(register_data))
+    if (!model->validator(register_data)) {
         return false;
-
-    const uint16_t *data = model->read_twice ? register_data[1] : register_data[0];
-
-    float meter_values[OPTIONS_METERS_MAX_VALUES_PER_METER()];
-    size_t value_count = detected_values.size();
-    for (size_t i = 0; i < value_count; i++) {
-        meter_values[i] = detected_values[i]->get_value(data, quirks, false);
     }
-    meters.update_all_values(meter_slot, meter_values);
-    return true;
-}
 
-bool MetersSunSpecParser::must_read_twice()
-{
-    return model->read_twice;
+    size_t value_count = detected_values.size();
+
+    for (size_t i = 0; i < value_count; i++) {
+        values[i] = detected_values[i]->get_value(register_data, quirks, false);
+    }
+
+    return true;
 }
 
 bool MetersSunSpecParser::is_model_length_supported(uint32_t model_length)

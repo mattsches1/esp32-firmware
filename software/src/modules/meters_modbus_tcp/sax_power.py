@@ -22,7 +22,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'SAX Power Home Basic Mode Grid',
-        'virtual_meter': ('SAX Power Home Basic Mode', 'Grid'),
+        'table_id': 'SAX Power Home Basic Mode',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -37,7 +39,9 @@ specs = [
     },
     {
         'name': 'SAX Power Home Basic Mode Battery',
-        'virtual_meter': ('SAX Power Home Basic Mode', 'Battery'),
+        'table_id': 'SAX Power Home Basic Mode',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -59,7 +63,9 @@ specs = [
     },
     {
         'name': 'SAX Power Home Extended Mode Grid',
-        'virtual_meter': ('SAX Power Home Extended Mode', 'Grid'),
+        'table_id': 'SAX Power Home Extended Mode',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -76,6 +82,18 @@ specs = [
                 'start_address': 96,
                 'value_type': 'U16',
                 'scale_factor': 10.0,
+            },
+            {
+                'name': 'Energie Skalierung',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 97,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Schaltzustand des Speichers',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 98,
+                'value_type': 'U16',
             },
             {
                 'name': 'Strom L1 [0.01 A]',
@@ -120,6 +138,12 @@ specs = [
                 'scale_factor': 10.0,  # FIXME: sign?
             },
             {
+                'name': 'Wirkleistung Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 105,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Spannung L1 [0.1 V]',
                 'value_id': 'VoltageL1N',
                 'start_address': 106,
@@ -151,7 +175,9 @@ specs = [
     },
     {
         'name': 'SAX Power Home Extended Mode Battery',
-        'virtual_meter': ('SAX Power Home Extended Mode', 'Battery'),
+        'table_id': 'SAX Power Home Extended Mode',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -184,6 +210,30 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Strom Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 76,
+                'value_type': 'S16',
+            },
+            {
+                'name': 'Not Available 1',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 77,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Not Available 2',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 78,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Not Available 3',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 79,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Spannung L1 [0.1 V]',
                 'value_id': 'VoltageL1N',
                 'start_address': 80,
@@ -205,11 +255,23 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Spannung Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 83,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Summenleistung AC Wirk [10 W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 84,
                 'value_type': 'S16',
                 'scale_factor': 10.0,  # FIXME: sign?
+            },
+            {
+                'name': 'Summenleistung AC Wirk Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 85,
+                'value_type': 'S16',
             },
             {
                 'name': 'Netzfrequenz [0.1 Hz]',
@@ -219,6 +281,12 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Netzfrequenz Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 87,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Summenleistung AC Schein [10 VA]',
                 'value_id': 'PowerApparentLSumImExDiff',
                 'start_address': 88,
@@ -226,11 +294,23 @@ specs = [
                 'scale_factor': 10.0,  # FIXME: sign?
             },
             {
+                'name': 'Summenleistung AC Schein Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 89,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Summenleistung AC Blind [10 var]',
                 'value_id': 'PowerReactiveLSumIndCapDiff',
                 'start_address': 90,
                 'value_type': 'S16',
                 'scale_factor': 10.0,  # FIXME: sign?
+            },
+            {
+                'name': 'Summenleistung AC Blind Skalierfaktor',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 91,
+                'value_type': 'S16',
             },
             {
                 'name': 'Leistungsfaktor [0.1]',
@@ -244,6 +324,19 @@ specs = [
                 'value_id': 'StateOfCharge',
                 'start_address': 113,
                 'value_type': 'S16',
+            },
+            {
+                'name': 'Capacity [0.01 kWh]',
+                'value_id': 'Capacity',
+                'start_address': 114,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'Cycles',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 115,
+                'value_type': 'U16',
             },
             {
                 'name': 'Temperatur [°C]',  # FIXME: not available?

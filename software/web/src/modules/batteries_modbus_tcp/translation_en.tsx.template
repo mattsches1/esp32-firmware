@@ -20,6 +20,7 @@ let x = {
             "port_muted": "typically 502 or 1502",
             "discovering": "discovering",
             "checking": "checking precondition",
+            "waiting": "waiting for precondition",
             "testing": "test running",
             "table": "Register table",
             "table_custom": "Custom",
@@ -28,11 +29,14 @@ let x = {
                                              <p>SMA's own <a href="https://manuals.sma.de/HM-20/en-US/8644254859.html">forecast-based charging</a> might interfere with the battery control. Please ensure that forecast-based charging is disabled in the SMA Sunny Portal.</p></>,
             "sax_power_home_basic_mode_warning": <><p>Please ensure that the Modbus/TCP registers 40044/40045 (43/44) of the SAX Power Home battery storage are enabled.</p></>,
             "sax_power_home_basic_mode_degradation_warning": <><p>Due to limited controllability of the SAX Power Home battery storage, it is not possible to force charge and force discharge. Instead charge and discharge are left at normal in this cases.</p></>,
-            "kostal_plenticore_warning": <><p>Please ensure that the KOSTAL inverter battery control is set to "External via protocol (Modbus TCP)". For optimal response time of the battery, please ensure that the "Timeout for ext. battery control [s]" is set as short as possible, but not less than 30 seconds.</p>
+            "kostal_plenticore_warning": <><p>Please ensure that the KOSTAL inverter battery control is set to "External via protocol (Modbus TCP)". For optimal response time of the battery, please ensure that the "Timeout for ext. battery control [s]" of the inverter is configured as short as possible, but not less than 30 seconds.</p>
                                            <p>Due to the specific battery control behaviour of KOSTAL inverters, the switch between different modes can be delayed by "Timeout for ext. battery control [s]".</p></>,
             "kostal_plenticore_discovering_warning": <><p>Discovering the Modbus/TCP byte order of the KOSTAL inverter. If this status persist longer than a few seconds then most likely there is a Modbus/TCP communication problem with the inverter.</p></>,
-            "kostal_plenticore_plus_g2_checking_warning": <><p>Due to the specific battery control behaviour of KOSTAL PLENTICORE plus G2 inverters, it is necessary to pause the battery control until the "Timeout for ext. battery control [s]" of the inverter has passed, when the modes "force charge" and "force discharge" are left. Only afterwards the battery control can switch to the new mode.</p></>,
+            "kostal_plenticore_watchdog_warning": <><p>Due to the specific battery control behaviour of KOSTAL inverters, it is necessary to pause the battery control until the "Timeout for ext. battery control [s]" of the inverter has expired, when the modes "force charge" and "force discharge" are left. Only afterwards the battery control can switch to another mode.</p></>,
             "kostal_plenticore_g3_firmware_warning": <><p>Please ensure that software version 03.05.xxxxx or newer is installed on the inverter.</p></>,
+            "kostal_plenticore_watchdog_timeout": "KOSTAL battery control timeout",
+            "kostal_plenticore_watchdog_timeout_help": <><p>KOSTAL inverters have a setting named "Timeout for ext. battery control [s]". This is the duration for which the "force charge" and "force discharge" modes still applies after the battery control has stopped sending this mode. The battery control needs to wait for at least this duration when the modes "force charge" and "force discharge" are left, before switching to another mode.</p>
+                                                         <p>It is not possible to automatically read this setting from the KOSTAL inverter. This value has to be set to the value of the "Timeout for ext. battery control [s]" setting of the KOSTAL inverter.</p></>,
             "custom_mode_degradation_warning": <><p>The effective mode differs from the active mode due to explicit selection the in custom register table for this battery storage.</p></>,
             "testing_warning": <><p>Due to the running test the active mode of this battery storage can differ from the global battery control mode.</p></>,
             "device_address": "Device address",
@@ -84,6 +88,14 @@ let x = {
             "register_blocks_function_code_if_different_mask_write_register": "100 + 22 – If different, mask write register",
             "register_blocks_function_code_if_different_read_mask_write_single_register": "100 + 3 + 6 – If different, read, mask and write single register",
             "register_blocks_function_code_if_different_read_mask_write_multiple_registers": "100 + 3 + 16 – If different, read, mask and write multiple registers",
+            "register_blocks_function_code_copy_single_coil": "200 + 1 + 5 - Copy single coil",
+            "register_blocks_function_code_copy_single_discrete_input": "200 + 2 + 5 - Copy single discrete input",
+            "register_blocks_function_code_copy_single_holding_register": "200 + 3 + 6 - Copy single holding register",
+            "register_blocks_function_code_copy_single_input_register": "200 + 4 + 6 - Copy single input register",
+            "register_blocks_function_code_copy_multiple_coil": "200 + 1 + 15 - Copy multiple coils",
+            "register_blocks_function_code_copy_multiple_discrete_inputs": "200 + 2 + 15 - Copy multiple discrete inputs",
+            "register_blocks_function_code_copy_multiple_holding_registers": "200 + 3 + 16 - Copy multiple holding registers",
+            "register_blocks_function_code_copy_multiple_input_registers": "200 + 4 + 16 - Copy multiple input registers",
             "register_blocks_start_address": "Start address",
             "register_blocks_start_address_muted": "begins at 0",
             "register_blocks_start_number": "Start number",
@@ -93,6 +105,8 @@ let x = {
             "register_blocks_value_invalid": "The value must be a decimal number.",
             "register_blocks_values": "Values",
             "register_blocks_values_muted": "comma-separated",
+            "register_blocks_values_muted_source_start_address_and_data_count": "Start address, data count",
+            "register_blocks_values_muted_source_start_number_and_data_count": "Start number, data count",
             "register_blocks_values_invalid": "The values must be a comma-separated list of decimal numbers.",
             "register_blocks_mask": "Bitmask",
             "register_blocks_mask_muted": "",
@@ -101,28 +115,61 @@ let x = {
             "register_blocks_masks_muted": "comma-separated",
             "register_blocks_masks_invalid": "The bitmasks must be a comma-separated list of sequences of 0, 1 or x.",
             "register_blocks_values_desc": /*SFN*/(func: number, addr: number, values: string) => {
+                if (func > 200) {
+                    let rtyp = "unknown";
+                    let values_parts = values.split(",");
+                    let src_addr = parseInt(values_parts[0].trim(), 10);
+                    let src_data_count = parseInt(values_parts[1].trim(), 10);
+                    let multiple = src_data_count > 1;
+
+                    switch (func) {
+                    case 206:
+                    case 216:
+                        rtyp = multiple ? "coils" : "coil";
+                        break;
+
+                    case 207:
+                    case 217:
+                        rtyp = multiple ? "discrete inputs" : "discrete input";
+                        break;
+
+                    case 209:
+                    case 219:
+                        rtyp = multiple ? "holding registers" : "holding register";
+                        break;
+
+                    case 210:
+                    case 220:
+                        rtyp = multiple ? "input registers" : "input register";
+                        break;
+                    }
+
+                    return "Copy " + (src_data_count > 1 ? "" + src_data_count + " " : "") + rtyp + (src_data_count > 1 ? " from " : " ") + src_addr + " to " + addr;
+                }
+
                 let action = "";
+                let multiple = values.indexOf(",") >= 0;
                 let rtyp = "unknown";
 
                 switch (func) {
                 case 1:
                     action = "Compare";
-                    rtyp = values.indexOf(",") >= 0 ? "coils" : "coil";
+                    rtyp = multiple ? "coils" : "coil";
                     break;
 
                 case 2:
                     action = "Compare";
-                    rtyp = values.indexOf(",") >= 0 ? "discrete inputs" : "discrete input";
+                    rtyp = multiple ? "discrete inputs" : "discrete input";
                     break;
 
                 case 3:
                     action = "Compare";
-                    rtyp = values.indexOf(",") >= 0 ? "holding registers" : "holding register";
+                    rtyp = multiple ? "holding registers" : "holding register";
                     break;
 
                 case 4:
                     action = "Compare";
-                    rtyp = values.indexOf(",") >= 0 ? "input registers" : "input register";
+                    rtyp = multiple ? "input registers" : "input register";
                     break;
 
                 case 5:
@@ -130,7 +177,8 @@ let x = {
                 case 105:
                 case 115:
                     action = "Set";
-                    rtyp = values.indexOf(",") >= 0 ? "coils" : "coil";
+                    multiple = values.indexOf(",") >= 0;
+                    rtyp = multiple ? "coils" : "coil";
                     break;
 
                 case 6:
@@ -144,11 +192,12 @@ let x = {
                 case 109:
                 case 119:
                     action = "Set";
-                    rtyp = values.indexOf(",") >= 0 ? "registers" : "register";
+                    multiple = values.indexOf(",") >= 0;
+                    rtyp = multiple ? "registers" : "register";
                     break;
                 }
 
-                return action + " " + (values.indexOf(",") >= 0 ? "from" : "") + " " + rtyp + " " + addr + " to " + values;
+                return action + " " + (multiple ? "from" : "") + " " + rtyp + " " + addr + " to " + values;
             }/*NF*/,
             "register_effective_mode": "Effective mode",
             "register_effective_mode_matching": "Matching",

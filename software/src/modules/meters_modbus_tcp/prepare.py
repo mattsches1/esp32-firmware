@@ -32,10 +32,17 @@ import growatt
 import eltako
 import qcells
 import chint_power
+import ecoflow
+import phoenix_contact
 
 tfutil.create_parent_module(__file__, 'software')
 
 from software import util
+
+INCLUDE_DEBUG_VALUES = False
+START_ADDRESS_VIRTUAL_BASE = 100000
+
+meters_max_values_per_meter = util.get_env_metadata()['options']['meters_max_values_per_meter']
 
 modules = [
     sungrow,
@@ -66,6 +73,8 @@ modules = [
     eltako,
     qcells,
     chint_power,
+    ecoflow,
+    phoenix_contact,
 ]
 
 display_names = {}
@@ -74,11 +83,22 @@ table_prototypes = []
 table_typedefs = []
 table_typenames = []
 table_news = []
+table_lookup_extras = {}
 table_lookup_cases = []
 default_device_addresses = []
 specs = []
 virtual_meters = collections.OrderedDict()
 translation_tables = {}
+
+METER_MODBUS_TCP_REGISTER_BUFFER_SIZE = None
+
+with open('meter_modbus_tcp.h', 'r') as f:
+    for line in f.readlines():
+        m = re.match(r'#define METER_MODBUS_TCP_REGISTER_BUFFER_SIZE (\d+)', line.strip())
+
+        if m != None:
+            METER_MODBUS_TCP_REGISTER_BUFFER_SIZE = int(m.group(1))
+            break
 
 for module in modules:
     for display_name in module.display_names:
@@ -88,8 +108,6 @@ for module in modules:
 
         for lang in display_name[1]:
             translation_tables.setdefault(lang, []).append(f'"table_{table_id.under}": "{display_name[1][lang]}"')
-
-    table_lookup_extras = {}
 
     for table_lookup_extra in getattr(module, 'table_lookup_extras', []):
         extra = '        ' + table_lookup_extra[1].strip()
@@ -118,7 +136,7 @@ for module in modules:
                     has_virtual_meter = True
 
                     table_prototypes.append(f'        {{"virtual_meter", Config::Enum({table_id.camel}VirtualMeter::None)}},')
-                    table_lookup_cases.append(f'        {table_id.under}.virtual_meter = ephemeral_table_config->get("virtual_meter")->asEnum<{table_id.camel}VirtualMeter>();')
+                    table_lookup_cases.append(f'        virtual_meter.{table_id.under} = ephemeral_table_config->get("virtual_meter")->asEnum<{table_id.camel}VirtualMeter>();')
                 elif member == 'device_address':
                     table_prototypes.append(f'        {{"device_address", Config::Uint8(DefaultDeviceAddress::{table_id.camel})}},')
                     table_lookup_cases.append('        device_address = ephemeral_table_config->get("device_address")->asUint8();')
@@ -141,7 +159,7 @@ for module in modules:
             pass
 
         if has_virtual_meter:
-            table_lookup_cases.append(f'        table = get_{table_id.under}_table(slot, {table_id.under}.virtual_meter);')
+            table_lookup_cases.append(f'        table = get_{table_id.under}_table(slot, virtual_meter.{table_id.under});')
         elif not has_custom_lookup:
             table_lookup_cases.append(f'        table = &{table_id.under}_table;')
 
@@ -193,35 +211,54 @@ specs_h.append('}')
 
 calculations = {}
 
-for spec in specs:
-    alias = spec.get('alias')
+start_address_virtual_next = START_ADDRESS_VIRTUAL_BASE
 
-    if alias != None:
+
+def repeat(c, count):
+    if count <= 80:
+        return c * count
+
+    return (c * 80) + '...'
+
+
+for spec in specs:
+    clone = spec.get('clone')
+
+    if clone != None:
         for other_spec in specs:
-            if other_spec['name'] == alias:
-                name = spec['name']
-                spec = deepcopy(other_spec)
-                spec['name'] = name
+            if other_spec['name'] == clone:
+                for key, value in other_spec.items():
+                    if key not in spec:
+                        spec[key] = deepcopy(value)
+
                 break
         else:
-            print(f'Error: {spec["name"]} is an alias for unknown {alias}')
+            print(f'Error: {spec["name"]} tries to clone unknown spec {clone}')
             sys.exit(1)
 
     for variant_spec in spec.get('variants', [None]):
         spec_name = util.FlavoredName(spec['name'].format(variant=variant_spec)).get()
+        table_id = util.FlavoredName(spec['table_id'].format(variant=variant_spec)).get()
 
         if 'virtual_meter' in spec:
-            virtual_meter_group = util.FlavoredName(spec['virtual_meter'][0].format(variant=variant_spec)).get()
+            virtual_meters.setdefault(table_id, []).append((util.FlavoredName(spec['virtual_meter']).get(), spec_name, spec['fixed_location']))
 
-            if spec['virtual_meter'][1] != None:
-                virtual_meter_member = util.FlavoredName(spec['virtual_meter'][1]).get()
-            else:
-                virtual_meter_member = None
+        if spec['selection'] == 'secondary' and 'virtual_meter' in spec:
+            print(f'Error: {spec_name.space} has virtual_meter while having secondary selection')
+            sys.exit(1)
 
-            virtual_meters.setdefault(virtual_meter_group, []).append((virtual_meter_member, spec_name, spec['fixed_location']))
+        if spec['selection'] == 'primary' and 'virtual_meter' not in spec:
+            for i, line in enumerate(list(table_lookup_cases)):
+                table_lookup_cases[i] = line.replace(f'table = &{table_id.under}_table;', f'table = &{spec_name.under}_table;')
 
-        if spec['values'] == None:
-            continue
+        if not INCLUDE_DEBUG_VALUES:
+            spec['values'] = [value for value in spec['values'] if value['value_id'] != 'VALUE_ID_DEBUG']
+
+        spec_values = [value for value in spec['values'] if variant_spec in value.get('variants', [variant_spec])]
+
+        if len(spec_values) > meters_max_values_per_meter:
+            print(f'Error: {spec_name.space} has {len(spec_values)} values, more than {meters_max_values_per_meter}')
+            sys.exit(1)
 
         value_names = []
         value_addresses = []
@@ -234,20 +271,45 @@ for spec in specs:
         pv_voltage_values = []
         pv_current_values = []
         pv_power_values = []
+        start_addresses = set()
+        last_start_address = None
+        last_register_count = 0
+        adjacent_register_count = 0
+        max_register_count = METER_MODBUS_TCP_REGISTER_BUFFER_SIZE
 
-        for i, value in enumerate(spec['values']):
-            value['_index'] = i
+        if table_id.space in table_lookup_extras:
+            m = re.search(r'max_register_count = (\d+);', table_lookup_extras[table_id.space].replace('\n', ' '))
 
-            variants_value = value.get('variants')
+            if m != None:
+                max_register_count = min(max_register_count, int(m.group(1)))
 
-            if variants_value != None and variant_spec not in variants_value:
-                continue
-
+        for i, value in enumerate(spec_values):
             if value['name'] in value_names:
                 print(f'Error: Value {spec_name.space} / {value["name"]} is duplicate')
                 sys.exit(1)
 
             value_names.append(value['name'])
+
+            spec_scale_factor = value.get('scale_factor', 1.0)
+
+            if isinstance(spec_scale_factor, str):
+                spec_scale_factor = None
+            else:
+                spec_scale_factor = abs(spec_scale_factor)
+
+                if spec_scale_factor == 1.0:
+                    spec_scale_factor = None
+
+            m = re.search(r'\[(\d+(?:\.\d+)?)[^\]]*\]', value['name'])
+
+            if m == None:
+                unit_scale_factor = None
+            else:
+                unit_scale_factor = float(m.group(1))
+
+            if spec_scale_factor != unit_scale_factor:
+                print(f'Error: Value {spec_name.space} / {value["name"]} has scale factor to unit mismatch: {spec_scale_factor} != {unit_scale_factor}')
+                sys.exit(1)
 
             calculate = value.get('calculate', False)
 
@@ -286,31 +348,89 @@ for spec in specs:
                 else:
                     start_address = value['start_address']
 
-            if start_address != 'START_ADDRESS_VIRTUAL':
+            address_name_words = ''.join([x for x in value['name'].split('|', 1)[-1].split('[')[0] if (x >= 'A' and x <= 'Z') or (x >= 'a' and x <= 'z') or (x >= '0' and x <= '9') or x == '_' or x == ' ']).split(' ')
+            address_name = ' '.join([word[0].upper() + word[1:] for word in address_name_words if len(word) > 0])
+
+            if start_address == 'START_ADDRESS_VIRTUAL':
+                address_name += '_Virtual'
+                start_address = start_address_virtual_next
+                start_address_virtual_next += 1
+            else:
                 if start_address < 0 or start_address > 65535:
                     print(f'Error: Value {spec_name.space} / {value["name"]} has invalid start address {start_address}')
                     sys.exit(1)
 
-                address_name_words = ''.join([x for x in value['name'].split('|', 1)[-1].split('[')[0] if (x >= 'A' and x <= 'Z') or (x >= 'a' and x <= 'z') or (x >= '0' and x <= '9') or x == '_' or x == ' ']).split(' ')
-                address_name = ' '.join([word[0].upper() + word[1:] for word in address_name_words if len(word) > 0])
+                duplicate = value.get('duplicate', False)
 
-                value['_address_name'] = address_name
+                if (start_address in start_addresses) != duplicate:
+                    print(f'Error: Value {spec_name.space} / {value["name"]} has {"no " if duplicate else ""}duplicate start address {start_address}')
+                    sys.exit(1)
 
-                value_addresses.append(f'    {address_name.replace(" ", "")} = {start_address},')
+                start_addresses.add(start_address)
+
+                if duplicate:
+                    address_name += '_Duplicate'
+                    start_address_gap = ''
+                else:
+                    if last_start_address == None:
+                        start_address_gap = 0
+                    else:
+                        start_address_gap = start_address - last_start_address - last_register_count
+
+                    if start_address_gap != 0:
+                        if adjacent_register_count <= max_register_count:
+                            adjacent_register_count_blocks = ''
+                        else:
+                            adjacent_register_count_blocks = [str(max_register_count)] * (adjacent_register_count // max_register_count)
+
+                            if adjacent_register_count % max_register_count != 0:
+                                adjacent_register_count_blocks.append(str(adjacent_register_count % max_register_count))
+
+                            adjacent_register_count_blocks = f'\n    // {" " * 77} // ^^^^ {" + ".join(adjacent_register_count_blocks)}'
+
+                        value_addresses[-1] += f'{" " * (84 - len(value_addresses[-1]))} // {adjacent_register_count:>4} {"adjacent register" + ("s" if adjacent_register_count > 1 else ""):<18} // {repeat("+", adjacent_register_count)}{adjacent_register_count_blocks}'
+                        adjacent_register_count = 0
+
+                        value_addresses.append(f'    // {"=" * 77} // {start_address_gap:>4} {"register" + ("s gap" if start_address_gap > 1 else " gap"):<18} // {repeat("-", start_address_gap)}')
+
+                register_count = int(''.join([c for c in value.get('value_type', 'None') if c >= '0' and c <= '9'])) // 16
+                adjacent_register_count += register_count
+
+                last_start_address = start_address
+                last_register_count = register_count
+
+            if value['value_id'].startswith('VALUE_ID_GAP_FILLER'):
+                value_addresses.append(f'    // [{address_name.replace(" ", "")}]')
+
+                if value['value_id'] == 'VALUE_ID_GAP_FILLER_UNCONFIRMED':
+                    value_addresses[-1] += f'{" " * (84 - len(value_addresses[-1]))} //      unconfirmed'
+
+                continue
+
+            value['_address_name'] = address_name
+
+            value_addresses.append(f'    {address_name.replace(" ", "")} = {start_address},')
+
+            scale_factor = value.get('scale_factor', 1.0)
+
+            if isinstance(scale_factor, float):
+                scale_factor = f'{scale_factor}f'
 
             value_specs.append('    {\n'
+                              f'        {spec_name.camel}Address::{address_name.replace(" ", "")},\n'
                               f'        ModbusRegisterType::{value.get("register_type", spec["register_type"])},\n'
-                              f'        {start_address},\n'
                               f'        ModbusValueType::{value.get("value_type", "None")},\n'
                               f'        {"true" if value.get("drop_sign", False) else "false"},\n'
                               f'        {value.get("offset", 0.0)}f,\n'
-                              f'        {value.get("scale_factor", 1.0)}f,\n'
+                              f'        {scale_factor},\n'
                                '    },')
 
             if value['value_id'] == 'VALUE_ID_META':
                 value_index.append('    VALUE_INDEX_META,')
             elif value['value_id'] == 'VALUE_ID_DEBUG':
                 value_index.append('    VALUE_INDEX_DEBUG,')
+            elif value['value_id'] == 'VALUE_ID_GAP_FILLER':
+                value_index.append('    VALUE_INDEX_GAP_FILLER,')
             else:
                 if value['value_id'] in value_ids_raw:
                     print(f'Error: Value {spec_name.space} / {value["name"]} has duplicate ID {value["value_id"]}')
@@ -327,6 +447,19 @@ for spec in specs:
                 pv_current_values.append(value)
             elif re.match(r'PowerPV\d+Export', value['value_id']) != None:
                 pv_power_values.append(value)
+
+        if adjacent_register_count > 0:
+            if adjacent_register_count <= max_register_count:
+                adjacent_register_count_blocks = ''
+            else:
+                adjacent_register_count_blocks = [str(max_register_count)] * (adjacent_register_count // max_register_count)
+
+                if adjacent_register_count % max_register_count != 0:
+                    adjacent_register_count_blocks.append(str(adjacent_register_count % max_register_count))
+
+                adjacent_register_count_blocks = f'\n    // {" " * 77} // ^^^^ {" + ".join(adjacent_register_count_blocks)}'
+
+            value_addresses[-1] += f'{" " * (84 - len(value_addresses[-1]))} // {adjacent_register_count:>4} {"adjacent register" + ("s" if adjacent_register_count > 1 else ""):<18} // {repeat("+", adjacent_register_count)}{adjacent_register_count_blocks}'
 
         specs_h.append(f'namespace {spec_name.camel}Address {{\n\n'
                        f'enum {{\n{"\n".join(value_addresses)}\n}};\n\n'
@@ -357,27 +490,24 @@ for spec in specs:
                          f'    {f32_negative_max_as_nan},\n'
                           '};')
 
-for group, value in virtual_meters.items():
-    if len(value) == 1 and value[0][0] == None:
-        continue
+for table_id, value in virtual_meters.items():
+    specs_h.append(f'const MeterModbusTCP::TableSpec *get_{table_id.under}_table(uint32_t slot, {table_id.camel}VirtualMeter virtual_meter);')
 
-    specs_h.append(f'const MeterModbusTCP::TableSpec *get_{group.under}_table(uint32_t slot, {group.camel}VirtualMeter virtual_meter);')
-
-    specs_cpp.append(f'const MeterModbusTCP::TableSpec *get_{group.under}_table(uint32_t slot, {group.camel}VirtualMeter virtual_meter)\n'
+    specs_cpp.append(f'const MeterModbusTCP::TableSpec *get_{table_id.under}_table(uint32_t slot, {table_id.camel}VirtualMeter virtual_meter)\n'
                       '{\n'
                       '    switch (virtual_meter) {\n'
-                     f'    case {group.camel}VirtualMeter::None:\n'
-                     f'        logger.printfln_meter("No {group.space} Virtual Meter selected");\n'
+                     f'    case {table_id.camel}VirtualMeter::None:\n'
+                     f'        logger.printfln_meter("No {table_id.space} Virtual Meter selected");\n'
                       '        return nullptr;')
 
-    for member_spec_name_fixed_location in value:
-        member, spec_name, _ = member_spec_name_fixed_location
+    for virtual_meter_spec_name_fixed_location in value:
+        virtual_meter, spec_name, _ = virtual_meter_spec_name_fixed_location
 
-        specs_cpp.append(f'    case {group.camel}VirtualMeter::{member.camel}:\n'
+        specs_cpp.append(f'    case {table_id.camel}VirtualMeter::{virtual_meter.camel}:\n'
                          f'        return &{spec_name.under}_table;')
 
     specs_cpp.append(f'    default:\n'
-                     f'        logger.printfln_meter("Unknown {group.space} Virtual Meter: %u", static_cast<uint8_t>(virtual_meter));\n'
+                     f'        logger.printfln_meter("Unknown {table_id.space} Virtual Meter: %u", static_cast<uint8_t>(virtual_meter));\n'
                       '        return nullptr;\n'
                       '    }\n'
                       '}')
@@ -386,17 +516,17 @@ specs_ts.append('export function get_virtual_meter_items(table_id: number) {\n'
                 '    let virtual_meter_items: [string, string][] = [];\n\n'
                 '    switch (table_id) {\r')
 
-for group, value in virtual_meters.items():
+for table_id, value in virtual_meters.items():
     if len(value) == 1 and value[0][0] == None:
         continue
 
-    specs_ts.append(f'    case MeterModbusTCPTableID.{group.camel}:\n'
+    specs_ts.append(f'    case MeterModbusTCPTableID.{table_id.camel}:\n'
                      '        virtual_meter_items = [\r')
 
-    for member_spec_name_fixed_location in value:
-        member, _, _ = member_spec_name_fixed_location
+    for virtual_meter_spec_name_fixed_location in value:
+        virtual_meter, _, _ = virtual_meter_spec_name_fixed_location
 
-        specs_ts.append(f'            [{group.camel}VirtualMeter.{member.camel}.toString(), __("meters_modbus_tcp.content.virtual_meter_{member.under}")],\r')
+        specs_ts.append(f'            [{table_id.camel}VirtualMeter.{virtual_meter.camel}.toString(), __("meters_modbus_tcp.content.virtual_meter_{virtual_meter.under}")],\r')
 
     specs_ts.append('        ];\n'
                     '\n'
@@ -410,21 +540,21 @@ specs_ts.append('    }\n\n'
 specs_ts.append('export function get_fixed_location(table_id: number, virtual_meter: number) {\n'
                 '    switch (table_id) {\r')
 
-for group, value in virtual_meters.items():
+for table_id, value in virtual_meters.items():
     if len(value) > 1 or value[0][0] != None:
-        specs_ts.append(f'    case MeterModbusTCPTableID.{group.camel}:\n'
+        specs_ts.append(f'    case MeterModbusTCPTableID.{table_id.camel}:\n'
                          '        switch (virtual_meter) {\r')
 
-        for member_spec_name_fixed_location in value:
-            member, _, fixed_location = member_spec_name_fixed_location
+        for virtual_meter_spec_name_fixed_location in value:
+            virtual_meter, _, fixed_location = virtual_meter_spec_name_fixed_location
 
-            specs_ts.append(f'            case {group.camel}VirtualMeter.{member.camel}: return MeterLocation.{fixed_location};\r')
+            specs_ts.append(f'            case {table_id.camel}VirtualMeter.{virtual_meter.camel}: return MeterLocation.{fixed_location};\r')
 
         specs_ts.append('        }\n'
                         '\n'
                         '        return MeterLocation.Unknown;')
     else:
-        specs_ts.append(f'    case MeterModbusTCPTableID.{group.camel}:\n'
+        specs_ts.append(f'    case MeterModbusTCPTableID.{table_id.camel}:\n'
                         f'        return MeterLocation.{value[0][2]};')
 
 specs_ts[-1] += '\r'
@@ -436,7 +566,7 @@ ts  = '// WARNING: This file is generated.\n\n'
 ts += 'import { __ } from "../../../ts/translation";\n'
 ts += 'import { MeterModbusTCPTableID } from "./meter_modbus_tcp_table_id.enum";\n'
 ts += 'import { MeterLocation } from "../../meters/generated/meter_location.enum";\n'
-ts += '\n'.join([f'import {{ {group.camel}VirtualMeter }} from "./{group.under}_virtual_meter.enum";' for group, value in virtual_meters.items() if len(value) > 1 or value[0][0] != None]) + '\n\n'
+ts += '\n'.join([f'import {{ {table_id.camel}VirtualMeter }} from "./{table_id.under}_virtual_meter.enum";' for table_id, value in virtual_meters.items() if len(value) > 1 or value[0][0] != None]) + '\n\n'
 ts += 'export const enum DefaultDeviceAddress {\n'
 ts += '\n'.join([f'    {util.FlavoredName(name).get().camel} = {value},' for name, value in default_device_addresses]) + '\n'
 ts += '}\n\n'
@@ -486,18 +616,14 @@ util.write_generated_file('../../../web/src/modules/meters_modbus_tcp/generated/
 
 h  = '// WARNING: This file is generated.\n\n'
 h += '#pragma once\n\n'
-h += '\n'.join([f'#include "{group.under}_virtual_meter.enum.h"' for group, value in virtual_meters.items() if len(value) > 1 or value[0][0] != None]) + '\n'
-
-util.write_generated_file('generated/meter_modbus_tcp_virtual_meter_enums.h', h)
-
-h  = '// WARNING: This file is generated.\n\n'
-h += '#pragma once\n\n'
 h += '#include "config.h"\n'
 h += '#include "../meter_modbus_tcp.h"\n'
 h += '#include "meter_modbus_tcp_table_id.enum.h"\n\n'
-h += '#define VALUE_INDEX_META  0xFFFFFFFEu\n'
-h += '#define VALUE_INDEX_DEBUG 0xFFFFFFFDu\n\n'
-h += '#define START_ADDRESS_VIRTUAL 0xFFFFFFFEu\n\n'
+h += '#define VALUE_INDEX_META       0xFFFFFFFEu\n'
+h += '#define VALUE_INDEX_DEBUG      0xFFFFFFFDu\n'
+h += '#define VALUE_INDEX_GAP_FILLER 0xFFFFFFFCu\n'
+h += '#define VALUE_INDEX_CUT_OFF    VALUE_INDEX_GAP_FILLER\n\n'
+h += f'#define START_ADDRESS_VIRTUAL_BASE {START_ADDRESS_VIRTUAL_BASE}\n\n'
 h += 'void get_meter_modbus_tcp_table_prototypes(std::vector<ConfUnionPrototype<MeterModbusTCPTableID>> *table_prototypes);\n\n'
 h += '\n\n'.join(specs_h).replace('\r\n', '') + '\n'
 
@@ -519,6 +645,19 @@ cpp += '\n\n'.join(specs_cpp).replace('\r\n', '') + '\n'
 
 util.write_generated_file('generated/meter_modbus_tcp_specs.cpp', cpp)
 
+virtual_meter_enum_h  = '// WARNING: This file is generated.\n\n'
+virtual_meter_enum_h += '#pragma once\n\n'
+virtual_meter_enum_h += '\n'.join([f'#include "{table_id.under}_virtual_meter.enum.h"' for table_id, value in virtual_meters.items() if len(value) > 1 or value[0][0] != None]) + '\n'
+
+util.write_generated_file('generated/meter_modbus_tcp_virtual_meter_enums.h', virtual_meter_enum_h)
+
+virtual_meter_union_inc  = '// WARNING: This file is generated.\n\n'
+virtual_meter_union_inc += 'union {\n'
+virtual_meter_union_inc += '\n'.join([f'    {table_id.camel}VirtualMeter {table_id.under};' for table_id, value in virtual_meters.items() if len(value) > 1 or value[0][0] != None]) + '\n'
+virtual_meter_union_inc += '} virtual_meter;'
+
+util.write_generated_file('generated/meter_modbus_tcp_virtual_meter_union.inc', virtual_meter_union_inc)
+
 is_inc = '// WARNING: This file is generated.\n\n'
 
 is_cpp  = '// WARNING: This file is generated.\n\n'
@@ -531,18 +670,18 @@ for table_id in table_ids:
               f'    return table_id == MeterModbusTCPTableID::{table_id.camel};\n' \
                '}\n'
 
-for group, value in virtual_meters.items():
+for table_id, value in virtual_meters.items():
     if len(value) == 1 and value[0][0] == None:
         continue
 
-    for member_spec_name_fixed_location in value:
-        member, _, _ = member_spec_name_fixed_location
+    for virtual_meter_spec_name_fixed_location in value:
+        virtual_meter, _, _ = virtual_meter_spec_name_fixed_location
 
-        is_inc += f'bool is_{group.under}_{member.under}_meter() const;\n'
-        is_cpp += f'\nbool MeterModbusTCP::is_{group.under}_{member.under}_meter() const\n' \
+        is_inc += f'bool is_{table_id.under}_{virtual_meter.under}_meter() const;\n'
+        is_cpp += f'\nbool MeterModbusTCP::is_{table_id.under}_{virtual_meter.under}_meter() const\n' \
                    '{\n' \
-                  f'    return table_id == MeterModbusTCPTableID::{group.camel}\n' \
-                  f'        && {group.under}.virtual_meter == {group.camel}VirtualMeter::{member.camel};\n' \
+                  f'    return table_id == MeterModbusTCPTableID::{table_id.camel}\n' \
+                  f'        && virtual_meter.{table_id.under} == {table_id.camel}VirtualMeter::{virtual_meter.camel};\n' \
                    '}\n'
 
 util.write_generated_file('generated/meter_modbus_tcp_is.inc', is_inc)
@@ -562,51 +701,45 @@ for spec_name, values in calculations.items():
 
     calculate_structs_inc += f'}} {spec_name.under};\n'
 
-    calculate_values_inc += f'else if (is_{spec_name.under}_meter()) {{'
+    calculate_values_inc += f'else if (table == &{spec_name.under}_table) {{'
 
-    for value in values:
+    for v, value in enumerate(values):
         calculate_values_inc += f'\n    // {value[0]["name"]}\n'
 
         for i, input_ in enumerate(value[1]):
-            calculate_values_inc += f'    {"else " if i != 0 else ""}if (register_start_address == {spec_name.camel}Address::{input_["_address_name"].replace(" ", "")}) {{\n'
+            calculate_values_inc += f'    {"" if v == 0 and i == 0 else "else "}if (spec->start_address == {spec_name.camel}Address::{input_["_address_name"].replace(" ", "")}) {{\n'
             calculate_values_inc += f'        {spec_name.under}.{input_["_address_name"].lower().replace(" ", "_")} = value;\n'
+            calculate_values_inc +=  '    }\n'
 
-            if i == len(value[1]) - 1:
-                if value[0]['value_id'] == 'VoltagePVAvg':
-                    calculate_values_inc += '\n        float voltage_sum = 0.0f;\n'
-                    calculate_values_inc += '        float voltage_count = 0.0f;\n'
+        calculate_values_inc += f'    else if (spec->start_address == {spec_name.camel}Address::{value[0]["_address_name"].replace(" ", "")}) {{\n'
 
-                    for input__ in value[1]:
-                        calculate_values_inc += f'\n        if (!is_exactly_zero({spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")})) {{\n'
-                        calculate_values_inc += f'            voltage_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
-                        calculate_values_inc +=  '            ++voltage_count;\n'
-                        calculate_values_inc +=  '        }\n'
+        if value[0]['value_id'] == 'VoltagePVAvg':
+            calculate_values_inc += '        float voltage_sum = 0.0f;\n'
+            calculate_values_inc += '        float voltage_count = 0.0f;\n'
 
-                    calculate_values_inc += '\n        float voltage_avg = voltage_sum / voltage_count;\n\n'
+            for input__ in value[1]:
+                calculate_values_inc += f'\n        if (!is_exactly_zero({spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")})) {{\n'
+                calculate_values_inc += f'            voltage_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
+                calculate_values_inc +=  '            ++voltage_count;\n'
+                calculate_values_inc +=  '        }\n'
 
-                    read_index_offset = value[0]['_index'] - input__['_index']
+            calculate_values_inc += '\n        value = voltage_sum / voltage_count;\n'
+        elif value[0]['value_id'] == 'CurrentPVSumExport':
+            calculate_values_inc += '        float current_sum = 0.0f;\n\n'
 
-                    calculate_values_inc += f'        meters.update_value(slot, table->index[read_index + {read_index_offset}], voltage_avg);\n'
-                elif value[0]['value_id'] == 'CurrentPVSumExport':
-                    calculate_values_inc += '\n        float current_sum = 0.0f;\n\n'
+            for input__ in value[1]:
+                calculate_values_inc += f'        current_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
 
-                    for input__ in value[1]:
-                        calculate_values_inc += f'        current_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
+            calculate_values_inc += '\n        value = current_sum;\n'
+        elif value[0]['value_id'] == 'PowerPVSumExport':
+            calculate_values_inc += '        float power_sum = 0.0f;\n\n'
 
-                    read_index_offset = value[0]['_index'] - input__['_index']
+            for input__ in value[1]:
+                calculate_values_inc += f'        power_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
 
-                    calculate_values_inc += f'\n        meters.update_value(slot, table->index[read_index + {read_index_offset}], current_sum);\n'
-                elif value[0]['value_id'] == 'PowerPVSumExport':
-                    calculate_values_inc += '\n        float power_sum = 0.0f;\n\n'
+            calculate_values_inc += '\n        value = power_sum;\n'
 
-                    for input__ in value[1]:
-                        calculate_values_inc += f'        power_sum += {spec_name.under}.{input__["_address_name"].lower().replace(" ", "_")};\n'
-
-                    read_index_offset = value[0]['_index'] - input__['_index']
-
-                    calculate_values_inc += f'\n        meters.update_value(slot, table->index[read_index + {read_index_offset}], power_sum);\n'
-
-            calculate_values_inc += '    }\n'
+        calculate_values_inc += '    }\n'
 
     calculate_values_inc += '}\n'
 
@@ -626,4 +759,7 @@ for lang in translation_tables:
         '{{{tables}}}': ',\n            '.join(translation_tables[lang]),
     })
 
-util.write_generated_file('generated/meter_modbus_tcp_table_lookup_cases.inc', '\n'.join(table_lookup_cases))
+table_lookup_cases_inc  = '// WARNING: This file is generated.\n\n'
+table_lookup_cases_inc +='\n'.join(table_lookup_cases)
+
+util.write_generated_file('generated/meter_modbus_tcp_table_lookup_cases.inc', table_lookup_cases_inc)

@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { h } from "preact";
+import * as options from "../../options";
 import { __ } from "../../ts/translation";
 let x = {
     "remote_access": {
@@ -45,7 +46,16 @@ let x = {
             "auth_token": "Autorisierungstoken",
             "auth_token_help": /*FFN*/(host: string, port: number) => <>Autorisierungstoken des Accounts, der hinzugefügt werden soll, hier einfügen. Das Token kann unter <a href={`https://${host}${port === 443 ? '' : ':' + port}/tokens`} target="_blank">{host}{port === 443 ? '' : ':' + port}</a> erstellt werden.</> /*NF*/,
             "auth_method": "Autorisierungsmethode",
+            "service_token_register": `${options.MANUFACTURER}-Support-Zugriff aktivieren`,
+            "service_token_register_desc": /*FFN*/(host: string) => <>Erlaubt dem {options.MANUFACTURER}-Support auf dieses Gerät zuzugreifen. Der Zugriff erlischt nach spätestens 24h automatisch, sofern er nicht verlängert wird.</> /*NF*/,
+            "service_token_register_active_desc": /*FFN*/(host: string, expiry_date: string) => <>Der {options.MANUFACTURER} Service-Account darf bis {expiry_date} auf dieses Gerät zugreifen.</> /*NF*/,
+            "service_token_extend": "Support-Zugriff um 24 h verlängern",
+            "service_token_register_failed": "Aktivierung des Support-Zugriffs fehlgeschlagen:",
+            "service_token_register_in_progress": "Fordere Support-Zugriffs-Token vom Relay an",
+            "service_token_badge": "Support-Zugriff",
             "ping": "Ping",
+            "ping_use_mtu": "Konfigurierte MTU verwenden",
+            "ping_use_mtu_hint": "Die Konfiguration muss gespeichert werden, damit Änderungen der MTU wirksam werden.",
             "start_ping": "Ping starten",
             "stop_ping": "Ping stoppen",
             "start_ping_failed": "Ping starten fehlgeschlagen",
@@ -58,7 +68,58 @@ let x = {
         },
         "script": {
             "save_failed": "Speichern der Fernzugriffs-Einstellungen fehlgeschlagen.",
-            "http_client_error_10": <>Relay-Server kann nicht erreicht werden. Verfügt {__("the_device")} über eine Internetverbindung? Ist der Relay-Server korrekt konfiguriert?</>
+            "http_client_error_10": <>Relay-Server kann nicht erreicht werden. Verfügt {__("the_device")} über eine Internetverbindung? Ist der Relay-Server korrekt konfiguriert?</>,
+            "ping_already_started": "Ping läuft bereits",
+            "error": {
+                "empty_body": "Anfragekörper ist leer",
+                "body_too_large": "Anfragekörper ist zu groß",
+                "low_memory": "Kein Speicher mehr verfügbar",
+                "read_request_body": "Anfragekörper konnte nicht gelesen werden",
+                "deserialize_request_body": /*SFN*/(detail: string) => `Anfragekörper konnte nicht deserialisiert werden: ${detail}`/*NF*/,
+                "decode_base64": "Base64 konnte nicht dekodiert werden",
+                "signed_string_too_short": "Signierte Zeichenkette ist zu kurz",
+                "init_crypto": "Kryptographie konnte nicht initialisiert werden",
+                "signature_verify_failed": "Signaturprüfung fehlgeschlagen",
+                "decode_token_base58": "Token-Base58 konnte nicht dekodiert werden",
+                "auth_token_too_short": "Autorisierungstoken ist zu kurz",
+                "base64_encode_token": "Autorisierungstoken konnte nicht base64-kodiert werden",
+                "register_not_enabled": "Aufruf von register ohne aktiviertes enable wird nicht mehr unterstützt",
+                "decrypt_secret": "Geheimnis konnte nicht entschlüsselt werden",
+                "derive_public_key": "Public-Key konnte nicht abgeleitet werden",
+                "no_key_provided": "Kein Schlüssel angegeben",
+                "no_public_key_provided": "Kein öffentlicher Schlüssel angegeben",
+                "user_exists_or_empty": "Account existiert bereits oder ist leer",
+                "no_login_key_or_token": "Kein Login-Key oder Autorisierungstoken angegeben",
+                "user_does_not_exist": "Account existiert nicht",
+                "failed_to_start_ping": /*SFN*/(detail: string) => `Ping konnte nicht gestartet werden: ${detail}`/*NF*/,
+                "generate_wg_key": "WireGuard-Schlüssel konnte nicht erzeugt werden",
+                "encrypt_wg_keys": "WireGuard-Schlüssel konnten nicht verschlüsselt werden",
+                "encrypt_psk": "PSK konnte nicht verschlüsselt werden",
+                "encrypt_web_private": "Privater Web-Schlüssel konnte nicht verschlüsselt werden",
+                "encrypt_note": "Notiz konnte nicht verschlüsselt werden",
+                "encrypt_charger_name": "Charger-Name konnte nicht verschlüsselt werden",
+                "empty_service_token": "Leere service_token-Antwort",
+                "decode_service_token_b64": "service_token-Base64 konnte nicht dekodiert werden",
+                "signed_service_token_short": "Signiertes service_token ist zu kurz",
+                "service_token_signature_failed": "Signaturprüfung des service_token fehlgeschlagen",
+                "decode_service_token_b58": "service_token-Base58 konnte nicht dekodiert werden",
+                "invalid_login_salt_array": "Ungültiges login-salt-Array",
+                "encode_login_salt": "Fehler beim Kodieren des login-salt",
+                "decode_login_salt": "Fehler beim Dekodieren des login-salt",
+                "deserialize_login_salt": "Fehler beim Deserialisieren des login-salt",
+                "deserialize_secret": /*SFN*/(detail: string) => `Fehler beim Deserialisieren des Secret: ${detail}`/*NF*/,
+                "invalid_secret_array": "Ungültiges Secret-Array",
+                "invalid_secret_nonce_array": "Ungültiges Secret-Nonce-Array",
+                "invalid_secret_salt_array": "Ungültiges Secret-Salt-Array",
+                "encode_secret_salt": "Fehler beim Kodieren des secret-salt",
+                "deserialize_registration": /*SFN*/(detail: string) => `Fehler beim Deserialisieren der Registrierungsantwort: ${detail}`/*NF*/,
+                "missing_registration_fields": "Fehlende Felder in der Registrierungsantwort",
+                "deserialize_add_user": /*SFN*/(detail: string) => `Fehler beim Deserialisieren der Antwort beim Hinzufügen eines Accounts: ${detail}`/*NF*/,
+                "user_id_missing": "User-ID fehlt in der Antwort",
+                "received_status_code": /*SFN*/(code: number) => `Status-Code ${code} empfangen`/*NF*/,
+                "http_client_error": /*SFN*/(detail: string) => `HTTP-Client-Fehler: ${detail}`/*NF*/,
+                "request_aborted": "Anfrage wurde abgebrochen"
+            }
         }
     }
 }

@@ -14,11 +14,6 @@ table_prototypes = [
     ('Sungrow String Inverter', ['device_address', 'virtual_meter']),
 ]
 
-table_lookup_extras = [
-    ('Sungrow Hybrid Inverter', 'sungrow_hybrid_inverter.output_type = -1;'),
-    ('Sungrow String Inverter', 'sungrow_string_inverter.output_type = -1;'),
-]
-
 default_device_addresses = [
     ('Sungrow Hybrid Inverter', 1),
     ('Sungrow String Inverter', 1),
@@ -53,6 +48,20 @@ inverter_values = [
         'variants': ['String'],
     },
     {
+        'name': 'Reserved',  # this register is marked as reserved in the documentation, but testing showed that it can be read without error
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 5006,
+        'value_type': 'U32LE',
+        'variants': ['Hybrid'],
+    },
+    {
+        'name': 'Total running time [h]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 5006,
+        'value_type': 'U32LE',
+        'variants': ['String'],
+    },
+    {
         'name': 'Inside Temperature [0.1 °C]',
         'value_id': 'TemperatureCabinet',
         'start_number': 5008,
@@ -67,30 +76,6 @@ inverter_values = [
         'variants': ['String'],
     },
     {
-        'name': 'Phase A Current [0.1 A]',  # FIXME: not available for all device types
-        'value_id': 'CurrentL1Export',
-        'start_number': 5022,
-        'value_type': 'U16',
-        'scale_factor': 0.1,
-        'variants': ['String'],
-    },
-    {
-        'name': 'Phase B Current [0.1 A]',  # FIXME: not available for all device types
-        'value_id': 'CurrentL2Export',
-        'start_number': 5023,
-        'value_type': 'U16',
-        'scale_factor': 0.1,
-        'variants': ['String'],
-    },
-    {
-        'name': 'Phase C Current [0.1 A]',  # FIXME: not available for all device types
-        'value_id': 'CurrentL3Export',
-        'start_number': 5024,
-        'value_type': 'U16',
-        'scale_factor': 0.1,
-        'variants': ['String'],
-    },
-    {
         'name': 'Total Active Power [W]',
         'value_id': 'PowerActiveLSumExport',
         'start_number': 5031,
@@ -100,8 +85,11 @@ inverter_values = [
     {
         'name': 'Total Active Power Signed [W]',
         'value_id': 'PowerActiveLSumImExDiff',
-        'start_number': 'START_NUMBER_VIRTUAL',
+        'start_number': 5031,
+        'value_type': 'U32LE',
+        'scale_factor': -1.0,
         'variants': ['String'],
+        'duplicate': True,
     },
     {
         'name': 'Reactive Power [var]',
@@ -181,6 +169,25 @@ inverter_phase_voltage_values = [
     },
 ]
 
+string_inverter_phase_voltage_gap_filler_values = [
+    {
+        'name': 'B-N Voltage [0.1 V]',  # FIXME: not available for all string device types
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 5020,
+        'value_type': 'U16',
+        'scale_factor': 0.1,
+        'variants': ['String'],
+    },
+    {
+        'name': 'C-N Voltage [0.1 V]',  # FIXME: not available for all string device types
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 5021,
+        'value_type': 'U16',
+        'scale_factor': 0.1,
+        'variants': ['String'],
+    },
+]
+
 inverter_line_voltage_values = [
     {
         'name': 'A-B Voltage [0.1 V]',  # FIXME: not available for all string device types
@@ -232,11 +239,59 @@ hybrid_inverter_phase_current_values = [
     },
 ]
 
+hybrid_inverter_phase_current_gap_filler_values = [
+    {
+        'name': 'Phase B Current [0.1 A]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 13032,
+        'value_type': 'S16',
+        'scale_factor': -0.1,  # FIXME: is the current always positive?
+        'variants': ['Hybrid'],
+    },
+    {
+        'name': 'Phase C Current [0.1 A]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_number': 13033,
+        'value_type': 'S16',
+        'scale_factor': -0.1,  # FIXME: is the current always positive?
+        'variants': ['Hybrid'],
+    },
+]
+
+string_inverter_phase_current_values = [
+    {
+        'name': 'Phase A Current [0.1 A]',  # FIXME: not available for all device types
+        'value_id': 'CurrentL1Export',
+        'start_number': 5022,
+        'value_type': 'U16',
+        'scale_factor': 0.1,
+        'variants': ['String'],
+    },
+    {
+        'name': 'Phase B Current [0.1 A]',  # FIXME: not available for all device types
+        'value_id': 'CurrentL2Export',
+        'start_number': 5023,
+        'value_type': 'U16',
+        'scale_factor': 0.1,
+        'variants': ['String'],
+    },
+    {
+        'name': 'Phase C Current [0.1 A]',  # FIXME: not available for all device types
+        'value_id': 'CurrentL3Export',
+        'start_number': 5024,
+        'value_type': 'U16',
+        'scale_factor': 0.1,
+        'variants': ['String'],
+    },
+]
+
 specs = [
     {
-        'name': 'Sungrow {variant} Inverter Output Type',
         'variants': ['Hybrid', 'String'],
-        'virtual_meter': ('Sungrow {variant} Inverter', 'Inverter'),
+        'name': 'Sungrow {variant} Inverter Output Type',
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
         'values': [
@@ -249,30 +304,52 @@ specs = [
         ],
     },
     {
+        'variants': ['Hybrid', 'String'],
         'name': 'Sungrow {variant} Inverter 1P2L',  # output type 1
-        'variants': ['Hybrid', 'String'],
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
-        'values': inverter_values + inverter_phase_voltage_values[:1] + hybrid_inverter_phase_current_values[:1],
+        'values': list(sorted(inverter_values +
+                              inverter_phase_voltage_values[:1] +
+                              string_inverter_phase_voltage_gap_filler_values +
+                              hybrid_inverter_phase_current_values[:1] +
+                              hybrid_inverter_phase_current_gap_filler_values +
+                              string_inverter_phase_current_values[:1],
+                              key=lambda x: x['start_number'])),
     },
     {
+        'variants': ['Hybrid', 'String'],
         'name': 'Sungrow {variant} Inverter 3P4L',  # output type 2
-        'variants': ['Hybrid', 'String'],
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
-        'values': inverter_values + inverter_phase_voltage_values + hybrid_inverter_phase_current_values,
+        'values': list(sorted(inverter_values +
+                              inverter_phase_voltage_values +
+                              hybrid_inverter_phase_current_values +
+                              string_inverter_phase_current_values,
+                              key=lambda x: x['start_number'])),
     },
     {
+        'variants': ['Hybrid', 'String'],
         'name': 'Sungrow {variant} Inverter 3P3L',  # output type 3
-        'variants': ['Hybrid', 'String'],
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Inverter',
         'register_type': 'InputRegister',
-        'values': inverter_values + inverter_line_voltage_values + hybrid_inverter_phase_current_values,
+        'values': list(sorted(inverter_values +
+                              inverter_line_voltage_values +
+                              hybrid_inverter_phase_current_values +
+                              string_inverter_phase_current_values,
+                              key=lambda x: x['start_number'])),
     },
     {
-        'name': 'Sungrow {variant} Inverter Grid',
         'variants': ['Hybrid', 'String'],
-        'virtual_meter': ('Sungrow {variant} Inverter', 'Grid'),
+        'name': 'Sungrow {variant} Inverter Grid',
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'InputRegister',
         'values': [
@@ -320,9 +397,32 @@ specs = [
                 'variants': ['String'],
             },
             {
+                'name': 'Load Power [W]',  # FIXME: not available for all device types
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_number': 5091,
+                'value_type': 'S32LE',
+                'variants': ['String'],
+            },
+            {
+                'name': 'Daily Export Energy [0.1 kWh]',  # FIXME: not available for all device types
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_number': 5093,
+                'value_type': 'U32LE',
+                'scale_factor': 0.1,
+                'variants': ['String'],
+            },
+            {
                 'name': 'Total Export Energy [0.1 kWh]',  # FIXME: not available for all device types
                 'value_id': 'EnergyActiveLSumExport',
                 'start_number': 5095,
+                'value_type': 'U32LE',
+                'scale_factor': 0.1,
+                'variants': ['String'],
+            },
+            {
+                'name': 'Daily Import Energy [0.1 kWh]',  # FIXME: not available for all device types
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_number': 5097,
                 'value_type': 'U32LE',
                 'scale_factor': 0.1,
                 'variants': ['String'],
@@ -363,7 +463,9 @@ specs = [
     },
     {
         'name': 'Sungrow Hybrid Inverter Battery',
-        'virtual_meter': ('Sungrow Hybrid Inverter', 'Battery'),
+        'table_id': 'Sungrow Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
@@ -410,7 +512,7 @@ specs = [
             },
             {
                 'name': 'Battery State Of Health [0.1 %]',
-                'value_id': 'VALUE_ID_DEBUG',
+                'value_id': 'VALUE_ID_GAP_FILLER',
                 'start_number': 13024,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
@@ -420,6 +522,13 @@ specs = [
                 'value_id': 'Temperature',
                 'start_number': 13025,
                 'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Daily Battery Discharge Energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_number': 13026,
+                'value_type': 'U16',
                 'scale_factor': 0.1,
             },
             {
@@ -437,6 +546,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Charge Energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_number': 13040,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Total Charge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCCharge',
                 'start_number': 13041,
@@ -446,9 +562,11 @@ specs = [
         ],
     },
     {
-        'name': 'Sungrow {variant} Inverter Load',
         'variants': ['Hybrid', 'String'],
-        'virtual_meter': ('Sungrow {variant} Inverter', 'Load'),
+        'name': 'Sungrow {variant} Inverter Load',
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'InputRegister',
         'values': [
@@ -469,9 +587,11 @@ specs = [
         ],
     },
     {
-        'name': 'Sungrow {variant} Inverter PV',
         'variants': ['Hybrid', 'String'],
-        'virtual_meter': ('Sungrow {variant} Inverter', 'PV'),
+        'name': 'Sungrow {variant} Inverter PV',
+        'table_id': 'Sungrow {variant} Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'InputRegister',
         'values': [
@@ -511,6 +631,20 @@ specs = [
             #        individually to be able to detect the error condition. another way of
             #        handling this would be to read the device type register 5000 and keep a
             #        database of how many MPPT certain device types support
+            {
+                'name': 'MPPT3 Voltage [0.1 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 5015,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'MPPT3 Current [0.1 A]',
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 5016,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
             {
                 'name': 'Average MPPT Voltage [V]',
                 'value_id': 'VoltagePVAvg',

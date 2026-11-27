@@ -1735,8 +1735,17 @@ static void stage_5(StageContext &sc) {
         auto old_factors = get_phase_factors(1, state->phase_rotation);
         // TODO use already allocated current here
         new_cost -= already_allocated;
-        // TODO should we subtract the 1p enable cost here?
-        new_enable_cost -= already_allocated;
+
+        // can_activate multiplies wnd_min with the enable factor
+        // (basically to make sure all already active chargers
+        // can be raised to the enable current
+        // before phase-switching (or enabling) this charger)
+        //
+        // However this charger is already part of the minimum window,
+        // so we have to subtract the 1p enable cost here,
+        // so that it's fine that can_activate re-applys it.
+        new_enable_cost -= sc.cfg->enable_current_factor * already_allocated;
+
 
         // If this charger's mode is at least Min, it has a guaranteed PV current > 0.
         // If this current is sufficient to enable the charger, we don't have to check
@@ -2338,7 +2347,11 @@ int allocate_current(
             // It is not an error if the charger reports != 0 phases but 0 are allocated,
             // because the charger reports the number of phases that would be active if
             // it was charging. Check is_charging instead.
-            if ((charger_alloc.allocated_current < charger.allowed_current
+            // Don't compare allocations at all when charger is not reachable.
+            // If we've shut down this charger above (charger.off = true),
+            // it is expected that the allocation read back from it is more than 0.
+            if (last_update_age < CHARGER_UNREACHABLE_TIMEOUT
+               && (charger_alloc.allocated_current < charger.allowed_current
                 || (charger_alloc.allocated_phases != 0 && charger_alloc.allocated_phases < charger.phases)
                 || (charger_alloc.allocated_phases == 0 && charger.is_charging))
                && sc.elapsed(charger_alloc.last_sent_config + CHARGER_UNREACHABLE_TIMEOUT)) {

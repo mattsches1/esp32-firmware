@@ -31,7 +31,7 @@ Carlo Gavazzi ET300
 Carlo Gavazzi EM510
 Carlo Gavazzi EM530
 Carlo Gavazzi EM540
-Solaredge Inverter
+Solaredge Hybrid Inverter
 Eastron SDM630 TCP
 Tinkerforge WARP Charger
 SAX Power Home Basic Mode
@@ -48,7 +48,7 @@ SMA Hybrid Inverter
 VARTA Element
 VARTA Flex
 Chisage ESS Hybrid Inverter
-Janitza
+Janitza UMG
 Huawei Smart Logger 3000
 Solis Hybrid Inverter
 Growatt Hybrid Inverter
@@ -57,3 +57,6 @@ Fronius Verto Plus
 QCells Hybrid Inverter
 QCells String Inverter
 Chint Power Hybrid Inverter
+Ecoflow Powerocean
+Phoenix Contact EMpro
+Ecoflow Stream 5000

@@ -9,10 +9,6 @@ table_prototypes = [
     ('Deye Hybrid Inverter', ['device_address', 'virtual_meter']),
 ]
 
-table_lookup_extras = [
-    ('Deye Hybrid Inverter', 'deye_hybrid_inverter.device_type = -1;'),
-]
-
 default_device_addresses = [
     ('Deye Hybrid Inverter', 1),
 ]
@@ -20,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Deye Hybrid Inverter',
-        'virtual_meter': ('Deye Hybrid Inverter', 'Inverter'),
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
@@ -41,13 +39,6 @@ specs = [
                 'name': 'Total Reactive Power Generation [0.1 kWh]',
                 'value_id': 'EnergyReactiveLSumIndCapSum',  # FIXME: sum vs diff?
                 'start_address': 506,
-                'value_type': 'U32LE',
-                'scale_factor': 0.1,
-            },
-            {
-                'name': 'Total PV Power [0.1 kWh]',
-                'value_id': 'EnergyDCExport',
-                'start_address': 534,
                 'value_type': 'U32LE',
                 'scale_factor': 0.1,
             },
@@ -155,7 +146,9 @@ specs = [
     },
     {
         'name': 'Deye Hybrid Inverter Grid',
-        'virtual_meter': ('Deye Hybrid Inverter', 'Grid'),
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -259,21 +252,21 @@ specs = [
             },
             {
                 'name': 'Grid Side Internal Current A [0.01 A]',
-                'value_id': 'VALUE_ID_DEBUG',
+                'value_id': 'VALUE_ID_GAP_FILLER',
                 'start_address': 610,
                 'value_type': 'S16',
                 'scale_factor': 0.01,  # FIXME: sign?
             },
             {
                 'name': 'Grid Side Internal Current B [0.01 A]',
-                'value_id': 'VALUE_ID_DEBUG',
+                'value_id': 'VALUE_ID_GAP_FILLER',
                 'start_address': 611,
                 'value_type': 'S16',
                 'scale_factor': 0.01,  # FIXME: sign?
             },
             {
                 'name': 'Grid Side Internal Current C [0.01 A]',
-                'value_id': 'VALUE_ID_DEBUG',
+                'value_id': 'VALUE_ID_GAP_FILLER',
                 'start_address': 612,
                 'value_type': 'S16',
                 'scale_factor': 0.01,  # FIXME: sign?
@@ -335,7 +328,7 @@ specs = [
                 'scale_factor': 1.0,  # FIXME: sign?
             },
             {
-                'name': 'Grid Side Power Factor',
+                'name': 'Grid Side Power Factor [0.001]',
                 'value_id': 'PowerFactorLSum',
                 'start_address': 621,
                 'value_type': 'U16',
@@ -373,7 +366,9 @@ specs = [
     },
     {
         'name': 'Deye Hybrid Inverter Battery Device Type',
-        'virtual_meter': ('Deye Hybrid Inverter', 'Battery'),
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -386,8 +381,10 @@ specs = [
         ],
     },
     {
-        'name': 'Deye Hybrid Inverter {variant} Battery',
         'variants': ['Low Voltage', 'High Voltage'],
+        'name': 'Deye Hybrid Inverter Battery {variant}',
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -436,6 +433,12 @@ specs = [
                 'value_type': 'U16',
             },
             {
+                'name': 'Undefined',  # this register is marked as undefined in the documentation, but testing showed that it can be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 589,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Battery Power [W]',
                 'value_id': 'PowerDCChaDisDiff',
                 'start_address': 590,
@@ -462,7 +465,9 @@ specs = [
     },
     {
         'name': 'Deye Hybrid Inverter Load',
-        'virtual_meter': ('Deye Hybrid Inverter', 'Load'),
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -493,6 +498,27 @@ specs = [
                 'start_address': 646,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
+            },
+            {
+                'name': 'Load Phase Current A No Use [0.01 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 647,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'Load Phase Current B No Use [0.01 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 648,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'Load Phase Current C No Use [0.01 V]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 649,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
             },
             {
                 'name': 'Load Phase Power A [W]',
@@ -540,7 +566,9 @@ specs = [
     },
     {
         'name': 'Deye Hybrid Inverter PV Device Type',
-        'virtual_meter': ('Deye Hybrid Inverter', 'PV'),
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -553,8 +581,10 @@ specs = [
         ],
     },
     {
-        'name': 'Deye Hybrid Inverter {variant} PV',
         'variants': ['Low Voltage', 'High Voltage'],
+        'name': 'Deye Hybrid Inverter PV {variant}',
+        'table_id': 'Deye Hybrid Inverter',
+        'selection': 'secondary',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -684,17 +714,17 @@ specs = [
             {
                 'name': 'PV Total Power [W]',
                 'value_id': 'PowerPVSumExport',
-                'start_address': 'START_ADDRESS_VIRTUAL',
+                'calculate': True,
             },
             {
                 'name': 'PV Average Voltage [V]',
                 'value_id': 'VoltagePVAvg',
-                'start_address': 'START_ADDRESS_VIRTUAL',
+                'calculate': True,
             },
             {
                 'name': 'PV Total Current [A]',
                 'value_id': 'CurrentPVSumExport',
-                'start_address': 'START_ADDRESS_VIRTUAL',
+                'calculate': True,
             },
         ],
     },

@@ -1,5 +1,5 @@
 /* esp32-firmware
- * Copyright (C) 2024 Frederic Henrichs <frederic@tinkerforge.com>
+ * Copyright (C) 2026 Frederic Henrichs <frederic@tinkerforge.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -35,36 +35,156 @@
 #include <mbedtls/base64.h>
 #include <sodium.h>
 #include <ctype.h>
+#include <algorithm>
+#include <vector>
 
 #include "event_log_prefix.h"
 #include "build.h"
-#include "esp_tls.h"
-#include "esp_tls_errors.h"
 #include "language.h"
 #include "tools.h"
 #include "tools/dns.h"
 #include "tools/net.h"
+#include "modules/firmware_update/generated/signature_verify.h"
 
 #include "options.h"
 #include "gcc_warnings.h"
 
+#include <mbedtls/error.h>
+
 extern "C" esp_err_t esp_crt_bundle_attach(void *conf);
 
-#define WG_KEY_LENGTH 44
-#define KEY_SIZE (3 * WG_KEY_LENGTH)
+static constexpr size_t WG_KEY_LENGTH = 44;
+static constexpr size_t WG_NULL_TERMINATED_KEY_LENGTH = 45;
+static constexpr size_t KEY_SIZE = 3 * WG_KEY_LENGTH;
 #define KEY_DIRECTORY "/remote-access-keys"
 // Maximum accepted HTTP request body size for endpoints in this module (5 KiB)
 #define MAX_HTTP_BODY_BYTES 5120
+#define MAX_SERVICE_TOKEN_REMOVAL_ATTEMPTS 10
+
+#ifdef DEBUG_FS_ENABLE
+// Kept outside KEY_DIRECTORY, whose contents are removed with the last user.
+#define SERVICE_TOKEN_PUBLIC_KEY_PATH "/remote-access-service-token-public-key"
+#endif
+
+// Authorization token layout as defined by
+// https://github.com/Tinkerforge/esp32-remote-access/blob/main/data_type_definitions.md
+//
+//   | Authorization | User uuid | User public key | User email | Checksum |
+//   |    32 Bytes   | 36 Bytes  |    32 Bytes     |  Variable  | 32 Bytes |
+//
+// The token is base58-encoded using the FLICKR alphabet.
+#define AUTH_TOKEN_AUTHORIZATION_LEN 32
+#define AUTH_TOKEN_USER_UUID_LEN     36
+#define AUTH_TOKEN_USER_PUBKEY_LEN    32
+#define AUTH_TOKEN_CHECKSUM_LEN       32
+// Fixed prefix before the variable-length email field.
+#define AUTH_TOKEN_FIXED_PREFIX_LEN   (AUTH_TOKEN_AUTHORIZATION_LEN + AUTH_TOKEN_USER_UUID_LEN + AUTH_TOKEN_USER_PUBKEY_LEN)
+// Minimum total token size (with empty email).
+#define AUTH_TOKEN_MIN_LEN            (AUTH_TOKEN_FIXED_PREFIX_LEN + AUTH_TOKEN_CHECKSUM_LEN)
+// FLICKR base58 alphabet (also used by Tinkerforge's tf_base58_* helpers).
+
+
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+static const char FLICKR_BASE58_ALPHABET[] = "123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ";
+#endif
+
+// HTTP error messages are sent to the frontend as translation keys under the
+// "remote_access.script.error." namespace. The frontend substitutes them using
+// its translation mechanism so the same code path produces a localized error.
+#define ERR_KEY(name) "remote_access.script.error." name
+
+static constexpr const char *ERR_EMPTY_BODY                = ERR_KEY("empty_body");
+static constexpr const char *ERR_BODY_TOO_LARGE            = ERR_KEY("body_too_large");
+static constexpr const char *ERR_LOW_MEMORY                = ERR_KEY("low_memory");
+static constexpr const char *ERR_READ_REQUEST_BODY         = ERR_KEY("read_request_body");
+static constexpr const char *ERR_DESERIALIZE_REQUEST_BODY  = ERR_KEY("deserialize_request_body");
+static constexpr const char *ERR_FAILED_TO_INIT_CRYPTO     = ERR_KEY("init_crypto");
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+static constexpr const char *ERR_DECODE_TOKEN_BASE58       = ERR_KEY("decode_token_base58");
+static constexpr const char *ERR_AUTH_TOKEN_TOO_SHORT      = ERR_KEY("auth_token_too_short");
+static constexpr const char *ERR_BASE64_ENCODE_TOKEN       = ERR_KEY("base64_encode_token");
+#endif
+static constexpr const char *ERR_REGISTER_NOT_ENABLED      = ERR_KEY("register_not_enabled");
+static constexpr const char *ERR_DECRYPT_SECRET            = ERR_KEY("decrypt_secret");
+static constexpr const char *ERR_DERIVE_PUBLIC_KEY         = ERR_KEY("derive_public_key");
+static constexpr const char *ERR_NO_KEY_PROVIDED           = ERR_KEY("no_key_provided");
+static constexpr const char *ERR_NO_PUBLIC_KEY_PROVIDED    = ERR_KEY("no_public_key_provided");
+static constexpr const char *ERR_USER_EXISTS_OR_EMPTY      = ERR_KEY("user_exists_or_empty");
+static constexpr const char *ERR_NO_LOGIN_KEY_OR_TOKEN     = ERR_KEY("no_login_key_or_token");
+static constexpr const char *ERR_USER_DOES_NOT_EXIST       = ERR_KEY("user_does_not_exist");
+static constexpr const char *ERR_FAILED_TO_START_PING      = ERR_KEY("failed_to_start_ping");
+static constexpr const char *ERR_GENERATE_WG_KEY           = ERR_KEY("generate_wg_key");
+static constexpr const char *ERR_ENCRYPT_WG_KEYS           = ERR_KEY("encrypt_wg_keys");
+static constexpr const char *ERR_ENCRYPT_PSK               = ERR_KEY("encrypt_psk");
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+static constexpr const char *ERR_EMPTY_SERVICE_TOKEN       = ERR_KEY("empty_service_token");
+static constexpr const char *ERR_DECODE_SERVICE_TOKEN_B64  = ERR_KEY("decode_service_token_b64");
+static constexpr const char *ERR_SIGNED_SERVICE_TOKEN_SHORT = ERR_KEY("signed_service_token_short");
+static constexpr const char *ERR_SERVICE_TOKEN_SIG_FAIL    = ERR_KEY("service_token_signature_failed");
+static constexpr const char *ERR_DECODE_SERVICE_TOKEN_B58  = ERR_KEY("decode_service_token_b58");
+#endif
+static constexpr const char *ERR_INVALID_LOGIN_SALT_ARRAY  = ERR_KEY("invalid_login_salt_array");
+static constexpr const char *ERR_ENCODE_LOGIN_SALT         = ERR_KEY("encode_login_salt");
+static constexpr const char *ERR_DECODE_LOGIN_SALT         = ERR_KEY("decode_login_salt");
+static constexpr const char *ERR_DESERIALIZE_LOGIN_SALT    = ERR_KEY("deserialize_login_salt");
+static constexpr const char *ERR_DESERIALIZE_SECRET        = ERR_KEY("deserialize_secret");
+static constexpr const char *ERR_RECEIVED_STATUS_CODE      = ERR_KEY("received_status_code");
+static constexpr const char *ERR_HTTP_CLIENT_ERROR         = ERR_KEY("http_client_error");
+static constexpr const char *ERR_REQUEST_ABORTED           = ERR_KEY("request_aborted");
+static constexpr const char *ERR_INVALID_SECRET_ARRAY      = ERR_KEY("invalid_secret_array");
+static constexpr const char *ERR_INVALID_SECRET_NONCE_ARRAY = ERR_KEY("invalid_secret_nonce_array");
+static constexpr const char *ERR_INVALID_SECRET_SALT_ARRAY = ERR_KEY("invalid_secret_salt_array");
+static constexpr const char *ERR_ENCODE_SECRET_SALT        = ERR_KEY("encode_secret_salt");
+static constexpr const char *ERR_DESERIALIZE_REGISTRATION  = ERR_KEY("deserialize_registration");
+static constexpr const char *ERR_MISSING_REGISTRATION_FIELDS = ERR_KEY("missing_registration_fields");
+static constexpr const char *ERR_DESERIALIZE_ADD_USER      = ERR_KEY("deserialize_add_user");
+static constexpr const char *ERR_USER_ID_MISSING           = ERR_KEY("user_id_missing");
+static constexpr const char *ERR_ENCRYPT_NOTE              = ERR_KEY("encrypt_note");
+static constexpr const char *ERR_ENCRYPT_CHARGER_NAME      = ERR_KEY("encrypt_charger_name");
+static constexpr const char *ERR_ENCRYPT_WEB_PRIVATE       = ERR_KEY("encrypt_web_private");
+static constexpr const char *ERR_PING_ALREADY_STARTED      = "remote_access.script.ping_already_started";
+
+#undef ERR_KEY
+
+struct WgKey {
+    CoolString priv = "";
+    CoolString psk = "";
+    CoolString pub = "";
+
+    ~WgKey() {
+        sodium_memzero(priv.begin(), priv.getCapacity());
+        sodium_memzero(psk.begin(), psk.getCapacity());
+        sodium_memzero(pub.begin(), pub.getCapacity());
+    }
+};
+
+static constexpr uint16_t DEFAULT_INNER_MTU = 1240;
+
+static constexpr char MULTICAST_ADDRESS[] = "ff02::1";
+
+bool RemoteAccess::management_socket_address(bool peer, uint16_t port, sockaddr_in6 &result) const
+{
+    ip6_addr_t address = {};
+    if (!RemoteAccessTunnel::get_address(RemoteAccessTunnel::MANAGEMENT_SLOT, peer, address)) {
+        return false;
+    }
+    result = {};
+    result.sin6_family = AF_INET6;
+    result.sin6_port = htons(port);
+    result.sin6_scope_id = ip6_addr_zone(&address);
+    memcpy(&result.sin6_addr, address.addr, sizeof(result.sin6_addr));
+    return true;
+}
 
 // Validate HTTP request body length and provide the length to callers.
 // Returns 0 on success, or an HTTP status code (400 for empty, 413 for too large).
 static inline uint16_t validate_http_body(WebServerRequest &request, size_t &out_len) {
     out_len = request.contentLength();
     if (out_len == 0) {
-        return 400; // Empty request body
+        return 400;
     }
     if (out_len > MAX_HTTP_BODY_BYTES) {
-        return 413; // Payload Too Large
+        return 413;
     }
     return 0;
 }
@@ -131,6 +251,100 @@ fail:
     return false;
 }
 
+static void log_mbedtls_error(int error, const char *msg)
+{
+    char error_buf[128];
+    mbedtls_strerror(error, error_buf, sizeof(error_buf));
+    logger.printfln("RemoteAccess: %s: -0x%04x (%s)", msg, static_cast<unsigned>(-error), error_buf);
+}
+
+// Generate a fresh WireGuard key set: a Curve25519 (X25519) private/public
+// keypair and a 32-byte pre-shared key. Each 32-byte raw key is base64-encoded
+// and written into the provided WgKey struct as wire-format strings
+static bool generate_wg_key(WgKey &key)
+{
+    if (sodium_init() < 0) {
+        logger.printfln("Failed to initialize libsodium");
+        return false;
+    }
+
+    uint8_t priv_raw[crypto_box_SECRETKEYBYTES];
+    uint8_t pub_raw[crypto_box_PUBLICKEYBYTES];
+    uint8_t psk_raw[crypto_box_SECRETKEYBYTES];
+    defer {
+        sodium_memzero(priv_raw, std::size(priv_raw));
+        sodium_memzero(pub_raw, std::size(pub_raw));
+        sodium_memzero(psk_raw, std::size(psk_raw));
+    };
+
+    if (auto rc = crypto_box_keypair(pub_raw, priv_raw); rc != 0)  {
+        logger.printfln("Failed to create crypto_box_keypair: %d", rc);
+        return false;
+    }
+
+    randombytes_buf(psk_raw, crypto_box_SECRETKEYBYTES);
+
+    // Make sure reserving causes heap allocations.
+    // We don't want to hold keys on the stack.
+    static_assert(decltype(key.priv)::MAX_SSO < WG_NULL_TERMINATED_KEY_LENGTH);
+    static_assert(decltype(key.pub)::MAX_SSO < WG_NULL_TERMINATED_KEY_LENGTH);
+    static_assert(decltype(key.psk)::MAX_SSO < WG_NULL_TERMINATED_KEY_LENGTH);
+
+    if (!key.priv.reserve(WG_NULL_TERMINATED_KEY_LENGTH)) {
+        logger.printfln("Failed to alloc private key buffer");
+        return false;
+    }
+    if (!key.pub.reserve(WG_NULL_TERMINATED_KEY_LENGTH)) {
+        logger.printfln("Failed to alloc public key buffer");
+        return false;
+    }
+    if (!key.psk.reserve(WG_NULL_TERMINATED_KEY_LENGTH)) {
+        logger.printfln("Failed to alloc PSK buffer");
+        return false;
+    }
+
+    size_t written = 0;
+    int ret = mbedtls_base64_encode(reinterpret_cast<uint8_t *>(key.priv.begin()), key.priv.getCapacity() + 1 /*null-terminator is writable*/, &written, priv_raw, sizeof(priv_raw));
+    if (ret != 0) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard private key");
+        return false;
+    }
+    if (written != WG_KEY_LENGTH) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard private key");
+        logger.printfln_continue("wrote %zu instead of %zu", written, WG_KEY_LENGTH);
+        return false;
+    }
+
+    written = 0;
+    ret = mbedtls_base64_encode(reinterpret_cast<uint8_t *>(key.pub.begin()), key.pub.getCapacity() + 1 /*null-terminator is writable*/, &written, pub_raw, sizeof(pub_raw));
+    if (ret != 0) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard public key");
+        return false;
+    }
+    if (written != WG_KEY_LENGTH) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard public key");
+        logger.printfln_continue("wrote %zu instead of %zu", written, WG_KEY_LENGTH);
+        return false;
+    }
+
+    written = 0;
+    ret = mbedtls_base64_encode(reinterpret_cast<uint8_t *>(key.psk.begin()), key.psk.getCapacity() + 1 /*null-terminator is writable*/, &written, psk_raw, sizeof(psk_raw));
+    if (ret != 0) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard pre-shared key");
+        return false;
+    }
+    if (written != WG_KEY_LENGTH) {
+        log_mbedtls_error(ret, "Failed to base64-encode WireGuard pre-shared key");
+        logger.printfln_continue("wrote %zu instead of %zu", written, WG_KEY_LENGTH);
+        return false;
+    }
+
+    key.priv.setLength(WG_KEY_LENGTH);
+    key.pub.setLength(WG_KEY_LENGTH);
+    key.psk.setLength(WG_KEY_LENGTH);
+    return true;
+}
+
 static int create_sock_and_send_to(const void *payload, size_t payload_len, const ip_addr_t ip, uint16_t port, uint16_t local_port)
 {
     sockaddr_in dest_addr;
@@ -154,7 +368,6 @@ static int create_sock_and_send_to(const void *payload, size_t payload_len, cons
     struct sockaddr_in local_addr;
     memset(&local_addr, 0, sizeof(local_addr));
 
-    //local_addr.sin_addr.s_addr = inet_addr("0.0.0.0"); // address already set by memset
     local_addr.sin_family = AF_INET;
     local_addr.sin_port = htons(local_port);
     ret = bind(sock, reinterpret_cast<struct sockaddr *>(&local_addr), sizeof(local_addr));
@@ -165,6 +378,9 @@ static int create_sock_and_send_to(const void *payload, size_t payload_len, cons
     }
 
     ret = sendto(sock, payload, payload_len, 0, reinterpret_cast<struct sockaddr *>(&dest_addr), sizeof(dest_addr));
+    if (ret < 0) {
+        logger.printfln("Sending from port %u caused an error: %s (%i)", local_port, strerror(errno), errno);
+    }
     close(sock);
     return ret;
 }
@@ -188,8 +404,9 @@ void RemoteAccess::pre_setup()
         {"relay_host", Config::Str(OPTIONS_REMOTE_ACCESS_HOST(), 0, 64)},
         {"relay_port", Config::Uint16(443)},
         {"cert_id", Config::Int8(-1)},
-        // a mtu of 1240 should be always safe
-        {"mtu", Config::Uint16(1240)},
+        {"mtu", Config::Uint16(DEFAULT_INNER_MTU)},
+        {"service_token_user_uuid", Config::Str("", 0, 36)},
+        {"service_token_timestamp_minutes", Config::Uint32(0)},
         {"users", Config::Array({}, &users_config_prototype, 0, OPTIONS_REMOTE_ACCESS_MAX_USERS(), Config::type_id<Config::ConfObject>())},
     });
 
@@ -200,6 +417,10 @@ void RemoteAccess::pre_setup()
         {"email", Config::Str("", 0, 64)},
         {"cert_id", Config::Int8(-1)},
         {"mtu", Config::Uint16(1280)},
+    });
+
+    ping_command_config = Config::Object({
+        {"use_mtu", Config::Bool(false)},
     });
 
     ping_state = Config::Object({
@@ -225,24 +446,51 @@ void RemoteAccess::setup()
     api.restorePersistentConfig("remote_access/config", &config);
     initialized = true;
 
+    if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
+        task_scheduler.scheduleOnce([this] {
+            const uint32_t reg_min = config.get("service_token_timestamp_minutes")->asUint();
+            const uint32_t now_min = rtc.timestamp_minutes();
+            if (reg_min != 0) {
+                const uint32_t deadline_min = reg_min + 24 * 60;
+                if (now_min >= deadline_min) {
+                    schedule_service_token_removal(0_ms);
+                } else {
+                    const uint32_t remaining_min = deadline_min - now_min;
+                    schedule_service_token_removal(millis_t(static_cast<int64_t>(remaining_min * 60 * 1000)));
+                }
+            }
+        });
+    }
+
     if (!config.get("enable")->asBool())
         return;
 
     logger.printfln("Remote Access is enabled, trying to connect");
 }
 
-static std::unique_ptr<uint8_t[]> decode_base64(const String &input, size_t buffer_size)
+static std::unique_ptr<uint8_t[]> decode_base64_key(const String &input, size_t buffer_size)
 {
+    const auto input_len = input.length();
+    if (input_len != WG_KEY_LENGTH) {
+        logger.printfln("Error while decoding: Expected exactly %zu bytes, got %zu", WG_KEY_LENGTH, input_len);
+        return nullptr;
+    }
+
     std::unique_ptr<uint8_t[]> out = heap_alloc_array<uint8_t>(buffer_size);
     if (out == nullptr) {
-        return out;
+        return nullptr;
     }
-    size_t _unused = 0;
-    int ret = mbedtls_base64_decode(out.get(), buffer_size, &_unused, reinterpret_cast<const unsigned char *>(input.c_str()), input.length());
+    size_t written = 0;
+    int ret = mbedtls_base64_decode(out.get(), buffer_size, &written, reinterpret_cast<const unsigned char *>(input.c_str()), input_len);
     if (ret != 0) {
         logger.printfln("Error while decoding: %i", ret);
         return nullptr;
     }
+    if (written != buffer_size) {
+        logger.printfln("Error while decoding: Expected to decode to exactly %zu bytes, got %zu", buffer_size, written);
+        return nullptr;
+    }
+
     return out;
 }
 
@@ -258,8 +506,157 @@ void RemoteAccess::handle_response_chunk(const AsyncHTTPSClientEvent *event)
     response_body.concat(static_cast<const uint8_t *>(event->data_chunk), static_cast<unsigned int>(event->data_chunk_len));
 }
 
-// Percent-encode a query string while preserving '=' between keys and values and '&' between pairs.
-// Encodes any byte not in [A-Za-z0-9-_.~=&] using %HH uppercase hex.
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+// Decode a FLICKR-alphabet base58 string into an arbitrary-length byte buffer.
+// Returns nullptr on failure (invalid character, overflow, or buffer too small).
+// On success, *out_len holds the number of decoded bytes (always <= buffer_size).
+static std::unique_ptr<uint8_t[]> decode_flickr_base58(const char *str, size_t str_len, size_t buffer_size, size_t *out_len)
+{
+    if (str == nullptr || str_len == 0 || buffer_size == 0) {
+        return nullptr;
+    }
+
+    static bool lut_ready = false;
+    static uint8_t lut[256];
+    if (!lut_ready) {
+        for (int i = 0; i < 256; ++i) {
+            lut[i] = 0xFF;
+        }
+        for (int i = 0; i < 58; ++i) {
+            lut[static_cast<unsigned char>(FLICKR_BASE58_ALPHABET[i])] = static_cast<uint8_t>(i);
+        }
+        lut_ready = true;
+    }
+
+    // Each leading '1' contributes a leading 0x00 byte in the output
+    // (canonical FLICKR/Bitcoin convention). Count them up front so the
+    // multiply-and-carry loop below does not overwrite earlier zero bytes
+    // once a non-zero digit follows.
+    size_t leading_zeros = 0;
+    while (leading_zeros < str_len && str[leading_zeros] == FLICKR_BASE58_ALPHABET[0]) {
+        ++leading_zeros;
+    }
+
+    std::unique_ptr<uint8_t[]> out = heap_alloc_array<uint8_t>(buffer_size);
+    if (out == nullptr) {
+        return nullptr;
+    }
+    memset(out.get(), 0, buffer_size);
+
+    // Standard base58 decode: for each digit (most significant first),
+    // result = result * 58 + digit. Accumulator is little-endian.
+    size_t out_idx = 0;
+    for (size_t i = leading_zeros; i < str_len; ++i) {
+        const uint8_t digit = lut[static_cast<unsigned char>(str[i])];
+        if (digit == 0xFF) {
+            return nullptr;
+        }
+
+        uint32_t carry = digit;
+        for (size_t j = 0; j < out_idx; ++j) {
+            const uint32_t cur = static_cast<uint32_t>(out[j]) * 58 + carry;
+            out[j] = static_cast<uint8_t>(cur & 0xFF);
+            carry = cur >> 8;
+        }
+        while (carry != 0) {
+            if (out_idx >= buffer_size) {
+                return nullptr;
+            }
+            out[out_idx++] = static_cast<uint8_t>(carry & 0xFF);
+            carry >>= 8;
+        }
+    }
+
+    if (out_idx + leading_zeros > buffer_size) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < leading_zeros; ++i) {
+        out[out_idx++] = 0;
+    }
+
+    // Reverse to MSB-first order (canonical byte order of the encoded sequence).
+    for (size_t i = 0, j = out_idx; i < j; ++i, --j) {
+        const uint8_t tmp = out[i];
+        out[i] = out[j - 1];
+        out[j - 1] = tmp;
+    }
+
+    if (out_len != nullptr) {
+        *out_len = out_idx;
+    }
+    return out;
+}
+
+// Token layout:
+//   [0..32)                              authorization
+//   [32..68)                             user uuid (36 chars)
+//   [68..100)                            user public key
+//   [100..100+email_len)                 user email (variable)
+//   [100+email_len..100+email_len+32)    argon2id checksum
+bool RemoteAccess::populate_authorization_token(const uint8_t *token_bytes, size_t decoded_token_len)
+{
+    static_assert(AUTH_TOKEN_USER_UUID_LEN == 36, "UUID field is 36 bytes");
+
+    if (decoded_token_len < AUTH_TOKEN_MIN_LEN) {
+        return false;
+    }
+    const size_t email_len = decoded_token_len - AUTH_TOKEN_MIN_LEN;
+
+    memcpy(authorization_token.authorization, token_bytes, AUTH_TOKEN_AUTHORIZATION_LEN);
+    memcpy(authorization_token.user_uuid, token_bytes + AUTH_TOKEN_AUTHORIZATION_LEN, AUTH_TOKEN_USER_UUID_LEN);
+    // user_public_key is raw bytes and not NUL-terminated, but the UUID must be
+    // before it can be passed to parse_uuid_string.
+    authorization_token.user_uuid[AUTH_TOKEN_USER_UUID_LEN] = '\0';
+
+    constexpr size_t pubkey_offset = AUTH_TOKEN_AUTHORIZATION_LEN + AUTH_TOKEN_USER_UUID_LEN;
+    memcpy(authorization_token.user_public_key, token_bytes + pubkey_offset, AUTH_TOKEN_USER_PUBKEY_LEN);
+    if (email_len > 0) {
+        authorization_token.user_email = String(reinterpret_cast<const char *>(token_bytes + AUTH_TOKEN_FIXED_PREFIX_LEN), email_len);
+    } else {
+        authorization_token.user_email = String();
+    }
+    const uint8_t *checksum = token_bytes + AUTH_TOKEN_FIXED_PREFIX_LEN + email_len;
+    memcpy(authorization_token.checksum, checksum, AUTH_TOKEN_CHECKSUM_LEN);
+
+    return true;
+}
+
+// Decode a base58-encoded authorization token from the request body without
+// verifying any signature. Useful for the web frontend to preview a pasted
+// token before the user commits to the signed-message flow.
+WebServerRequestReturnProtect RemoteAccess::handle_decode_auth_token(WebServerRequest request)
+{
+    authorization_token = AuthorizationToken{};
+
+    size_t content_len = 0;
+    if (uint16_t s = validate_http_body(request, content_len)) {
+        return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
+    }
+    std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
+    if (req_body == nullptr) {
+        return request.send_plain(500, ERR_LOW_MEMORY);
+    }
+    if (request.receive(req_body.get(), content_len) <= 0) {
+        return request.send_plain(500, ERR_READ_REQUEST_BODY);
+    }
+
+    size_t decoded_token_len = 0;
+    std::unique_ptr<uint8_t[]> token_bytes = decode_flickr_base58(req_body.get(), content_len, content_len, &decoded_token_len);
+    if (token_bytes == nullptr) {
+        return request.send_plain(400, ERR_DECODE_TOKEN_BASE58);
+    }
+
+    if (!populate_authorization_token(token_bytes.get(), decoded_token_len)) {
+        return request.send_plain(400, ERR_AUTH_TOKEN_TOO_SHORT);
+    }
+
+    authorization_token.valid = true;
+    return request.send_plain(200);
+}
+#endif
+
+// Percent-encode a query string while preserving '=' and '&'. Encodes any byte
+// not in [A-Za-z0-9-_.~=&] using %HH uppercase hex.
 static void url_encode_query(const StringWriter *query, StringWriter &out)
 {
     if (query == nullptr) {
@@ -297,6 +694,587 @@ static String construct_relay_url(const Config& config, const char* endpoint, co
     return url.toString();
 }
 
+// Registers a charger with the relay server. The caller decides how to surface
+// failures: the HTTP handler returns send_plain(500, …) while an async caller
+// (parse_service_token) sets the registration state to Error and clears request
+// state. Returns an empty string on success.
+String RemoteAccess::register_with_relay(const Config &relay_config,
+                                         const unsigned char *pk,
+                                         const String &note,
+                                         const char *endpoint,
+                                         const String *auth_user_id,
+                                         const String *auth_token,
+                                         const String &email,
+                                         bool is_service_token)
+{
+    const String &name = api.getState("info/display_name")->get("display_name")->asString();
+
+    size_t encrypted_name_size = name.length() + crypto_box_SEALBYTES;
+    size_t bs64_name_size = 4 * (encrypted_name_size / 3) + 5;
+    size_t encrypted_note_size = note.length() + crypto_box_SEALBYTES;
+    size_t bs64_note_size = 4 * (encrypted_note_size / 3) + 5;
+    size_t json_size = 5000 + bs64_name_size + bs64_note_size;
+    auto ptr = heap_alloc_array<char>(json_size);
+
+    if (ptr == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+
+    if (sodium_init() < 0) {
+        logger.printfln("Failed to initialize libsodium");
+        return String(ERR_FAILED_TO_INIT_CRYPTO);
+    }
+
+    // Generate the management tunnel key pair and PSK on-device.
+    WgKey mgmt_charger;
+    if (!generate_wg_key(mgmt_charger)) {
+        return String(ERR_GENERATE_WG_KEY);
+    }
+
+    // Generate one user-tunnel keypair set per MAX_KEYS_PER_USER slot.
+    // Each tunnel needs two independent Curve25519 keypairs plus a shared PSK.
+    CoolArray<WgKey, OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER()> charger_keys;
+    CoolArray<WgKey, OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER()> relay_keys;
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        WgKey &charger = charger_keys.add({});
+        WgKey &relay = relay_keys.add({});
+
+        if (!generate_wg_key(charger) || !generate_wg_key(relay)) {
+            return String(ERR_GENERATE_WG_KEY);
+        }
+        // A single PSK is shared by both endpoints of one tunnel.
+        relay.psk = charger.psk;
+    }
+
+    TFJsonSerializer serializer{ptr.get(), json_size};
+    serializer.addObject();
+    serializer.addMemberArray("keys");
+    {
+        for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+            const WgKey &charger = charger_keys[i];
+            const WgKey &relay = relay_keys[i];
+            serializer.addObject();
+            serializer.addMemberString("charger_address", MULTICAST_ADDRESS);
+            serializer.addMemberString("charger_public", charger.pub.c_str());
+            serializer.addMemberNumber("connection_no", i);
+            serializer.addMemberString("web_address", random_remote_access_address().toString().c_str());
+
+            unsigned char encrypted_web_private[44 + crypto_box_SEALBYTES];
+            int ret = crypto_box_seal(encrypted_web_private, reinterpret_cast<const unsigned char *>(relay.priv.c_str()), relay.priv.length(), pk);
+            if (ret < 0) {
+                logger.printfln("Failed to encrypt Wireguard keys: %i", ret);
+                return String(ERR_ENCRYPT_WG_KEYS);
+            }
+
+            // TODO: maybe base64 encode?
+            serializer.addMemberArray("web_private");
+            for (size_t a = 0; a < ARRAY_SIZE(encrypted_web_private); a++) {
+                serializer.addNumber(encrypted_web_private[a]);
+            }
+            serializer.endArray();
+
+            unsigned char encrypted_psk[44 + crypto_box_SEALBYTES];
+            ret = crypto_box_seal(encrypted_psk, reinterpret_cast<const unsigned char *>(charger.psk.c_str()), charger.psk.length(), pk);
+            if (ret < 0) {
+                logger.printfln("Failed to encrypt psk: %i", ret);
+                return String(ERR_ENCRYPT_PSK);
+            }
+
+            // TODO: maybe base64 encode?
+            serializer.addMemberArray("psk");
+            for (size_t a = 0; a < ARRAY_SIZE(encrypted_psk); a++) {
+                serializer.addNumber(encrypted_psk[a]);
+            }
+            serializer.endArray();
+
+            serializer.endObject();
+        }
+    }
+    serializer.endArray();
+
+    serializer.addMemberObject("charger");
+
+    serializer.addMemberString("charger_pub", mgmt_charger.pub.c_str());
+    serializer.addMemberString("uid", esp32_common.get_uid_cstr());
+    serializer.addMemberString("wg_charger_ip", MULTICAST_ADDRESS);
+    serializer.addMemberString("wg_server_ip", random_remote_access_address().toString().c_str());
+    serializer.addMemberString("psk", mgmt_charger.psk.c_str());
+
+    serializer.endObject();
+
+    std::unique_ptr<uint8_t[]> encrypted_name = heap_alloc_array<uint8_t>(encrypted_name_size);
+    if (encrypted_name == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+    crypto_box_seal(encrypted_name.get(), reinterpret_cast<const unsigned char *>(name.c_str()), name.length(), pk);
+    auto bs64_name = heap_alloc_array<char>(bs64_name_size);
+    if (bs64_name == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+    size_t olen;
+    mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_name.get()), bs64_name_size, &olen, encrypted_name.get(), encrypted_name_size);
+
+    serializer.addMemberString("name", bs64_name.get());
+
+    std::unique_ptr<uint8_t[]> encrypted_note = heap_alloc_array<uint8_t>(encrypted_note_size);
+    if (encrypted_note == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+    crypto_box_seal(encrypted_note.get(), reinterpret_cast<const unsigned char *>(note.c_str()), note.length(), pk);
+    auto bs64_note = heap_alloc_array<char>(bs64_note_size);
+    if (bs64_note == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+    mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_note.get()), bs64_note_size, &olen, encrypted_note.get(), encrypted_note_size);
+
+    serializer.addMemberString("note", bs64_note.get());
+
+    if (auth_user_id != nullptr) {
+        serializer.addMemberString("user_id", auth_user_id->c_str());
+    }
+    if (auth_token != nullptr) {
+        serializer.addMemberString("token", auth_token->c_str());
+    }
+
+    serializer.endObject();
+    size_t size = serializer.end();
+
+    std::queue<WgKey> key_cache;
+
+    key_cache.push(WgKey{
+        mgmt_charger.priv,
+        mgmt_charger.psk,
+        "",
+    });
+
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        key_cache.push(WgKey{charger_keys[i].priv, charger_keys[i].psk, relay_keys[i].pub});
+    }
+
+    update_registration_state(RegistrationState::InProgress);
+
+    uint8_t public_key[50];
+    mbedtls_base64_encode(public_key, sizeof(public_key), &olen, pk, crypto_box_PUBLICKEYBYTES);
+    auto next_stage = [this, key_cache = std::move(key_cache), public_key, olen, email, is_service_token](const Config &cfg) mutable {
+        const String pub_key(reinterpret_cast<const char *>(public_key), olen);
+        this->parse_registration(cfg, key_cache, pub_key, email, is_service_token);
+    };
+
+    const String url = construct_relay_url(relay_config, endpoint);
+
+    if (https_client == nullptr) {
+        https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
+    }
+    https_client->set_header("Content-Type", "application/json");
+    this->run_request_with_next_stage(url, HTTP_METHOD_PUT, ptr.get(), size, relay_config, std::move(next_stage));
+
+    return String();
+}
+
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+static bool get_service_token_public_key(uint8_t *public_key)
+{
+#ifdef DEBUG_FS_ENABLE
+    if (LittleFS.exists(SERVICE_TOKEN_PUBLIC_KEY_PATH)) {
+        File file = LittleFS.open(SERVICE_TOKEN_PUBLIC_KEY_PATH, "r");
+        // A broken override must fail closed instead of silently changing trust.
+        return file && file.size() == crypto_sign_PUBLICKEYBYTES &&
+               file.read(public_key, crypto_sign_PUBLICKEYBYTES) == crypto_sign_PUBLICKEYBYTES;
+    }
+#endif
+
+#if signature_sodium_public_key_length != 0
+    static_assert(signature_sodium_public_key_length == crypto_sign_PUBLICKEYBYTES);
+    memcpy(public_key, signature_sodium_public_key_data, crypto_sign_PUBLICKEYBYTES);
+    return true;
+#else
+    return false;
+#endif
+}
+
+WebServerRequestReturnProtect RemoteAccess::handle_service_token_register(WebServerRequest request)
+{
+    this->management_request_allowed = false;
+    authorization_token = AuthorizationToken{};
+
+    if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
+        struct timeval now;
+        if (rtc.clock_synced(&now)) {
+            config.get("service_token_timestamp_minutes")->updateUint(static_cast<uint32_t>(now.tv_sec / 60));
+        }
+        api.writeConfig("remote_access/config", &config);
+        schedule_service_token_removal(24_h);
+        update_registration_state(RegistrationState::InProgress);
+        update_registration_state(RegistrationState::Success);
+        return request.send_plain(200);
+    }
+
+    this->fetch_service_token();
+    return request.send_plain(200);
+}
+
+void RemoteAccess::fetch_service_token()
+{
+    update_registration_state(RegistrationState::InProgress);
+
+    const String url = construct_relay_url(config, "/api/auth/service_token");
+
+    if (https_client == nullptr) {
+        https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
+    }
+
+    run_request_with_next_stage(url, HTTP_METHOD_GET, nullptr, 0, config, [this](const Config &/*cfg*/) {
+        this->parse_service_token();
+    });
+}
+
+void RemoteAccess::parse_service_token()
+{
+    response_body.trim();
+    if (response_body.length() == 0) {
+        update_registration_state(RegistrationState::Error, String(ERR_EMPTY_SERVICE_TOKEN));
+        this->request_cleanup();
+        return;
+    }
+
+    const size_t signed_str_len = response_body.length();
+    size_t decoded_max = (signed_str_len / 4) * 3 + 4;
+    std::unique_ptr<uint8_t[]> signed_data = heap_alloc_array<uint8_t>(decoded_max);
+    if (signed_data == nullptr) {
+        update_registration_state(RegistrationState::Error, String(ERR_LOW_MEMORY));
+        this->request_cleanup();
+        return;
+    }
+
+    size_t decoded_size = 0;
+    int b64_ret = mbedtls_base64_decode(signed_data.get(),
+                                        decoded_max,
+                                        &decoded_size,
+                                        reinterpret_cast<const unsigned char *>(response_body.c_str()),
+                                        signed_str_len);
+    if (b64_ret != 0) {
+        log_mbedtls_error(b64_ret, "Failed to decode service_token base64");
+        update_registration_state(RegistrationState::Error, String(ERR_DECODE_SERVICE_TOKEN_B64));
+        this->request_cleanup();
+        return;
+    }
+
+    response_body.clear();
+
+    if (decoded_size <= crypto_sign_BYTES) {
+        update_registration_state(RegistrationState::Error, String(ERR_SIGNED_SERVICE_TOKEN_SHORT));
+        this->request_cleanup();
+        return;
+    }
+
+    if (sodium_init() < 0) {
+        update_registration_state(RegistrationState::Error, String(ERR_FAILED_TO_INIT_CRYPTO));
+        this->request_cleanup();
+        return;
+    }
+
+    // libsodium combined signed-string format: signature (crypto_sign_BYTES) || message.
+    std::unique_ptr<unsigned char[]> message = heap_alloc_array<unsigned char>(decoded_size - crypto_sign_BYTES);
+    if (message == nullptr) {
+        update_registration_state(RegistrationState::Error, String(ERR_LOW_MEMORY));
+        this->request_cleanup();
+        return;
+    }
+
+    uint8_t public_key[crypto_sign_PUBLICKEYBYTES];
+    if (!get_service_token_public_key(public_key)) {
+        update_registration_state(RegistrationState::Error, String(ERR_SERVICE_TOKEN_SIG_FAIL));
+        this->request_cleanup();
+        return;
+    }
+
+    unsigned long long extracted_len = 0;
+    int verify_ret = crypto_sign_open(message.get(),
+                                      &extracted_len,
+                                      signed_data.get(),
+                                      static_cast<unsigned long long>(decoded_size),
+                                      public_key);
+    if (verify_ret != 0) {
+        update_registration_state(RegistrationState::Error, String(ERR_SERVICE_TOKEN_SIG_FAIL));
+        this->request_cleanup();
+        return;
+    }
+
+    const char *token = reinterpret_cast<const char *>(message.get());
+    const size_t token_str_len = static_cast<size_t>(extracted_len);
+
+    size_t decoded_token_len = 0;
+    std::unique_ptr<uint8_t[]> token_bytes = decode_flickr_base58(token, token_str_len, token_str_len, &decoded_token_len);
+    if (token_bytes == nullptr) {
+        update_registration_state(RegistrationState::Error, String(ERR_DECODE_SERVICE_TOKEN_B58));
+        this->request_cleanup();
+        return;
+    }
+
+    if (!populate_authorization_token(token_bytes.get(), decoded_token_len)) {
+        update_registration_state(RegistrationState::Error, String(ERR_AUTH_TOKEN_TOO_SHORT));
+        this->request_cleanup();
+        return;
+    }
+
+    authorization_token.valid = true;
+
+    // The service-token endpoint replaces the on-device enable step that
+    // config_update would normally perform, matching the verify_signature
+    // endpoint.
+    config.get("enable")->updateBool(true);
+
+    struct timeval now;
+    if (rtc.clock_synced(&now)) {
+        config.get("service_token_timestamp_minutes")->updateUint(static_cast<uint32_t>(now.tv_sec / 60));
+    }
+
+    uint8_t token_b64[50];
+    size_t olen;
+    if (mbedtls_base64_encode(token_b64, sizeof(token_b64), &olen, authorization_token.authorization, AUTH_TOKEN_AUTHORIZATION_LEN) != 0) {
+        update_registration_state(RegistrationState::Error, String(ERR_BASE64_ENCODE_TOKEN));
+        this->request_cleanup();
+        return;
+    }
+    const String token_str(reinterpret_cast<const char *>(token_b64), olen);
+    const String user_id_str(authorization_token.user_uuid);
+
+    String relay_error;
+    if (config.get("users")->count() != 0) {
+        uint8_t next_user_id;
+        for (uint8_t i = 1; i < OPTIONS_REMOTE_ACCESS_MAX_USERS() + 1; i++) {
+            next_user_id = i;
+            bool found = false;
+            for (const auto &user : config.get("users")) {
+                if (user.get("id")->asUint8() == i) {
+                    found = true;
+                }
+            }
+            if (!found) {
+                break;
+            }
+        }
+
+        relay_error = allow_user_at_relay(authorization_token.user_public_key,
+                                           authorization_token.user_email,
+                                           user_id_str,
+                                           String(),
+                                           token_str,
+                                           String(),
+                                           next_user_id,
+                                           true);
+    } else {
+        relay_error = register_with_relay(config,
+                                          authorization_token.user_public_key,
+                                          String(),
+                                          "/api/add_with_token",
+                                          &user_id_str,
+                                          &token_str,
+                                          authorization_token.user_email,
+                                          true);
+    }
+    if (!relay_error.isEmpty()) {
+        update_registration_state(RegistrationState::Error, relay_error);
+        this->request_cleanup();
+        return;
+    }
+
+    schedule_service_token_removal(24_h);
+
+    response_body.clear();
+}
+#endif
+
+void RemoteAccess::cancel_service_token_removal()
+{
+    if (this->service_token_removal_task_id != 0) {
+        task_scheduler.cancel(this->service_token_removal_task_id);
+        this->service_token_removal_task_id = 0;
+    }
+}
+
+void RemoteAccess::schedule_service_token_removal(millis_t delay)
+{
+    cancel_service_token_removal();
+    this->service_token_removal_task_id = task_scheduler.scheduleOnce([this]() {
+        this->remove_service_token_user();
+    }, delay);
+}
+
+
+void RemoteAccess::remove_service_token_user()
+{
+    logger.printfln("Removing service token user");
+    this->service_token_removal_task_id = 0;
+
+    const String service_uuid = config.get("service_token_user_uuid")->asString();
+    if (service_uuid.isEmpty()) {
+        this->service_token_removal_attempts = 0;
+        return;
+    }
+
+    uint8_t user_id = 0;
+    bool found = false;
+    for (const auto &user : config.get("users")) {
+        if (user.get("uuid")->asString() == service_uuid) {
+            user_id = user.get("id")->asUint8();
+            found = true;
+            break;
+        }
+    }
+
+    if (found) {
+        this->remove_user(user_id);
+    }
+
+    this->service_token_removal_attempts++;
+    if (this->service_token_removal_attempts >= MAX_SERVICE_TOKEN_REMOVAL_ATTEMPTS) {
+        logger.printfln("Giving up removing service token user after %u attempts", this->service_token_removal_attempts);
+        config.get("service_token_user_uuid")->updateString("");
+        config.get("service_token_timestamp_minutes")->updateUint(0);
+        this->service_token_removal_attempts = 0;
+        return;
+    }
+
+    const millis_t backoff = millis_t{std::min<uint32_t>(60u * 1000u * (1u << (this->service_token_removal_attempts - 1u)),
+                                                          60u * 60u * 1000u)};
+    this->service_token_removal_task_id = task_scheduler.scheduleOnce([this]() {
+        this->remove_service_token_user();
+    }, backoff);
+}
+
+void RemoteAccess::remove_user(uint8_t id)
+{
+    size_t idx = 0;
+    for (const auto &user : config.get("users")) {
+        if (user.get("id")->asUint8() == id) {
+            break;
+        }
+        idx++;
+    }
+    if (idx >= config.get("users")->count()) {
+        return;
+    }
+
+    if (config.get("service_token_user_uuid")->asString() == config.get("users")->get(idx)->get("uuid")->asString()) {
+        config.get("service_token_user_uuid")->updateString("");
+        config.get("service_token_timestamp_minutes")->updateUint(0);
+        cancel_service_token_removal();
+    }
+
+    config.get("users")->remove(idx);
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        remove_key(id, i);
+    }
+
+    bool one_left = false;
+    for (const auto &user : config.get("users")) {
+        if (user.get("id")->asUint8() != 255) {
+            one_left = true;
+            break;
+        }
+    }
+
+    if (!one_left) {
+        char json[256];
+        TFJsonSerializer serializer{json, sizeof(json)};
+        serializer.addObject();
+        serializer.addMemberString("uuid", config.get("uuid")->asEphemeralCStr());
+        serializer.addMemberString("password", config.get("password")->asEphemeralCStr());
+        serializer.endObject();
+        size_t json_size = serializer.end();
+
+        if (https_client == nullptr) {
+            https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
+        }
+        https_client->set_header("Content-Type", "application/json");
+
+        const String url = construct_relay_url(config, "/api/selfdestruct");
+        run_request_with_next_stage(url, HTTP_METHOD_DELETE, json, json_size, config, [this](const Config &/*cfg*/) {
+            this->request_cleanup();
+        });
+
+        remove_key(0, 0);
+
+        config.get("enable")->updateBool(false);
+    }
+
+    API::writeConfig("remote_access/config", &config);
+
+    if (!one_left) {
+        task_scheduler.scheduleOnce([this]() { this->apply_config(); });
+    } else if (!this->management_request_done && !this->management_auth_failed) {
+        // Inform the relay that the user is gone so its allowed_user / wg_keys
+        // entries are cleaned up on the server side as well.
+        this->resolve_management();
+    }
+}
+
+// Format 16 UUID bytes in canonical (big-endian) byte order as the 8-4-4-4-12
+// hyphenated textual form, matching the layout `parse_uuid_string` accepts.
+// `out` must point to at least 37 bytes (36 chars + NUL).
+static void format_uuid_bytes(const uint8_t bytes[16], char *out)
+{
+    snprintf(out, 37,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             bytes[0],  bytes[1],  bytes[2],  bytes[3],
+             bytes[4],  bytes[5],
+             bytes[6],  bytes[7],
+             bytes[8],  bytes[9],
+             bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+}
+
+void RemoteAccess::handle_remove_user_packet(const uint8_t user_uuid_wire[16])
+{
+    // The relay sends the UUID as the native little-endian representation of
+    // its u128, so the bytes that arrive on the wire are the canonical UUID
+    // byte order (as produced by `Uuid::as_bytes()`) with the sequence
+    // reversed. Reverse them back before formatting into the textual form the
+    // firmware stores in its config.
+    uint8_t user_uuid[16];
+    for (size_t i = 0; i < 16; i++) {
+        user_uuid[i] = user_uuid_wire[15 - i];
+    }
+
+    char uuid_str[37];
+    format_uuid_bytes(user_uuid, uuid_str);
+
+    uint8_t found_user_id = 255;
+    for (const auto &user : config.get("users")) {
+        if (user.get("uuid")->asString() == uuid_str) {
+            found_user_id = user.get("id")->asUint8();
+            break;
+        }
+    }
+
+    if (found_user_id == 255) {
+        logger.printfln("RemoveUser prompt for unknown UUID %s, ignoring", uuid_str);
+        return;
+    }
+
+    logger.printfln("RemoveUser prompt for UUID %s, dropping local user %u", uuid_str, found_user_id);
+
+    // Close any active WireGuard tunnels that belong to this user so the peer
+    // doesn't keep an established session after we drop the keys.
+    for (uint8_t conn_id = 0; conn_id < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); conn_id++) {
+        const int32_t conn_no = (static_cast<int32_t>(found_user_id) - 1) * OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER() + conn_id;
+        uint8_t conn_idx = get_connection(conn_no);
+        if (conn_idx == 255) {
+            continue;
+        }
+        auto &conn = remote_connections[conn_idx].conn;
+        if (conn != nullptr) {
+            conn->end();
+            conn = nullptr;
+        }
+        remote_connections[conn_idx].id = 255;
+        remote_connections[conn_idx].in_progress = false;
+        update_connection_state(conn_idx, 255, 255, ConnectionState::Disconnected);
+    }
+
+    this->remove_user(found_user_id);
+}
+
 void RemoteAccess::register_urls()
 {
     api.addState("remote_access/config", &config, {"password"}, {"email"});
@@ -312,16 +1290,16 @@ void RemoteAccess::register_urls()
 
     api.addCommand(
         "remote_access/start_ping",
-        Config::Null(),
+        &ping_command_config,
         {},
         [this](Language /*language*/, String &errmsg) {
             if (ping != nullptr) {
-                errmsg = "Ping already started";
+                errmsg = ERR_PING_ALREADY_STARTED;
                 return;
             }
-            int start_err = start_ping();
+            int start_err = start_ping(ping_command_config.get("use_mtu")->asBool());
             if (start_err != 0) {
-                errmsg = "Failed to start ping: " + String(start_err);
+                errmsg = String(ERR_FAILED_TO_START_PING) + "\n" + String(start_err);
             }
         },
         true);
@@ -355,16 +1333,16 @@ void RemoteAccess::register_urls()
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             this->request_cleanup();
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
         if (req_body == nullptr) {
             this->request_cleanup();
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
         if (request.receive(req_body.get(), content_len) <= 0) {
             this->request_cleanup();
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
         }
 
         {
@@ -383,16 +1361,16 @@ void RemoteAccess::register_urls()
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             this->request_cleanup();
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
         if (req_body == nullptr) {
             this->request_cleanup();
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
         if (request.receive(req_body.get(), content_len) <= 0) {
             this->request_cleanup();
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
         }
 
         {
@@ -412,16 +1390,16 @@ void RemoteAccess::register_urls()
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             this->request_cleanup();
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
         if (req_body == nullptr) {
             this->request_cleanup();
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
         if (request.receive(req_body.get(), content_len) <= 0) {
             this->request_cleanup();
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
         }
 
         // TODO: use TFJsonDeserializer?
@@ -432,7 +1410,7 @@ void RemoteAccess::register_urls()
 
             if (error) {
                 char err_str[64];
-                snprintf(err_str, sizeof(err_str), "Failed to deserialize request body: %s", error.c_str());
+                snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_REQUEST_BODY, error.c_str());
                 this->request_cleanup();
                 return request.send_plain(400, err_str);
             }
@@ -461,29 +1439,30 @@ void RemoteAccess::register_urls()
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             this->request_cleanup();
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
 
         if (req_body == nullptr) {
             this->request_cleanup();
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
 
         if (request.receive(req_body.get(), content_len) <= 0) {
             this->request_cleanup();
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
         }
 
         // TODO: use TFJsonDeserializer?
         StaticJsonDocument<768> doc;
+        defer { sodium_memzero(&doc, sizeof(doc)); };
 
         {
             DeserializationError error = deserializeJson(doc, req_body.get(), content_len);
 
             if (error) {
                 char err_str[64];
-                snprintf(err_str, sizeof(err_str), "Failed to deserialize request body: %s", error.c_str());
+                snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_REQUEST_BODY, error.c_str());
                 this->request_cleanup();
                 return request.send_plain(400, err_str);
             }
@@ -499,41 +1478,23 @@ void RemoteAccess::register_urls()
 
         if (!registration_config.get("enable")->asBool()) {
             this->request_cleanup();
-            return request.send_plain(400, "Calling register without enable beeing true is not supported anymore");
+            return request.send_plain(400, ERR_REGISTER_NOT_ENABLED);
         }
 
-        const String &note = doc["note"];
-        size_t encrypted_note_size = crypto_box_SEALBYTES + note.length();
-        size_t bs64_note_size = 4 * (encrypted_note_size / 3) + 5;
-        const String &name = api.getState("info/display_name")->get("display_name")->asString();
-        size_t encrypted_name_size = crypto_box_SEALBYTES + name.length();
-        size_t bs64_name_size = 4 * (encrypted_name_size / 3) + 5;
-        size_t json_size = 5000 + bs64_name_size + bs64_note_size;
-        std::unique_ptr<char[]> ptr = heap_alloc_array<char>(json_size);
-
-        if (ptr == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-
-        if (sodium_init() < 0) {
-            this->request_cleanup();
-            logger.printfln("Failed to initialize libsodium");
-            return request.send_plain(500, "Failed to initialize crypto");
-        }
-
+        // The token-flow path takes the public key from the verified
+        // authorization_token; here we derive it from the auth-flow material.
         unsigned char pk[crypto_box_PUBLICKEYBYTES];
         if (!doc["secret_key"].isNull()) {
-            // TODO: Should we validate the secret{,_nonce,_key} lengths before decoding?
-            // Also validate the decoded lengths!
-            std::unique_ptr<uint8_t[]> secret_key = decode_base64(doc["secret_key"], crypto_secretbox_KEYBYTES);
+            // TODO: Should we validate the secret_nonce length before decoding?
+            std::unique_ptr<uint8_t[]> secret_key = decode_base64_key(doc["secret_key"], crypto_secretbox_KEYBYTES);
 
             if (secret_key == nullptr) {
                 this->request_cleanup();
-                return request.send_plain(500, "Low memory");
+                return request.send_plain(500, ERR_LOW_MEMORY);
             }
 
             unsigned char secret[crypto_box_SECRETKEYBYTES];
+            defer { sodium_memzero(secret, std::size(secret)); };
             int ret = crypto_secretbox_open_easy(secret,
                                                  encrypted_secret.get(),
                                                  crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES,
@@ -542,185 +1503,184 @@ void RemoteAccess::register_urls()
             if (ret != 0) {
                 this->request_cleanup();
                 logger.printfln("Failed to decrypt secret");
-                return request.send_plain(500, "Failed to decrypt secret");
+                return request.send_plain(500, ERR_DECRYPT_SECRET);
             }
 
             ret = crypto_scalarmult_base(pk, secret);
             if (ret < 0) {
                 this->request_cleanup();
                 logger.printfln("Failed to derive public-key");
-                return request.send_plain(500, "Failed to derive public-key");
+                return request.send_plain(500, ERR_DERIVE_PUBLIC_KEY);
             }
         } else if (!doc["public_key"].isNull()) {
-            std::unique_ptr<uint8_t[]> public_key = decode_base64(doc["public_key"], crypto_box_PUBLICKEYBYTES);
+            std::unique_ptr<uint8_t[]> public_key = decode_base64_key(doc["public_key"], crypto_box_PUBLICKEYBYTES);
             if (public_key == nullptr) {
                 this->request_cleanup();
-                return request.send_plain(500, "Low memory");
+                return request.send_plain(500, ERR_LOW_MEMORY);
             }
             memcpy(pk, public_key.get(), crypto_box_PUBLICKEYBYTES);
         } else {
             this->request_cleanup();
-            return request.send_plain(400, "No key provided");
+            return request.send_plain(400, ERR_NO_KEY_PROVIDED);
         }
 
-        TFJsonSerializer serializer{ptr.get(), json_size};
-        serializer.addObject();
-        serializer.addMemberArray("keys");
-        {
-            int32_t i = 0;
-            // JsonArray already has reference semantics. No need for &.
-            for (const auto key : doc["keys"].as<JsonArray>()) {
-                serializer.addObject();
-                serializer.addMemberStringF("charger_address", "10.123.%li.2", i);
-                serializer.addMemberString("charger_public", key["charger_public"]);
-                serializer.addMemberNumber("connection_no", i);
-                serializer.addMemberStringF("web_address", "10.123.%li.3", i);
-
-                const String web_private = key["web_private"];
-                unsigned char encrypted_web_private[44 + crypto_box_SEALBYTES];
-                int ret = crypto_box_seal(encrypted_web_private, reinterpret_cast<const unsigned char *>(web_private.c_str()), web_private.length(), pk);
-                if (ret < 0) {
-                    this->request_cleanup();
-                    logger.printfln("Failed to encrypt Wireguard keys: %i", ret);
-                    return request.send_plain(500, "Failed to encrypt WireGuard keys.");
-                }
-
-                // TODO: maybe base64 encode?
-                serializer.addMemberArray("web_private");
-                for (size_t a = 0; a < ARRAY_SIZE(encrypted_web_private); a++) {
-                    serializer.addNumber(encrypted_web_private[a]);
-                }
-                serializer.endArray();
-
-                const String psk = key["psk"];
-                unsigned char encrypted_psk[44 + crypto_box_SEALBYTES];
-                ret = crypto_box_seal(encrypted_psk, reinterpret_cast<const unsigned char *>(psk.c_str()), psk.length(), pk);
-                if (ret < 0) {
-                    this->request_cleanup();
-                    logger.printfln("Failed to encrypt psk: %i", ret);
-                    return request.send_plain(500, "Failed to encrypt psk");
-                }
-
-                // TODO: maybe base64 encode?
-                serializer.addMemberArray("psk");
-                for (size_t a = 0; a < ARRAY_SIZE(encrypted_psk); a++) {
-                    serializer.addNumber(encrypted_psk[a]);
-                }
-                serializer.endArray();
-
-                serializer.endObject();
-                i++;
-
-                // Ignore rest of keys if there were sent more than we support.
-                if (i == OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER())
-                    break;
-            }
-        }
-        serializer.endArray();
-
-        serializer.addMemberObject("charger");
-
-        serializer.addMemberString("charger_pub", doc["mgmt_charger_public"]);
-        serializer.addMemberString("uid", esp32_common.get_uid_cstr());
-        serializer.addMemberString("wg_charger_ip", "10.123.123.2");
-        serializer.addMemberString("wg_server_ip", "10.123.123.3");
-        serializer.addMemberString("psk", doc["mgmt_psk"]);
-
-        serializer.endObject();
-
-        std::unique_ptr<uint8_t[]> encrypted_name = heap_alloc_array<uint8_t>(encrypted_name_size);
-        if (encrypted_name == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-        crypto_box_seal(encrypted_name.get(), reinterpret_cast<const unsigned char *>(name.c_str()), name.length(), reinterpret_cast<unsigned char *>(pk));
-        auto bs64_name = heap_alloc_array<char>(bs64_name_size);
-        if (bs64_name == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-        size_t olen;
-        mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_name.get()), bs64_name_size, &olen, encrypted_name.get(), encrypted_name_size);
-
-        serializer.addMemberString("name", bs64_name.get());
-
-        auto encrypted_note = heap_alloc_array<uint8_t>(encrypted_note_size);
-        if (encrypted_note == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-        crypto_box_seal(encrypted_note.get(), reinterpret_cast<const unsigned char *>(note.c_str()), note.length(), pk);
-        auto bs64_note = heap_alloc_array<char>(bs64_note_size);
-        if (bs64_note == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-        mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_note.get()), bs64_note_size, &olen, encrypted_note.get(), encrypted_note_size);
-
-        serializer.addMemberString("note", bs64_note.get());
-
-        String url;
+        const String &note = doc["note"];
         const String &uuid = doc["user_uuid"];
         const String &token = doc["auth_token"];
-        if (uuid != "null" && token != "null") {
-            serializer.addMemberString("user_id", uuid.c_str());
-            serializer.addMemberString("token", token.c_str());
-            url = construct_relay_url(registration_config, "/api/add_with_token");
-        } else {
-            url = construct_relay_url(registration_config, "/api/charger/add");
+        const bool use_token_path = uuid != "null" && token != "null";
+
+        const char *endpoint = use_token_path ? "/api/add_with_token" : "/api/charger/add";
+        const String *auth_user_id = use_token_path ? &uuid : nullptr;
+        const String *auth_token = use_token_path ? &token : nullptr;
+
+        String error = this->register_with_relay(registration_config,
+                                                  pk,
+                                                  note,
+                                                  endpoint,
+                                                  auth_user_id,
+                                                  auth_token,
+                                                  registration_config.get("email")->asString(),
+                                                  false);
+        if (!error.isEmpty()) {
+            return request.send_plain(500, error);
+        }
+        return request.send_plain(200);
+    });
+
+#ifdef DEBUG_FS_ENABLE
+    server.on("/remote_access/service_token_public_key", HTTP_PUT, [](WebServerRequest request) {
+        if (request.contentLength() != crypto_sign_PUBLICKEYBYTES) {
+            return request.send_plain(400, "Expected a raw 32-byte Ed25519 public key");
         }
 
-        serializer.endObject();
-        size_t size = serializer.end();
-
-        std::queue<WgKey> key_cache;
-
-        key_cache.push(WgKey{
-            doc["mgmt_charger_private"],
-            doc["mgmt_psk"],
-            "",
-        });
-
-        {
-            int i = 0;
-            for (const auto key : doc["keys"].as<JsonArray>()) {
-                key_cache.push(WgKey{key["charger_private"], key["psk"], key["web_public"]});
-                ++i;
-                // Ignore rest of keys if there were sent more than we support.
-                if (i == OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER())
-                    break;
-            }
+        uint8_t public_key[crypto_sign_PUBLICKEYBYTES];
+        if (request.receive(reinterpret_cast<char *>(public_key), sizeof(public_key)) != sizeof(public_key)) {
+            return request.send_plain(500, "Failed to receive service-token public key");
         }
 
-        update_registration_state(RegistrationState::InProgress);
-
-        uint8_t public_key[50];
-        mbedtls_base64_encode(public_key, sizeof(public_key), &olen, pk, crypto_box_PUBLICKEYBYTES);
-        auto next_stage = [this, key_cache = std::move(key_cache), public_key, olen](const Config &cfg) mutable {
-            const String pub_key(reinterpret_cast<const char *>(public_key), olen);
-            this->parse_registration(cfg, key_cache, pub_key);
-        };
-        this->run_request_with_next_stage(url, HTTP_METHOD_PUT, ptr.get(), size, registration_config, std::move(next_stage));
+        // Replace atomically so a failed upload preserves the previous key.
+        constexpr const char *tmp_path = SERVICE_TOKEN_PUBLIC_KEY_PATH ".tmp";
+        defer { LittleFS.remove(tmp_path); };
+        File file = LittleFS.open(tmp_path, "w");
+        if (!file || file.write(public_key, sizeof(public_key)) != sizeof(public_key)) {
+            return request.send_plain(500, "Failed to write service-token public key");
+        }
+        file.close();
+        if (!LittleFS.rename(tmp_path, SERVICE_TOKEN_PUBLIC_KEY_PATH)) {
+            return request.send_plain(500, "Failed to install service-token public key");
+        }
 
         return request.send_plain(200);
     });
+
+    server.on("/remote_access/service_token_public_key", HTTP_DELETE, [](WebServerRequest request) {
+        if (LittleFS.exists(SERVICE_TOKEN_PUBLIC_KEY_PATH) && !LittleFS.remove(SERVICE_TOKEN_PUBLIC_KEY_PATH)) {
+            return request.send_plain(500, "Failed to remove service-token public key");
+        }
+        return request.send_plain(200);
+    });
+#endif
+
+#if signature_sodium_public_key_length != 0 || defined(DEBUG_FS_ENABLE)
+    server.on("/remote_access/service_token_register", HTTP_PUT, [this](WebServerRequest request) {
+        return this->handle_service_token_register(request);
+    });
+#endif
 
     server.on("/remote_access/add_user", HTTP_PUT, [this](WebServerRequest request) {
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             this->request_cleanup();
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
 
         if (req_body == nullptr) {
             this->request_cleanup();
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
 
         if (request.receive(req_body.get(), content_len) <= 0) {
             this->request_cleanup();
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
+        }
+
+        // TODO: use TFJsonDeserializer?
+        StaticJsonDocument<768> doc;
+        {
+            DeserializationError error = deserializeJson(doc, req_body.get(), content_len);
+
+            if (error) {
+                char err_str[64];
+                snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_REQUEST_BODY, error.c_str());
+                this->request_cleanup();
+                return request.send_plain(400, err_str);
+            }
+        }
+
+        const String &email = doc["email"];
+        const String &uuid = doc["user_uuid"];
+        if ((email == "null" && uuid == "null") || this->user_already_registered(email)) {
+            this->request_cleanup();
+            return request.send_plain(400, ERR_USER_EXISTS_OR_EMPTY);
+        }
+
+        std::unique_ptr<unsigned char[]> pk = nullptr;
+        if (!doc["secret_key"].isNull()) {
+            // TODO: Should we validate the secret_nonce length before decoding?
+            std::unique_ptr<uint8_t[]> secret_key = decode_base64_key(doc["secret_key"], crypto_secretbox_KEYBYTES);
+            if (secret_key == nullptr) {
+                this->request_cleanup();
+                return request.send_plain(500, ERR_LOW_MEMORY);
+            }
+
+            if (sodium_init() < 0) {
+                this->request_cleanup();
+                logger.printfln("Failed to initialize libsodium");
+                return request.send_plain(500, ERR_FAILED_TO_INIT_CRYPTO);
+            }
+
+            unsigned char secret[crypto_box_SECRETKEYBYTES];
+            defer { sodium_memzero(secret, std::size(secret)); };
+            int ret = crypto_secretbox_open_easy(secret,
+                                                 encrypted_secret.get(),
+                                                 crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES,
+                                                 secret_nonce.get(),
+                                                 secret_key.get());
+            if (ret != 0) {
+                this->request_cleanup();
+                logger.printfln("Failed to decrypt secret");
+                return request.send_plain(500, ERR_DECRYPT_SECRET);
+            }
+            pk = heap_alloc_array<unsigned char>(crypto_box_PUBLICKEYBYTES);
+            ret = crypto_scalarmult_base(pk.get(), secret);
+            if (ret < 0) {
+                this->request_cleanup();
+                logger.printfln("Failed to derive public-key");
+                return request.send_plain(500, ERR_DERIVE_PUBLIC_KEY);
+            }
+        } else if (!doc["public_key"].isNull()) {
+            pk = decode_base64_key(doc["public_key"], crypto_box_PUBLICKEYBYTES);
+            if (pk == nullptr) {
+                this->request_cleanup();
+                return request.send_plain(500, ERR_LOW_MEMORY);
+            }
+        } else {
+            this->request_cleanup();
+            return request.send_plain(400, ERR_NO_PUBLIC_KEY_PROVIDED);
+        }
+
+        // Pull the auth credentials out of the request body so the shared
+        // allow_user_at_relay helper can ship them as-is. /api/allow_user
+        // accepts either LoginKey (when the active user is logged in) or
+        // AuthToken (when adding a user via a token).
+        const String login_key = doc["login_key"].isNull() ? String() : doc["login_key"].as<String>();
+        const String auth_token = doc["auth_token"].isNull() ? String() : doc["auth_token"].as<String>();
+        const String note = doc["note"];
+
+        if (login_key.isEmpty() && auth_token.isEmpty()) {
+            this->request_cleanup();
+            return request.send_plain(400, ERR_NO_LOGIN_KEY_OR_TOKEN);
         }
 
         uint8_t next_user_id;
@@ -737,215 +1697,18 @@ void RemoteAccess::register_urls()
             }
         }
 
-        // TODO: use TFJsonDeserializer?
-        StaticJsonDocument<768> doc;
-        {
-            DeserializationError error = deserializeJson(doc, req_body.get(), content_len);
-
-            if (error) {
-                char err_str[64];
-                snprintf(err_str, sizeof(err_str), "Failed to deserialize request body: %s", error.c_str());
-                this->request_cleanup();
-                return request.send_plain(400, err_str);
-            }
-        }
-
-        const String &email = doc["email"];
-        const String &uuid = doc["user_uuid"];
-        if ((email == "null" && uuid == "null") || this->user_already_registered(email)) {
+        String error = allow_user_at_relay(pk.get(),
+                                           email,
+                                           uuid,
+                                           login_key,
+                                           auth_token,
+                                           note,
+                                           next_user_id,
+                                           false);
+        if (!error.isEmpty()) {
             this->request_cleanup();
-            return request.send_plain(400, "User already exists or is empty");
+            return request.send_plain(500, error);
         }
-
-        std::unique_ptr<unsigned char[]> pk = nullptr;
-        if (!doc["secret_key"].isNull()) {
-
-            // TODO: Should we validate the secret{,_nonce,_key} lengths before decoding?
-            // Also validate the decoded lengths!
-            std::unique_ptr<uint8_t[]> secret_key = decode_base64(doc["secret_key"], crypto_secretbox_KEYBYTES);
-            if (secret_key == nullptr) {
-                this->request_cleanup();
-                return request.send_plain(500, "Low memory");
-            }
-
-            if (sodium_init() < 0) {
-                this->request_cleanup();
-                logger.printfln("Failed to initialize libsodium");
-                return request.send_plain(500, "Failed to initialize crypto");
-            }
-
-            unsigned char secret[crypto_box_SECRETKEYBYTES];
-            int ret = crypto_secretbox_open_easy(secret,
-                                                 encrypted_secret.get(),
-                                                 crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES,
-                                                 secret_nonce.get(),
-                                                 secret_key.get());
-            if (ret != 0) {
-                this->request_cleanup();
-                logger.printfln("Failed to decrypt secret");
-                return request.send_plain(500, "Failed to decrypt secret");
-            }
-            pk = heap_alloc_array<unsigned char>(crypto_box_PUBLICKEYBYTES);
-            ret = crypto_scalarmult_base(pk.get(), secret);
-            if (ret < 0) {
-                this->request_cleanup();
-                logger.printfln("Failed to derive public-key");
-                return request.send_plain(500, "Failed to derive public-key");
-            }
-        } else if (!doc["public_key"].isNull()) {
-            pk = decode_base64(doc["public_key"], crypto_box_PUBLICKEYBYTES);
-            if (pk == nullptr) {
-                this->request_cleanup();
-                return request.send_plain(500, "Low memory");
-            }
-        } else {
-            this->request_cleanup();
-            return request.send_plain(400, "No public key provided");
-        }
-
-        const String &note = doc["note"];
-        size_t encrypted_note_size = note.length() + crypto_box_SEALBYTES;
-        size_t bs64_note_size = 4 * ((note.length() + crypto_box_SEALBYTES) / 3) + 5;
-        const String &name = api.getState("info/display_name")->get("display_name")->asString();
-        size_t encrypted_name_size = name.length() + crypto_box_SEALBYTES;
-        size_t bs64_name_size = 4 * (encrypted_name_size / 3) + 5;
-        size_t json_size = 4500 + bs64_note_size + bs64_name_size;
-        auto json = heap_alloc_array<char>(json_size);
-        if (json == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-
-        TFJsonSerializer serializer{json.get(), json_size};
-        serializer.addObject();
-
-        std::unique_ptr<uint8_t[]> encrypted_note = heap_alloc_array<uint8_t>(encrypted_note_size);
-        if (encrypted_note == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-
-        if (crypto_box_seal(encrypted_note.get(), reinterpret_cast<const unsigned char *>(note.c_str()), note.length(), pk.get())) {
-            this->request_cleanup();
-            return request.send_plain(500, "Failed to encrypt note");
-        }
-
-        auto bs64_note = heap_alloc_array<char>(bs64_note_size);
-        size_t olen;
-        mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_note.get()),
-                              bs64_note_size,
-                              &olen,
-                              encrypted_note.get(),
-                              note.length() + crypto_box_SEALBYTES);
-
-        serializer.addMemberString("note", bs64_note.get());
-
-        std::unique_ptr<uint8_t[]> encrypted_name = heap_alloc_array<uint8_t>(encrypted_name_size);
-        if (encrypted_name == nullptr) {
-            this->request_cleanup();
-            return request.send_plain(500, "Low memory");
-        }
-
-        if (crypto_box_seal(encrypted_name.get(), reinterpret_cast<const unsigned char *>(name.c_str()), name.length(), pk.get())) {
-            this->request_cleanup();
-            return request.send_plain(500, "Failed to encrypt name");
-        }
-
-        auto bs64_name = heap_alloc_array<char>(bs64_name_size);
-        mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_name.get()), bs64_name_size, &olen, encrypted_name.get(), encrypted_name_size);
-
-        serializer.addMemberString("charger_name", bs64_name.get());
-
-        serializer.addMemberString("charger_id", config.get("uuid")->asEphemeralCStr());
-        serializer.addMemberString("charger_password", config.get("password")->asEphemeralCStr());
-        if (email != "null") {
-            serializer.addMemberString("email", email.c_str());
-        }
-        if (uuid != "null") {
-            serializer.addMemberString("user_uuid", uuid.c_str());
-        }
-
-        serializer.addMemberObject("user_auth");
-
-        if (!doc["login_key"].isNull()) {
-            serializer.addMemberString("LoginKey", doc["login_key"]);
-        } else if (!doc["auth_token"].isNull()) {
-            serializer.addMemberString("AuthToken", doc["auth_token"]);
-        } else {
-            this->request_cleanup();
-            return request.send_plain(400, "No login key or auth token provided");
-        }
-        serializer.endObject();
-
-        serializer.addMemberArray("wg_keys");
-        int32_t i = 0;
-        for (auto key : doc["wg_keys"].as<JsonArray>()) {
-            serializer.addObject();
-            int32_t connection_number = (next_user_id - 1) * OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER() + i;
-            serializer.addMemberStringF("charger_address", "10.123.%li.2", connection_number);
-            serializer.addMemberStringF("web_address", "10.123.%li.3", connection_number);
-            serializer.addMemberString("charger_public", key["charger_public"]);
-
-            const String psk = key["psk"];
-            uint8_t encrypted_psk[44 + crypto_box_SEALBYTES];
-            if (crypto_box_seal(encrypted_psk, reinterpret_cast<const unsigned char *>(psk.c_str()), 44, pk.get())) {
-                this->request_cleanup();
-                return request.send_plain(500, "Failed to encrypt psk");
-            }
-            serializer.addMemberArray("psk");
-            for (size_t a = 0; a < ARRAY_SIZE(encrypted_psk); a++) {
-                serializer.addNumber(encrypted_psk[a]);
-            }
-            serializer.endArray();
-
-            const String web_private = key["web_private"];
-            uint8_t encrypted_web_private[44 + crypto_box_SEALBYTES];
-            if (crypto_box_seal(encrypted_web_private, reinterpret_cast<const unsigned char *>(web_private.c_str()), 44, pk.get())) {
-                this->request_cleanup();
-                return request.send_plain(500, "Failed to encrypt web_private");
-            }
-            serializer.addMemberArray("web_private");
-            for (size_t a = 0; a < ARRAY_SIZE(encrypted_web_private); a++) {
-                serializer.addNumber(encrypted_web_private[a]);
-            }
-            serializer.endArray();
-
-            serializer.addMemberNumber("connection_no", connection_number);
-            i++;
-            serializer.endObject();
-        }
-        serializer.endArray();
-        serializer.endObject();
-        uint32_t size = serializer.end();
-
-        const String url = construct_relay_url(config, "/api/allow_user");
-
-        std::queue<WgKey> key_cache;
-        int a = 0;
-        for (const auto key : doc["wg_keys"].as<JsonArray>()) {
-            key_cache.push(WgKey{key["charger_private"], key["psk"], key["web_public"]});
-            ++a;
-            // Ignore rest of keys if there were sent more than we support.
-            if (a == OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER())
-                break;
-        }
-
-        uint8_t public_key[50];
-        mbedtls_base64_encode(public_key, sizeof(public_key), &olen, pk.get(), crypto_box_PUBLICKEYBYTES);
-        const String pub_key(public_key, olen);
-
-        if (https_client == nullptr) {
-            https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
-        }
-
-        update_registration_state(RegistrationState::InProgress);
-
-        https_client->set_header("Content-Type", "application/json");
-        auto next_stage = [this, key_cache = std::move(key_cache), pub_key = std::move(pub_key), next_user_id, email = std::move(email)](const Config &/*cfg*/) mutable {
-            this->parse_add_user(key_cache, pub_key, email, next_user_id);
-        };
-
-        this->run_request_with_next_stage(url, HTTP_METHOD_PUT, json.get(), size, config, std::move(next_stage));
 
         return request.send_plain(200);
     });
@@ -954,14 +1717,14 @@ void RemoteAccess::register_urls()
         size_t content_len = 0;
         if (uint16_t s = validate_http_body(request, content_len)) {
             // Intentionally no request_cleanup() here, preserving previous behavior
-            return request.send_plain(s, s == 400 ? "Empty request body" : "Request body too large");
+            return request.send_plain(s, s == 400 ? ERR_EMPTY_BODY : ERR_BODY_TOO_LARGE);
         }
         std::unique_ptr<char[]> req_body = heap_alloc_array<char>(content_len);
         if (req_body == nullptr) {
-            return request.send_plain(500, "Low memory");
+            return request.send_plain(500, ERR_LOW_MEMORY);
         }
         if (request.receive(req_body.get(), content_len) <= 0) {
-            return request.send_plain(500, "Failed to read request body");
+            return request.send_plain(500, ERR_READ_REQUEST_BODY);
         }
 
         // TODO: use TFJsonDeserializer?
@@ -972,7 +1735,7 @@ void RemoteAccess::register_urls()
 
             if (error) {
                 char err_str[64];
-                snprintf(err_str, sizeof(err_str), "Failed to deserialize request body: %s", error.c_str());
+                snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_REQUEST_BODY, error.c_str());
                 return request.send_plain(400, err_str);
             }
         }
@@ -986,51 +1749,10 @@ void RemoteAccess::register_urls()
             idx++;
         }
         if (idx >= config.get("users")->count()) {
-            return request.send_plain(400, "User does not exist");
+            return request.send_plain(400, ERR_USER_DOES_NOT_EXIST);
         }
 
-        config.get("users")->remove(idx);
-        for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
-            remove_key(req_id, i);
-        }
-
-        bool one_left = false;
-        for (const auto &user : config.get("users")) {
-            if (user.get("id")->asUint8() != 255) {
-                one_left = true;
-                break;
-            }
-        }
-
-        if (!one_left) {
-            char json[256];
-            TFJsonSerializer serializer{json, sizeof(json)};
-            serializer.addObject();
-            serializer.addMemberString("uuid", config.get("uuid")->asEphemeralCStr());
-            serializer.addMemberString("password", config.get("password")->asEphemeralCStr());
-            serializer.endObject();
-            size_t json_size = serializer.end();
-
-            if (https_client == nullptr) {
-                https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
-            }
-            https_client->set_header("Content-Type", "application/json");
-
-            const String url = construct_relay_url(config, "/api/selfdestruct");
-            run_request_with_next_stage(url, HTTP_METHOD_DELETE, json, json_size, config, [this](const Config &/*cfg*/) {
-                this->request_cleanup();
-            });
-
-            remove_key(0, 0);
-
-            config.get("enable")->updateBool(false);
-        }
-
-        API::writeConfig("remote_access/config", &config);
-
-        if (!one_left) {
-            task_scheduler.scheduleOnce([this]() { this->apply_config(); });
-        }
+        this->remove_user(req_id);
 
         return request.send_plain(200);
     });
@@ -1039,7 +1761,6 @@ void RemoteAccess::register_urls()
         return;
     }
 
-    // Check if NTP sync is disabled and log a warning
     const Config *ntp_config = api.getState("ntp/config", false);
     if (ntp_config != nullptr && !ntp_config->get("enable")->asBool()) {
         logger.printfln("WARNING: Remote Access is enabled but NTP sync is disabled.");
@@ -1104,12 +1825,12 @@ void RemoteAccess::start_timeout_task()
 {
     const millis_t random_delay = millis_t{esp_random() % 4096};
     this->timeout_task_id = task_scheduler.scheduleWithFixedDelay([this]() {
-        // Check if we got unlucky timing and management request ran
-        // without the management connection getting connected afterwards
+        // Catches the case where the management request finished but the
+        // management connection never became alive afterwards.
         if (deadline_elapsed(this->last_mgmt_alive + 60_s) && this->management_request_done) {
             logger.printfln("Management connection timed out");
 
-            // Reset the timeout to prevent log and reconnect spamming
+            // Reset the timeout to prevent log and reconnect spamming.
             this->last_mgmt_alive = now_us();
             this->management_request_done = false;
         }
@@ -1126,15 +1847,13 @@ void RemoteAccess::apply_config()
         this->task_id = 0;
     }
 
-    // Cancel management polling task if running.
     if (this->management_task_id) {
         task_scheduler.cancel(this->management_task_id);
         this->management_task_id = 0;
     }
 
-    // Tear down the management WireGuard tunnel and all remote connections.
     if (this->management != nullptr) {
-        in_seq_number = 0;
+        in_seq_number_valid = false;
         this->close_all_remote_connections();
         if (inner_socket >= 0) {
             close(inner_socket);
@@ -1143,7 +1862,6 @@ void RemoteAccess::apply_config()
         this->management = nullptr;
     }
 
-    // Reset state flags.
     this->management_auth_failed = false;
     this->management_request_failed = false;
     this->management_request_done = false;
@@ -1157,7 +1875,6 @@ void RemoteAccess::apply_config()
             }
         }, random_delay, 30_s + random_delay);
     } else {
-        // Reset connection state to disconnected.
         for (uint8_t i = 0; i < MAX_USER_CONNECTIONS + 1; i++) {
             connection_state.get(i)->get("state")->updateEnum(ConnectionState::Disconnected);
         }
@@ -1241,8 +1958,12 @@ void RemoteAccess::run_request_with_next_stage(const String &url,
                                 logger.printfln("Management request failed with HTTP-Error-Code %i", event->error_http_status);
                             }
                         } else {
+                            // Translate the upstream HTTP status code into a translation
+                            // key so the frontend can render a localized message. The raw
+                            // status code is appended after a newline so it can still be
+                            // surfaced (e.g. for logging) if no translation is available.
                             char err_buf[64];
-                            snprintf(err_buf, sizeof(err_buf), "Received status-code %i", event->error_http_status);
+                            snprintf(err_buf, sizeof(err_buf), "%s\n%i", ERR_RECEIVED_STATUS_CODE, event->error_http_status);
                             update_registration_state(RegistrationState::Error, String(err_buf));
                         }
                         this->cleanup_after();
@@ -1286,8 +2007,11 @@ void RemoteAccess::run_request_with_next_stage(const String &url,
                                 logger.printfln("Management request failed with internal error: %s (%u)", translate_error(event), static_cast<uint8_t>(event->error));
                             }
                         } else {
+                            // Send the translation key with the translated error string and
+                            // numeric error code appended after a newline. The frontend
+                            // translates the key and uses the appended detail as fallback.
                             char err_buf[128];
-                            snprintf(err_buf, sizeof(err_buf), "%s (error code %u)", translate_error(event), static_cast<uint8_t>(event->error));
+                            snprintf(err_buf, sizeof(err_buf), "%s\n%s (%u)", ERR_HTTP_CLIENT_ERROR, translate_error(event), static_cast<uint8_t>(event->error));
                             update_registration_state(RegistrationState::Error, String(err_buf));
                         }
                         this->cleanup_after();
@@ -1297,7 +2021,7 @@ void RemoteAccess::run_request_with_next_stage(const String &url,
                 break;
 
             case AsyncHTTPSClientEventType::Aborted:
-                update_registration_state(RegistrationState::Error, String("Request was aborted"));
+                update_registration_state(RegistrationState::Error, String(ERR_REQUEST_ABORTED));
                 this->cleanup_after();
                 break;
 
@@ -1354,12 +2078,12 @@ void RemoteAccess::parse_login_salt()
         StaticJsonDocument<1024> doc;
         DeserializationError error = deserializeJson(doc, response_body.c_str(), response_body.length());
         if (error) {
-            update_registration_state(RegistrationState::Error, String("Error while deserializing login-salt"));
+            update_registration_state(RegistrationState::Error, String(ERR_DESERIALIZE_LOGIN_SALT));
             this->request_cleanup();
             return;
         }
     if (!parse_array_from_json(doc.as<JsonArrayConst>(), login_salt, ARRAY_SIZE(login_salt))) {
-            update_registration_state(RegistrationState::Error, String("Invalid login-salt array"));
+            update_registration_state(RegistrationState::Error, String(ERR_INVALID_LOGIN_SALT_ARRAY));
             this->request_cleanup();
             return;
         }
@@ -1369,7 +2093,7 @@ void RemoteAccess::parse_login_salt()
     char base64[65] = {};
     size_t bytes_written;
     if (mbedtls_base64_encode(reinterpret_cast<uint8_t *>(base64), sizeof(base64), &bytes_written, login_salt, ARRAY_SIZE(login_salt)) != 0) {
-        update_registration_state(RegistrationState::Error, String("Error while encoding login-salt"));
+        update_registration_state(RegistrationState::Error, String(ERR_ENCODE_LOGIN_SALT));
         this->request_cleanup();
         return;
     }
@@ -1389,7 +2113,7 @@ void RemoteAccess::login(const Config &user_config, const String &login_key)
     uint8_t key[24] = {};
     size_t written;
     if (mbedtls_base64_decode(key, 24, &written, reinterpret_cast<const uint8_t *>(login_key.c_str()), login_key.length()) != 0) {
-        update_registration_state(RegistrationState::Error, String("Error while decoding login-salt"));
+        update_registration_state(RegistrationState::Error, String(ERR_DECODE_LOGIN_SALT));
         this->request_cleanup();
         return;
     }
@@ -1423,7 +2147,7 @@ void RemoteAccess::parse_secret()
         DeserializationError error = deserializeJson(doc, response_body.c_str());
         if (error) {
             char err_str[64];
-            snprintf(err_str, sizeof(err_str), "Error while deserializing Secret: %s", error.c_str());
+            snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_SECRET, error.c_str());
             update_registration_state(RegistrationState::Error, String(err_str));
             this->request_cleanup();
             return;
@@ -1433,14 +2157,14 @@ void RemoteAccess::parse_secret()
 
     encrypted_secret = heap_alloc_array<uint8_t>(crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES);
     if (encrypted_secret == nullptr) {
-        update_registration_state(RegistrationState::Error, String("Low memory"));
+        update_registration_state(RegistrationState::Error, String(ERR_LOW_MEMORY));
         this->request_cleanup();
         return;
     }
     {
         uint8_t secret_buf[crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES];
     if (!parse_array_from_json(doc["secret"].as<JsonArrayConst>(), secret_buf, crypto_box_SECRETKEYBYTES + crypto_secretbox_MACBYTES)) {
-            update_registration_state(RegistrationState::Error, String("Invalid secret array"));
+            update_registration_state(RegistrationState::Error, String(ERR_INVALID_SECRET_ARRAY));
             this->request_cleanup();
             return;
         }
@@ -1448,15 +2172,15 @@ void RemoteAccess::parse_secret()
     }
 
     secret_nonce = heap_alloc_array<uint8_t>(crypto_secretbox_NONCEBYTES);
-    if (encrypted_secret == nullptr) {
-        update_registration_state(RegistrationState::Error, String("Low memory"));
+    if (secret_nonce == nullptr) {
+        update_registration_state(RegistrationState::Error, String(ERR_LOW_MEMORY));
         this->request_cleanup();
         return;
     }
     {
         uint8_t nonce_buf[crypto_secretbox_NONCEBYTES];
     if (!parse_array_from_json(doc["secret_nonce"].as<JsonArrayConst>(), nonce_buf, crypto_secretbox_NONCEBYTES)) {
-            update_registration_state(RegistrationState::Error, String("Invalid secret_nonce array"));
+            update_registration_state(RegistrationState::Error, String(ERR_INVALID_SECRET_NONCE_ARRAY));
             this->request_cleanup();
             return;
         }
@@ -1465,14 +2189,14 @@ void RemoteAccess::parse_secret()
 
     uint8_t secret_salt[48];
     if (!parse_array_from_json(doc["secret_salt"].as<JsonArrayConst>(), secret_salt, 48)) {
-        update_registration_state(RegistrationState::Error, String("Invalid secret_salt array"));
+        update_registration_state(RegistrationState::Error, String(ERR_INVALID_SECRET_SALT_ARRAY));
         this->request_cleanup();
         return;
     }
     uint8_t encoded_secret_salt[65] = {};
     size_t olen = 0;
     if (mbedtls_base64_encode(encoded_secret_salt, ARRAY_SIZE(encoded_secret_salt), &olen, secret_salt, ARRAY_SIZE(secret_salt)) != 0) {
-        update_registration_state(RegistrationState::Error, String("Error while encoding secret-salt"));
+        update_registration_state(RegistrationState::Error, String(ERR_ENCODE_SECRET_SALT));
         this->request_cleanup();
         return;
     }
@@ -1480,21 +2204,21 @@ void RemoteAccess::parse_secret()
     update_registration_state(RegistrationState::Success, String(reinterpret_cast<char *>(encoded_secret_salt)));
 }
 
-void RemoteAccess::parse_registration(const Config &user_config, std::queue<WgKey> &keys, const String &public_key)
+void RemoteAccess::parse_registration(const Config &user_config, std::queue<WgKey> &keys, const String &public_key, const String &email, bool is_service_token)
 {
     StaticJsonDocument<256> resp_doc;
     DeserializationError error = deserializeJson(resp_doc, response_body.begin(), response_body.length());
 
     if (error) {
         char err_str[64];
-        snprintf(err_str, sizeof(err_str), "Error while deserializing registration response: %s", error.c_str());
+        snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_REGISTRATION, error.c_str());
         update_registration_state(RegistrationState::Error, String(err_str));
         this->request_cleanup();
         return;
     }
 
     if (resp_doc["charger_uuid"] == "null" || resp_doc["charger_password"] == "null" || resp_doc["management_pub"] == "null") {
-        update_registration_state(RegistrationState::Error, String("Missing fields in registration response"));
+        update_registration_state(RegistrationState::Error, String(ERR_MISSING_REGISTRATION_FIELDS));
         this->request_cleanup();
         return;
     }
@@ -1524,10 +2248,14 @@ void RemoteAccess::parse_registration(const Config &user_config, std::queue<WgKe
         esp_system_abort("Expected 'users' to be empty");
     }
     auto new_user = users->add();
-    new_user->get("email")->updateString(user_config.get("email")->asString());
+    new_user->get("email")->updateString(email);
     new_user->get("id")->updateUint(1);
     new_user->get("public_key")->updateString(public_key);
     new_user->get("uuid")->updateString(resp_doc["user_id"]);
+
+    if (is_service_token) {
+        this->config.get("service_token_user_uuid")->updateString(resp_doc["user_id"]);
+    }
 
     API::writeConfig("remote_access/config", &this->config);
     this->apply_config();
@@ -1535,7 +2263,7 @@ void RemoteAccess::parse_registration(const Config &user_config, std::queue<WgKe
     this->request_cleanup();
 }
 
-void RemoteAccess::parse_add_user(std::queue<WgKey> &key_cache, const String &pub_key, const String &email, uint8_t next_user_id)
+void RemoteAccess::parse_add_user(std::queue<WgKey> &key_cache, const String &pub_key, const String &email, uint8_t next_user_id, bool is_service_token)
 {
     for (uint8_t i = 0; !key_cache.empty() && i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++, key_cache.pop()) {
         const WgKey &key = key_cache.front();
@@ -1547,14 +2275,14 @@ void RemoteAccess::parse_add_user(std::queue<WgKey> &key_cache, const String &pu
 
     if (error) {
         char err_str[64];
-        snprintf(err_str, sizeof(err_str), "Error while deserializing add user response: %s", error.c_str());
+        snprintf(err_str, sizeof(err_str), "%s\n%s", ERR_DESERIALIZE_ADD_USER, error.c_str());
         update_registration_state(RegistrationState::Error, String(err_str));
         this->request_cleanup();
         return;
     }
 
     if (resp_doc["user_id"] == "null") {
-        update_registration_state(RegistrationState::Error, String("User ID missing in response"));
+        update_registration_state(RegistrationState::Error, String(ERR_USER_ID_MISSING));
         this->request_cleanup();
         return;
     }
@@ -1563,8 +2291,185 @@ void RemoteAccess::parse_add_user(std::queue<WgKey> &key_cache, const String &pu
     new_user->get("id")->updateUint(next_user_id);
     new_user->get("public_key")->updateString(pub_key);
     new_user->get("uuid")->updateString(resp_doc["user_id"]);
+
+    if (is_service_token) {
+        this->config.get("service_token_user_uuid")->updateString(resp_doc["user_id"]);
+    }
+
     api.writeConfig("remote_access/config", &this->config);
     update_registration_state(RegistrationState::Success);
+}
+
+// Build the /api/allow_user relay request: generate on-device WireGuard keys
+// for the new user tunnels, seal them with pk, serialize the JSON payload and
+// dispatch it. The response is consumed by parse_add_user. Shared by
+// /remote_access/add_user (auth-flow) and /remote_access/service_token_register
+// (handled inside parse_service_token when the device is already registered).
+String RemoteAccess::allow_user_at_relay(const unsigned char *pk,
+                                          const String &email,
+                                          const String &user_uuid,
+                                          const String &login_key,
+                                          const String &auth_token,
+                                          const String &note,
+                                          uint8_t next_user_id,
+                                          bool is_service_token)
+{
+    if (sodium_init() < 0) {
+        logger.printfln("Failed to initialize libsodium");
+        return String(ERR_FAILED_TO_INIT_CRYPTO);
+    }
+
+    // Generate one keypair set per user-tunnel slot on-device. The
+    // charger-side private/public pair plus the relay-side public key are
+    // stored locally; the charger-side public key and the (sealed) relay-side
+    // private key plus the shared PSK are forwarded to the relay. See
+    // generate_wg_key for the per-tunnel key generation.
+    std::vector<WgKey> charger_keys;
+    std::vector<WgKey> relay_keys;
+    charger_keys.reserve(OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER());
+    relay_keys.reserve(OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER());
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        WgKey charger;
+        WgKey relay;
+        if (!generate_wg_key(charger) || !generate_wg_key(relay)) {
+            return String(ERR_GENERATE_WG_KEY);
+        }
+        // A single PSK is shared by both endpoints of one tunnel.
+        relay.psk = charger.psk;
+        charger_keys.push_back(std::move(charger));
+        relay_keys.push_back(std::move(relay));
+    }
+
+    const String &name = api.getState("info/display_name")->get("display_name")->asString();
+    size_t encrypted_note_size = note.length() + crypto_box_SEALBYTES;
+    size_t bs64_note_size = 4 * (encrypted_note_size / 3) + 5;
+    size_t encrypted_name_size = name.length() + crypto_box_SEALBYTES;
+    size_t bs64_name_size = 4 * (encrypted_name_size / 3) + 5;
+    size_t json_size = 4500 + bs64_note_size + bs64_name_size;
+    auto json = heap_alloc_array<char>(json_size);
+    if (json == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+
+    TFJsonSerializer serializer{json.get(), json_size};
+    serializer.addObject();
+
+    std::unique_ptr<uint8_t[]> encrypted_note = heap_alloc_array<uint8_t>(encrypted_note_size);
+    if (encrypted_note == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+
+    if (crypto_box_seal(encrypted_note.get(), reinterpret_cast<const unsigned char *>(note.c_str()), note.length(), pk)) {
+        return String(ERR_ENCRYPT_NOTE);
+    }
+
+    auto bs64_note = heap_alloc_array<char>(bs64_note_size);
+    size_t olen;
+    mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_note.get()),
+                          bs64_note_size,
+                          &olen,
+                          encrypted_note.get(),
+                          note.length() + crypto_box_SEALBYTES);
+
+    serializer.addMemberString("note", bs64_note.get());
+
+    std::unique_ptr<uint8_t[]> encrypted_name = heap_alloc_array<uint8_t>(encrypted_name_size);
+    if (encrypted_name == nullptr) {
+        return String(ERR_LOW_MEMORY);
+    }
+
+    if (crypto_box_seal(encrypted_name.get(), reinterpret_cast<const unsigned char *>(name.c_str()), name.length(), pk)) {
+        return String(ERR_ENCRYPT_CHARGER_NAME);
+    }
+
+    auto bs64_name = heap_alloc_array<char>(bs64_name_size);
+    mbedtls_base64_encode(reinterpret_cast<uint8_t *>(bs64_name.get()), bs64_name_size, &olen, encrypted_name.get(), encrypted_name_size);
+
+    serializer.addMemberString("charger_name", bs64_name.get());
+
+    serializer.addMemberString("charger_id", config.get("uuid")->asEphemeralCStr());
+    serializer.addMemberString("charger_password", config.get("password")->asEphemeralCStr());
+    if (email != "null") {
+        serializer.addMemberString("email", email.c_str());
+    }
+    if (user_uuid != "null") {
+        serializer.addMemberString("user_uuid", user_uuid.c_str());
+    }
+
+    serializer.addMemberObject("user_auth");
+    if (!login_key.isEmpty()) {
+        serializer.addMemberString("LoginKey", login_key.c_str());
+    } else if (!auth_token.isEmpty()) {
+        serializer.addMemberString("AuthToken", auth_token.c_str());
+    } else {
+        // Neither credential was supplied; refuse to send a request without
+        // any user_auth credentials.
+        return String(ERR_NO_LOGIN_KEY_OR_TOKEN);
+    }
+    serializer.endObject();
+
+    serializer.addMemberArray("wg_keys");
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        const WgKey &charger = charger_keys[i];
+        const WgKey &relay = relay_keys[i];
+        serializer.addObject();
+        int32_t connection_number = (next_user_id - 1) * OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER() + i;
+        serializer.addMemberString("charger_address", MULTICAST_ADDRESS);
+        serializer.addMemberString("web_address", random_remote_access_address().toString().c_str());
+        serializer.addMemberString("charger_public", charger.pub.c_str());
+
+        uint8_t encrypted_psk[44 + crypto_box_SEALBYTES];
+        if (crypto_box_seal(encrypted_psk, reinterpret_cast<const unsigned char *>(charger.psk.c_str()), 44, pk)) {
+            return String(ERR_ENCRYPT_PSK);
+        }
+        serializer.addMemberArray("psk");
+        for (size_t a = 0; a < ARRAY_SIZE(encrypted_psk); a++) {
+            serializer.addNumber(encrypted_psk[a]);
+        }
+        serializer.endArray();
+
+        uint8_t encrypted_web_private[44 + crypto_box_SEALBYTES];
+        if (crypto_box_seal(encrypted_web_private, reinterpret_cast<const unsigned char *>(relay.priv.c_str()), 44, pk)) {
+            return String(ERR_ENCRYPT_WEB_PRIVATE);
+        }
+        serializer.addMemberArray("web_private");
+        for (size_t a = 0; a < ARRAY_SIZE(encrypted_web_private); a++) {
+            serializer.addNumber(encrypted_web_private[a]);
+        }
+        serializer.endArray();
+
+        serializer.addMemberNumber("connection_no", connection_number);
+        serializer.endObject();
+    }
+    serializer.endArray();
+    serializer.endObject();
+    uint32_t size = serializer.end();
+
+    const String url = construct_relay_url(config, "/api/allow_user");
+
+    std::queue<WgKey> key_cache;
+    for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
+        key_cache.push(WgKey{charger_keys[i].priv, charger_keys[i].psk, relay_keys[i].pub});
+    }
+
+    uint8_t public_key[50];
+    mbedtls_base64_encode(public_key, sizeof(public_key), &olen, pk, crypto_box_PUBLICKEYBYTES);
+    const String pub_key(reinterpret_cast<const char *>(public_key), olen);
+
+    if (https_client == nullptr) {
+        https_client = std::unique_ptr<AsyncHTTPSClient>{new AsyncHTTPSClient(true)};
+    }
+
+    update_registration_state(RegistrationState::InProgress);
+
+    https_client->set_header("Content-Type", "application/json");
+    auto next_stage = [this, key_cache = std::move(key_cache), pub_key = std::move(pub_key), email, next_user_id, is_service_token](const Config &/*cfg*/) mutable {
+        this->parse_add_user(key_cache, pub_key, email, next_user_id, is_service_token);
+    };
+
+    this->run_request_with_next_stage(url, HTTP_METHOD_PUT, json.get(), size, config, std::move(next_stage));
+
+    return String();
 }
 
 #if MODULE_CHARGE_TRACKER_AVAILABLE()
@@ -1583,7 +2488,6 @@ static std::vector<int> find_charge_tracker_configs(const uint8_t user_id) {
 void RemoteAccess::resolve_management()
 {
     if (!this->management_request_allowed) {
-        logger.printfln("Management request not allowed, skipping resolve_management");
         return;
     }
 
@@ -1634,7 +2538,6 @@ void RemoteAccess::resolve_management()
         for (const auto &user : config.get("users")) {
             serializer.addObject();
 
-            // Check if we already have the user_id and use it
             const String &user_id = user.get("uuid")->asString();
             if (user_id.length() != 0) {
                 serializer.addMemberString("user_id", user_id.c_str());
@@ -1644,7 +2547,7 @@ void RemoteAccess::resolve_management()
 
             const String &public_key = user.get("public_key")->asString();
             if (public_key.length() != 0) {
-                auto key = decode_base64(public_key, 32);
+                auto key = decode_base64_key(public_key, crypto_box_PUBLICKEYBYTES);
 
                 auto encrypted_name = heap_alloc_array<uint8_t>(encrypted_name_size);
                 crypto_box_seal(encrypted_name.get(), reinterpret_cast<const unsigned char *>(name.c_str()), name.length(), key.get());
@@ -1715,6 +2618,11 @@ void RemoteAccess::resolve_management()
 
             if (doc["configured_users"][idx] == 0) {
                 uint8_t user_id = user->get("id")->asUint8();
+                if (config.get("service_token_user_uuid")->asString() == user->get("uuid")->asString()) {
+                    config.get("service_token_user_uuid")->updateString("");
+                    config.get("service_token_timestamp_minutes")->updateUint(0);
+                    cancel_service_token_removal();
+                }
                 for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
                     remove_key(user_id, i);
                 }
@@ -1740,10 +2648,24 @@ void RemoteAccess::resolve_management()
 #endif
         }
 
+        if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
+            bool service_user_still_local = false;
+            for (const auto &user : config.get("users")) {
+                if (user.get("uuid")->asString() == config.get("service_token_user_uuid")->asString()) {
+                    service_user_still_local = true;
+                    break;
+                }
+            }
+            if (!service_user_still_local) {
+                config.get("service_token_user_uuid")->updateString("");
+                config.get("service_token_timestamp_minutes")->updateUint(0);
+                cancel_service_token_removal();
+            }
+        }
+
         this->management_request_done = true;
         this->last_mgmt_alive = now_us();
         this->request_cleanup();
-        // Don't reconnect if authentication failed
         if (!this->management_auth_failed) {
             this->start_timeout_task();
             this->connect_management();
@@ -1763,40 +2685,6 @@ void RemoteAccess::cleanup_after()
         0_s);
 }
 
-static int management_filter_in(struct pbuf *packet)
-{
-    // When this function is called it is already ensured that the payload contains a valid ip packet.
-    uint8_t *payload = static_cast<uint8_t *>(packet->payload);
-
-    if (payload[9] != 0x1 && payload[9] != 0x6 && payload[9] != 0x11) {
-        logger.printfln("Management blocked invalid incoming packet with protocol: 0x%X", payload[9]);
-        return ERR_VAL;
-    }
-
-    int ip_header_len = (payload[0] & 0xF) * 4;
-
-    uint16_t dest_port = payload[ip_header_len + 2] << 8;
-    dest_port |= payload[ip_header_len + 3];
-    if (dest_port == 0 || (dest_port != 12345 && dest_port != remote_access.send_port)) {
-        logger.printfln("Management blocked invalid incoming packet with destination port: %i.", dest_port);
-        return ERR_VAL;
-    }
-    return ERR_OK;
-}
-
-static int management_filter_out(struct pbuf *packet)
-{
-    uint8_t *payload = static_cast<uint8_t *>(packet->payload);
-
-    // Allow ICMP (0x1), TCP (0x6) packets, and UDP (0x11)
-    if (payload[9] == 0x1 || payload[9] == 0x6 || payload[9] == 0x11) {
-        return ERR_OK;
-    } else {
-        logger.printfln("Management blocked outgoing packet");
-    }
-    return ERR_VAL;
-}
-
 static bool port_valid(uint16_t port)
 {
     bool port_valid = false;
@@ -1808,7 +2696,6 @@ static bool port_valid(uint16_t port)
     struct sockaddr_in local_addr;
     memset(&local_addr, 0, sizeof(local_addr));
 
-    //local_addr.sin_addr.s_addr = inet_addr("0.0.0.0"); // address already set by memset
     local_addr.sin_family = AF_INET;
     local_addr.sin_port = htons(port);
     int ret = bind(sock, reinterpret_cast<struct sockaddr *>(&local_addr), sizeof(local_addr));
@@ -1819,10 +2706,10 @@ static bool port_valid(uint16_t port)
     return port_valid;
 }
 
-// returning 0 means no free port found
+// Returns 0 if no free port is found.
 static uint16_t find_next_free_port(uint16_t port)
 {
-    // the largest port we call this function with is 51825 so simply adding 100 is safe
+    // The largest port we call this function with is 51825, so adding 100 is safe.
     const uint16_t start_port = port;
     while (!port_valid(port) && port < start_port + 100) {
         port++;
@@ -1846,23 +2733,45 @@ void RemoteAccess::request_cleanup()
 
 int RemoteAccess::send_to_mgmt_server(const void *data, size_t len)
 {
-    if (inner_socket < 0) {
+    sockaddr_in6 dest_addr;
+    if (inner_socket < 0 || !management_socket_address(true, 12345, dest_addr)) {
+        errno = ENOTCONN;
         return -1;
     }
 
-    struct sockaddr_in dest_addr;
-    memset(&dest_addr, 0, sizeof(dest_addr));
-    dest_addr.sin_family = AF_INET;
-    dest_addr.sin_port = htons(12345);
-    dest_addr.sin_addr.s_addr = inet_addr("10.123.123.3");
-
     return sendto(inner_socket, data, len, 0,
-                  reinterpret_cast<struct sockaddr *>(&dest_addr), sizeof(dest_addr));
+                  reinterpret_cast<const struct sockaddr *>(&dest_addr), sizeof(dest_addr));
 }
 
 bool RemoteAccess::is_mgmt_connected() const
 {
-    return management != nullptr && management_request_done && inner_socket >= 0;
+    sockaddr_in6 peer;
+    return management != nullptr && management_request_done && inner_socket >= 0 &&
+           management_socket_address(true, 12345, peer);
+}
+
+std::unique_ptr<RemoteAccessTunnel> RemoteAccess::create_tunnel(uint8_t slot, uint16_t local_port, const char *remote_host,
+                                                             const char *private_key, const char *psk, const char *remote_public_key)
+{
+    const IPAddress any(IPv4); // No inner IPv4 address or default route.
+    const IPAddress mask{255,255,255,255};
+    auto tunnel = std::make_unique<RemoteAccessTunnel>(slot);
+    const bool started = tunnel->begin(any, mask, local_port, any, private_key, remote_host, remote_public_key, 51820,
+                                      any, mask, false, psk,
+                                      RemoteAccessTunnel::input_filter(slot), RemoteAccessTunnel::output_filter(slot),
+                                      [](uint8_t peer_index, bool up, const ip_addr_t *addr, uint16_t port, void *user_data) {
+        if (peer_index != 0) // Currently only one peer is supported.
+            return;
+        const uint8_t tunnel_slot = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(user_data));
+        const uint8_t conn_idx = tunnel_slot == RemoteAccessTunnel::MANAGEMENT_SLOT ? 255 : tunnel_slot;
+        task_scheduler.scheduleOnce([conn_idx, peer_index, up, addr_cpy = *addr, port]() {
+            remote_access.update_peer_info(conn_idx, peer_index, up, &addr_cpy, port);
+        });
+    }, reinterpret_cast<void *>(static_cast<uintptr_t>(slot)), config.get("mtu")->asUint16());
+    if (!started || !tunnel->configure_ipv6()) {
+        return nullptr;
+    }
+    return tunnel;
 }
 
 void RemoteAccess::connect_management()
@@ -1876,20 +2785,19 @@ void RemoteAccess::connect_management()
             5_s);
         return;
     }
+    // A reconnect gets a fresh address, so its socket must be rebound as well.
+    if (inner_socket >= 0) {
+        close(inner_socket);
+        inner_socket = -1;
+    }
+    send_port = 0;
     management = nullptr;
 
-    const IPAddress internal_ip     { 10,123,123,2};
-    const IPAddress internal_subnet {255,255,255,0};
-    const IPAddress internal_gateway{ 10,123,123,1};
-    const IPAddress allowed_ip      (IPv4); // 0.0.0.0
-    const IPAddress allowed_subnet  (IPv4); // 0.0.0.0
+    auto key_buf = heap_alloc_array<char>(3 * (WG_NULL_TERMINATED_KEY_LENGTH));
+    char *private_key       = key_buf.get() + 0 * (WG_NULL_TERMINATED_KEY_LENGTH);
+    char *psk               = key_buf.get() + 1 * (WG_NULL_TERMINATED_KEY_LENGTH);
+    char *remote_public_key = key_buf.get() + 2 * (WG_NULL_TERMINATED_KEY_LENGTH);
 
-    auto key_buf = heap_alloc_array<char>(3 * (WG_KEY_LENGTH + 1));
-    char *private_key       = key_buf.get() + 0 * (WG_KEY_LENGTH + 1);
-    char *psk               = key_buf.get() + 1 * (WG_KEY_LENGTH + 1);
-    char *remote_public_key = key_buf.get() + 2 * (WG_KEY_LENGTH + 1);
-
-    // WireGuard decodes those (base64 encoded) keys and stores them.
     if (!get_key(0, 0, private_key, psk, remote_public_key)) {
         logger.printfln("Can't connect to management server: no WireGuard key installed!");
         return;
@@ -1900,40 +2808,24 @@ void RemoteAccess::connect_management()
 
     logger.printfln("Connecting to Management WireGuard peer %s:51820", remote_host);
 
-    management = std::make_unique<WireGuard>();
-
     const uint16_t local_port = find_next_free_port(51820);
     if (local_port == 0) {
         logger.printfln("No free port found for management connection");
+        management_request_done = false;
+        return;
+    }
+    management = create_tunnel(RemoteAccessTunnel::MANAGEMENT_SLOT, local_port, remote_host, private_key, psk, remote_public_key);
+    if (management == nullptr) {
+        logger.printfln("Failed to configure management WireGuard tunnel");
+        management_request_done = false;
         return;
     }
     this->setup_inner_socket();
-    // management->begin copys the keys.
-    management->begin(internal_ip,
-                      internal_subnet,
-                      local_port,
-                      internal_gateway,
-                      private_key,
-                      remote_host,
-                      remote_public_key,
-                      51820,
-                      allowed_ip,
-                      allowed_subnet,
-                      false,
-                      psk,
-                      &management_filter_in,
-                      &management_filter_out,
-                      [](uint8_t peer_index, bool up, const ip_addr_t *addr, uint16_t port, void *user_data) {
-                        // Currently only one peer is supported.
-                        if (peer_index != 0)
-                            return;
-
-                        task_scheduler.scheduleOnce([peer_index, up, addr_cpy=*addr, port]() {
-                            remote_access.update_peer_info(255, peer_index, up, &addr_cpy, port);
-                        });
-                      },
-                      nullptr,
-                      config.get("mtu")->asUint16());
+    if (inner_socket < 0) {
+        management = nullptr;
+        management_request_done = false;
+        return;
+    }
 
     if (!management_task_id) {
         management_task_id = task_scheduler.scheduleWithFixedDelay(
@@ -1944,28 +2836,27 @@ void RemoteAccess::connect_management()
     }
 }
 
-void RemoteAccess::connect_remote_access(uint8_t i, uint16_t local_port)
+void RemoteAccess::connect_remote_access(uint8_t i, uint16_t local_port, const ip_addr_t &endpoint)
 {
     struct timeval tv;
     if (!rtc.clock_synced(&tv)) {
         task_scheduler.scheduleOnce(
-            [this, i, local_port]() {
-                this->connect_remote_access(i, local_port);
+            [this, i, local_port, endpoint]() {
+                this->connect_remote_access(i, local_port, endpoint);
             },
             5_s);
         return;
     }
 
-    const IPAddress internal_ip     { 10,123,  i,2};
-    const IPAddress internal_subnet {255,255,255,0};
-    const IPAddress internal_gateway{ 10,123,  i,1};
-    const IPAddress allowed_ip      (IPv4); // 0.0.0.0
-    const IPAddress allowed_subnet  (IPv4); // 0.0.0.0
-
     // WireGuard decodes those (base64 encoded) keys and stores them.
-    char private_key[WG_KEY_LENGTH + 1];
-    char psk[WG_KEY_LENGTH + 1];
-    char remote_public_key[WG_KEY_LENGTH + 1];
+    char private_key[WG_NULL_TERMINATED_KEY_LENGTH];
+    char psk[WG_NULL_TERMINATED_KEY_LENGTH];
+    char remote_public_key[WG_NULL_TERMINATED_KEY_LENGTH];
+    defer {
+        sodium_memzero(private_key, std::size(private_key));
+        sodium_memzero(psk, std::size(psk));
+        sodium_memzero(remote_public_key, std::size(remote_public_key));
+    };
 
     uint8_t conn_id = i % OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER();
     uint8_t user_id = i / OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER();
@@ -1974,8 +2865,10 @@ void RemoteAccess::connect_remote_access(uint8_t i, uint16_t local_port)
         return;
     }
 
-    // Only used for BLOCKING! DNS resolve. TODO Make this non-blocking in Wireguard-ESP32-Arduino/src/WireGuard.cpp!
-    const char *remote_host = config.get("relay_host")->asUnsafeCStr();
+    // Reuse the address resolved for port discovery. Passing the hostname to
+    // begin() would run another blocking DNS lookup on the main task.
+    char remote_host[INET_ADDRSTRLEN];
+    ip4addr_ntoa_r(ip_2_ip4(&endpoint), remote_host, sizeof(remote_host));
 
     uint8_t conn_idx = get_connection(i);
     if (conn_idx == 255) {
@@ -1983,34 +2876,10 @@ void RemoteAccess::connect_remote_access(uint8_t i, uint16_t local_port)
         return;
     }
     remote_connections[conn_idx].id = i;
-    remote_connections[conn_idx].conn = std::make_unique<WireGuard>();
-
-    remote_connections[conn_idx].conn->begin(internal_ip,
-                   internal_subnet,
-                   local_port,
-                   internal_gateway,
-                   private_key,
-                   remote_host,
-                   remote_public_key,
-                   51820,
-                   allowed_ip,
-                   allowed_subnet,
-                   false,
-                   psk,
-                   nullptr,
-                   nullptr,
-                   [](uint8_t peer_index, bool up, const ip_addr_t *addr, uint16_t port, void *user_data) {
-                    // Currently only one peer is supported.
-                    if (peer_index != 0)
-                        return;
-                    uint8_t connection_idx = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(user_data));
-
-                    task_scheduler.scheduleOnce([connection_idx, peer_index, up, addr_cpy=*addr, port]() {
-                        remote_access.update_peer_info(connection_idx, peer_index, up, &addr_cpy, port);
-                    });
-                   },
-                   reinterpret_cast<void *>(conn_idx),
-                   config.get("mtu")->asUint16());
+    remote_connections[conn_idx].conn = create_tunnel(conn_idx, local_port, remote_host, private_key, psk, remote_public_key);
+    if (remote_connections[conn_idx].conn == nullptr) {
+        logger.printfln("Failed to configure user WireGuard tunnel %hhu", i);
+    }
 
     update_connection_state(conn_idx, user_id, conn_id, ConnectionState::Disconnected);
 }
@@ -2041,7 +2910,7 @@ void RemoteAccess::update_peer_info(uint8_t conn_idx, uint8_t peer_index, bool u
                 task_scheduler.cancel(this->timeout_task_id);
                 this->timeout_task_id = 0;
             } else {
-                in_seq_number = 0;
+                in_seq_number_valid = false;
                 this->management_request_done = false;
                 logger.printfln("Management connection disconnected");
                 // Close all remote access connections when management connection is lost
@@ -2078,19 +2947,20 @@ void RemoteAccess::setup_inner_socket()
         return;
     }
 
-    inner_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    inner_socket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
     if (inner_socket < 0) {
         logger.printfln("Failed to create inner socket: %s (%i)", strerror(errno), errno);
         return;
     }
 
-    struct sockaddr_in local_addr;
-    memset(&local_addr, 0, sizeof(local_addr));
-
-    //local_addr.sin_addr.s_addr = inet_addr("0.0.0.0"); // address is already set by memset
-    local_addr.sin_family = AF_INET;
-    local_addr.sin_port = htons(12345);
-    int ret = bind(inner_socket, reinterpret_cast<struct sockaddr *>(&local_addr), sizeof(local_addr));
+    sockaddr_in6 local_addr;
+    if (!management_socket_address(false, 12345, local_addr)) {
+        logger.printfln("Cannot bind management socket: tunnel address is not configured");
+        close(inner_socket);
+        inner_socket = -1;
+        return;
+    }
+    int ret = bind(inner_socket, reinterpret_cast<const struct sockaddr *>(&local_addr), sizeof(local_addr));
     if (ret < 0) {
         logger.printfln("Binding socket to port 12345 caused an error: %s (%i)", strerror(errno), errno);
         close(inner_socket);
@@ -2112,12 +2982,32 @@ uint8_t RemoteAccess::get_connection(int32_t conn_id)
     for (uint8_t i = 0; i < MAX_USER_CONNECTIONS; i++) {
         if (remote_connections[i].id == static_cast<uint8_t>(conn_id)) {
             return i;
-        } else if (remote_connections[i].conn == nullptr && first_free_idx == 255) {
+        } else if (remote_connections[i].conn == nullptr && !remote_connections[i].in_progress && first_free_idx == 255) {
             first_free_idx = i;
         }
     }
 
     return first_free_idx;
+}
+
+void RemoteAccess::remember_closed_connect(const uint8_t *connection_uuid)
+{
+    ClosedConnect &entry = recently_closed_connects[next_closed_connect];
+    memcpy(entry.connection_uuid, connection_uuid, sizeof(entry.connection_uuid));
+    entry.closed_at = now_us();
+    next_closed_connect = static_cast<uint8_t>((next_closed_connect + 1) % MAX_USER_CONNECTIONS);
+}
+
+bool RemoteAccess::was_connect_closed(const uint8_t *connection_uuid)
+{
+    for (const ClosedConnect &entry : recently_closed_connects) {
+        // The relay gives up repeating a Connect after 30 seconds.
+        if (entry.closed_at != 0_us && !deadline_elapsed(entry.closed_at + 60_s)
+            && memcmp(entry.connection_uuid, connection_uuid, sizeof(entry.connection_uuid)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RemoteAccess::run_management()
@@ -2127,10 +3017,10 @@ void RemoteAccess::run_management()
     }
 
     uint8_t buf[sizeof(management_command_packet)];
-    struct sockaddr from;
-    socklen_t from_len = sizeof(sockaddr);
-    int ret = recvfrom(inner_socket, &buf, sizeof(management_command_packet), 0, &from, &from_len);
-
+    struct sockaddr_in6 from;
+    socklen_t from_len = sizeof(from);
+    int ret = recvfrom(inner_socket, &buf, sizeof(management_command_packet), 0,
+                       reinterpret_cast<struct sockaddr *>(&from), &from_len);
     if (ret < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
             return;
@@ -2141,7 +3031,7 @@ void RemoteAccess::run_management()
         return;
     }
 
-    // Try to feed Ack/Nack packets to the charge tracker's charge log send state machine.
+    // Try to feed Ack/Nack packets to the charge tracker's charge-log send state machine.
 #if MODULE_CHARGE_TRACKER_AVAILABLE()
     if (ret >= static_cast<int>(sizeof(management_packet_header))) {
         const auto *header = reinterpret_cast<const management_packet_header *>(buf);
@@ -2157,8 +3047,20 @@ void RemoteAccess::run_management()
     }
 #endif
 
+    // Handle server-prompted user removal. This is dispatched before the
+    // management-command path so the RemoveUser packet doesn't have to share
+    // its on-wire layout (and its always-zero seq_number) with Connect/Disconnect.
+    if (ret >= static_cast<int>(sizeof(management_packet_header))) {
+        const auto *header = reinterpret_cast<const management_packet_header *>(buf);
+        if (header->magic == 0x1234 && header->type == PacketType::RemoveUser
+            && ret >= static_cast<int>(sizeof(remove_user_command_packet))) {
+            const auto *packet = reinterpret_cast<const remove_user_command_packet *>(buf);
+            this->handle_remove_user_packet(packet->command.user_uuid);
+            return;
+        }
+    }
+
     if (ret != sizeof(management_command_packet)) {
-        logger.printfln("Didnt receive Management command.");
         return;
     }
 
@@ -2167,8 +3069,16 @@ void RemoteAccess::run_management()
         return;
     }
 
-    if (static_cast<int16_t>(command_packet->header.seq_num - in_seq_number) > 0) {
-        in_seq_number = command_packet->header.seq_num;
+    const uint16_t seq_num = command_packet->header.seq_num;
+    const bool seq_num_is_newer = static_cast<int16_t>(seq_num - in_seq_number) > 0;
+    // The relay starts counting at 1 again whenever it creates a new management tunnel for us,
+    // for example after it was restarted or when our NAT address changed.
+    // We don't always notice that. So accept 1 as the start of a new sequence.
+    const bool relay_started_new_sequence = seq_num == 1 && in_seq_number != 1;
+
+    if (!in_seq_number_valid || seq_num_is_newer || relay_started_new_sequence) {
+        in_seq_number = seq_num;
+        in_seq_number_valid = true;
     } else {
         return;
     }
@@ -2186,13 +3096,18 @@ void RemoteAccess::run_management()
     auto &conn = remote_connections[conn_idx].conn;
     switch (command->command_id) {
         case management_command_id::Connect: {
-            remote_connections[conn_idx].id = static_cast<uint8_t>(command->connection_no);
-            // Check if connection is already established or currently being set up
-            if (conn != nullptr || remote_connections[conn_idx].in_progress) {
+            if (was_connect_closed(command->connection_uuid)) {
                 return;
             }
 
-            remote_connections[conn_idx].in_progress = true;
+            Connection &slot = remote_connections[conn_idx];
+            slot.id = static_cast<uint8_t>(command->connection_no);
+            if (conn != nullptr || slot.in_progress) {
+                return;
+            }
+
+            slot.in_progress = true;
+            memcpy(slot.connection_uuid, command->connection_uuid, sizeof(slot.connection_uuid));
 
             uint8_t conn_no = static_cast<uint8_t>(command->connection_no);
 
@@ -2221,27 +3136,41 @@ void RemoteAccess::run_management()
             }
 
             dns_gethostbyname_addrtype_lwip_ctx_async(remote_host.c_str(), [this, response, local_port, conn_no, conn_idx](dns_gethostbyname_addrtype_lwip_ctx_async_data *data) {
+                Connection &setup_slot = remote_connections[conn_idx];
+                if (!setup_slot.in_progress || memcmp(setup_slot.connection_uuid, response.connection_uuid, sizeof(setup_slot.connection_uuid)) != 0) {
+                    // Disconnected while the relay host was being resolved.
+                    return;
+                }
+
                 if (data->err != ERR_OK) {
+                    remote_connections[conn_idx].in_progress = false;
                     if (data->err == ERR_CONN) {
                         logger.printfln("Failed to resolve remote host: no address associated with hostname");
                     } else {
                         logger.printfln("Failed to resolve remote host: DNS error %i", data->err);
                     }
+                    setup_slot.in_progress = false;
                     return;
                 }
 
-                create_sock_and_send_to(&response, sizeof(response), data->addr, 51820, local_port);
-                connect_remote_access(conn_no, local_port);
-                // Clear in_progress flag after connection setup is initiated
-                remote_connections[conn_idx].in_progress = false;
+                if (create_sock_and_send_to(&response, sizeof(response), data->addr, 51820, local_port) < 0) {
+                    // The relay repeats its Connect until it gets our answer, so we'll try again then.
+                    setup_slot.in_progress = false;
+                    return;
+                }
+                connect_remote_access(conn_no, local_port, data->addr);
+                setup_slot.in_progress = false;
             }, LWIP_DNS_ADDRTYPE_IPV4);
         } break;
 
         case management_command_id::Disconnect: {
-            remote_connections[conn_idx].id = 255;
-            remote_connections[conn_idx].in_progress = false;
+            Connection &slot = remote_connections[conn_idx];
+            if (conn != nullptr || slot.in_progress) {
+                remember_closed_connect(slot.connection_uuid);
+            }
+            slot.id = 255;
+            slot.in_progress = false;
             if (conn == nullptr) {
-                logger.printfln("Not found");
                 break;
             }
             auto conn_state = connection_state.get(conn_idx + 1);
@@ -2265,7 +3194,6 @@ void RemoteAccess::close_all_remote_connections() {
         now.tv_sec = 0;
     }
     for (uint8_t i = 0; i < MAX_USER_CONNECTIONS; i++) {
-        // Always clear in_progress flag when closing all connections
         remote_connections[i].in_progress = false;
         if (remote_connections[i].conn != nullptr) {
             auto conn_state = connection_state.get(i + 1);
@@ -2353,10 +3281,10 @@ static void on_ping_end(esp_ping_handle_t handle, void *args) {
     0_s);
 }
 
-int RemoteAccess::start_ping() {
+int RemoteAccess::start_ping(bool use_mtu) {
     const char *host = config.get("relay_host")->asEphemeralCStr();
 
-    dns_gethostbyname_addrtype_lwip_ctx_async( host, [this, host](dns_gethostbyname_addrtype_lwip_ctx_async_data *data) {
+    dns_gethostbyname_addrtype_lwip_ctx_async( host, [this, host, use_mtu](dns_gethostbyname_addrtype_lwip_ctx_async_data *data) {
         if (data->err != ERR_OK) {
             if (data->err == ERR_CONN) {
                 logger.printfln("Failed to resolve '%s' for ping: no address associated with hostname", host);
@@ -2371,6 +3299,13 @@ int RemoteAccess::start_ping() {
         esp_ping_config_t ping_config = ESP_PING_DEFAULT_CONFIG();
         ping_config.target_addr = data->addr;
         ping_config.count = ESP_PING_COUNT_INFINITE;
+        if (use_mtu) {
+            // IPv4, UDP, WireGuard transport header and authentication tag (60 bytes).
+            constexpr uint32_t wireguard_overhead = 20 + 8 + 16 + 16;
+            // substract 8 bytes for the icmp header and add 20 bytes for the inner ip-header
+            const uint32_t inner_packet_size = static_cast<uint32_t>(config.get("mtu")->asUint16()) + wireguard_overhead - 8 + 20;
+            ping_config.data_size = inner_packet_size;
+        }
 
         esp_ping_callbacks_t cbs;
         cbs.on_ping_success = on_ping_success;
@@ -2404,13 +3339,11 @@ bool RemoteAccess::parse_uuid_string(const char *uuid_str, uint8_t *out)
 {
     if (strnlen(uuid_str, 37) != 36) return false;
 
-    // Check dashes are at the correct positions
     if (uuid_str[8] != '-' || uuid_str[13] != '-' || uuid_str[18] != '-' || uuid_str[23] != '-') return false;
 
-    // Check version field (position 14 must be '4' for UUID v4)
     if (uuid_str[14] != '4') return false;
 
-    // Check variant bits (position 19 must be 8, 9, a, b, A, or B)
+    // UUID variant bits: position 19 must be 8, 9, a, b, A, or B.
     char variant = uuid_str[19];
     if (variant != '8' && variant != '9' &&
         variant != 'a' && variant != 'b' &&
@@ -2422,7 +3355,7 @@ bool RemoteAccess::parse_uuid_string(const char *uuid_str, uint8_t *out)
         char hex[3] = {uuid_str[i], uuid_str[i + 1], '\0'};
         if (!isxdigit(uuid_str[i]) || !isxdigit(uuid_str[i + 1])) return false;
         out[out_idx++] = static_cast<uint8_t>(strtoul(hex, nullptr, 16));
-        i++; // Skip the second hex digit
+        i++;
     }
     return out_idx == 16;
 }
@@ -2450,7 +3383,7 @@ int RemoteAccess::poll_for_mgmt_response(uint32_t timeout_ms, uint8_t *nack_reas
         }
 
         uint8_t buf[32];
-        struct sockaddr_in from;
+        struct sockaddr_in6 from;
         socklen_t from_len = sizeof(from);
         int received = recvfrom(inner_socket, buf, sizeof(buf), 0,
                                 reinterpret_cast<struct sockaddr *>(&from), &from_len);
@@ -2474,8 +3407,6 @@ int RemoteAccess::poll_for_mgmt_response(uint32_t timeout_ms, uint8_t *nack_reas
             }
             return -1;
         }
-
-        // Ignore other packet types that might arrive
     }
 
     return 0; // timeout
@@ -2502,17 +3433,14 @@ int RemoteAccess::begin_charge_log_send(
         return -2;
     }
 
-    // Parse user UUID
     uint8_t user_uuid[16];
     if (!parse_uuid_string(user_uuid_str, user_uuid)) {
         logger.printfln("Cannot send charge log: invalid user UUID '%s'", user_uuid_str);
         return -3;
     }
 
-    // Take over inner socket from run_management
     auto await_ret = task_scheduler.await([this]() {
         this->charge_log_sending = true;
-        // Flush any pending data
         uint8_t dummy[128];
         while (recvfrom(inner_socket, dummy, sizeof(dummy), 0, nullptr, nullptr) > 0) {}
     });
@@ -2521,11 +3449,12 @@ int RemoteAccess::begin_charge_log_send(
         return -4;
     }
 
-    struct sockaddr_in dest_addr;
-    memset(&dest_addr, 0, sizeof(dest_addr));
-    dest_addr.sin_family = AF_INET;
-    dest_addr.sin_port = htons(12345);
-    dest_addr.sin_addr.s_addr = inet_addr("10.123.123.3");
+    sockaddr_in6 dest_addr;
+    if (!management_socket_address(true, 12345, dest_addr)) {
+        logger.printfln("Cannot send charge log: management peer discovery is incomplete");
+        release_inner_socket();
+        return -5;
+    }
 
     // Step 1: Send RequestChargeLogSend
     management_packet_header request_header;
@@ -2536,14 +3465,12 @@ int RemoteAccess::begin_charge_log_send(
     request_header.type = PacketType::RequestChargeLogSend;
 
     int ret = sendto(inner_socket, &request_header, sizeof(request_header), 0,
-                     reinterpret_cast<struct sockaddr *>(&dest_addr), sizeof(dest_addr));
+                     reinterpret_cast<const struct sockaddr *>(&dest_addr), sizeof(dest_addr));
     if (ret < 0) {
         logger.printfln("Failed to send charge log request: %s (%i)", strerror(errno), errno);
         release_inner_socket();
         return -5;
     }
-
-    logger.printfln("Sent RequestChargeLogSend packet");
 
     // Step 2: Wait for potential Nack (2 seconds)
     uint8_t nack_reason = 0;
@@ -2615,14 +3542,12 @@ int RemoteAccess::begin_charge_log_send(
     }
 
     ret = sendto(inner_socket, meta_buf.get(), written, 0,
-                 reinterpret_cast<struct sockaddr *>(&dest_addr), sizeof(dest_addr));
+                 reinterpret_cast<const struct sockaddr *>(&dest_addr), sizeof(dest_addr));
     if (ret < 0) {
         logger.printfln("Failed to send charge log metadata: %s (%i)", strerror(errno), errno);
         release_inner_socket();
         return -9;
     }
-
-    logger.printfln("Sent MetadataForChargeLog packet (%zu bytes)", written);
 
     // Step 5: Wait for Ack from server (up to 2 seconds)
     nack_reason = 0;
@@ -2638,23 +3563,22 @@ int RemoteAccess::begin_charge_log_send(
         return -11;
     }
 
-    logger.printfln("Received Ack, opening TCP connection to 10.123.123.3:8080...");
-
+    sockaddr_in6 local_addr, tcp_dest;
+    if (!management_socket_address(false, 0, local_addr) ||
+        !management_socket_address(true, 8080, tcp_dest)) {
+        logger.printfln("Cannot send charge log: management tunnel disconnected");
+        release_inner_socket();
+        return -12;
+    }
     // Step 6: Open TCP connection to management server
-    int tcp_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int tcp_sock = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (tcp_sock < 0) {
         logger.printfln("Failed to create TCP socket: %s (%i)", strerror(errno), errno);
         release_inner_socket();
         return -12;
     }
 
-    struct sockaddr_in local_addr;
-    memset(&local_addr, 0, sizeof(local_addr));
-    local_addr.sin_family = AF_INET;
-    local_addr.sin_port = 0; // Let OS assign a port
-    local_addr.sin_addr.s_addr = inet_addr("10.123.123.2");
-
-    ret = bind(tcp_sock, reinterpret_cast<struct sockaddr *>(&local_addr), sizeof(local_addr));
+    ret = bind(tcp_sock, reinterpret_cast<const struct sockaddr *>(&local_addr), sizeof(local_addr));
     if (ret < 0) {
         logger.printfln("Failed to bind TCP socket: %s (%i)", strerror(errno), errno);
         close(tcp_sock);
@@ -2662,20 +3586,12 @@ int RemoteAccess::begin_charge_log_send(
         return -13;
     }
 
-    struct sockaddr_in src_addr;
+    struct sockaddr_in6 src_addr;
     socklen_t addr_len = sizeof(src_addr);
     getsockname(tcp_sock, reinterpret_cast<struct sockaddr *>(&src_addr), &addr_len);
-    logger.printfln("Connected from %u", ntohs(src_addr.sin_port));
+    send_port = ntohs(src_addr.sin6_port);
 
-    send_port = ntohs(src_addr.sin_port);
-
-    struct sockaddr_in tcp_dest;
-    memset(&tcp_dest, 0, sizeof(tcp_dest));
-    tcp_dest.sin_family = AF_INET;
-    tcp_dest.sin_port = htons(8080);
-    tcp_dest.sin_addr.s_addr = inet_addr("10.123.123.3");
-
-    ret = connect(tcp_sock, reinterpret_cast<struct sockaddr *>(&tcp_dest), sizeof(tcp_dest));
+    ret = connect(tcp_sock, reinterpret_cast<const struct sockaddr *>(&tcp_dest), sizeof(tcp_dest));
     if (ret < 0) {
         logger.printfln("Failed to connect TCP socket: %s (%i)", strerror(errno), errno);
         close(tcp_sock);
@@ -2683,7 +3599,6 @@ int RemoteAccess::begin_charge_log_send(
         return -14;
     }
 
-    logger.printfln("TCP connection established");
     return tcp_sock;
 }
 
@@ -2692,8 +3607,6 @@ int RemoteAccess::end_charge_log_send(int tcp_sock)
     // Send FIN to signal end of data
     shutdown(tcp_sock, SHUT_WR);
     close(tcp_sock);
-
-    logger.printfln("TCP connection closed, waiting for final Ack...");
 
     // Wait for final Ack (up to 60 seconds - server processes and emails the file)
     uint8_t nack_reason = 0;
@@ -2740,52 +3653,11 @@ int RemoteAccess::send_charge_log_metadata(const char *filename, size_t filename
     }
 
     uint8_t user_uuid[16];
-
-    if (user_uuid_str.length() != 36) {
-        logger.printfln("Cannot send charge log metadata: invalid user UUID format");
-        return -7;
-    }
-
-    // Parse and validate UUID v4 string to binary conversion
-    // Format: xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx
-    // where y is one of 8, 9, a, b (variant bits)
-    auto parse_uuid = [](const String &uuid_str, uint8_t *out) -> bool {
-        if (uuid_str.length() != 36) return false;
-
-        const char *p = uuid_str.c_str();
-
-        // Check dashes are at the correct positions
-        if (p[8] != '-' || p[13] != '-' || p[18] != '-' || p[23] != '-') return false;
-
-        // Check version field (position 14 must be '4' for UUID v4)
-        if (p[14] != '4') return false;
-
-        // Check variant bits (position 19 must be 8, 9, a, b, A, or B)
-        char variant = p[19];
-        if (variant != '8' && variant != '9' &&
-            variant != 'a' && variant != 'b' &&
-            variant != 'A' && variant != 'B') return false;
-
-        logger.printfln("Parsing UUID: %s", p);
-        size_t out_idx = 0;
-        for (size_t i = 0; i < 35 && out_idx < 16; i++) {
-            if (p[i] == '-') continue;
-            logger.printfln("i: %zu", i);
-            char hex[3] = {p[i], p[i + 1], '\0'};
-            logger.printfln("Hex: %s", hex);
-            if (!isxdigit(p[i]) || !isxdigit(p[i + 1])) return false;
-            out[out_idx++] = static_cast<uint8_t>(strtoul(hex, nullptr, 16));
-            i++; // Skip the second hex digit
-        }
-        return out_idx == 16;
-    };
-
-    if (!parse_uuid(user_uuid_str, user_uuid)) {
+    if (!parse_uuid_string(user_uuid_str.c_str(), user_uuid)) {
         logger.printfln("Cannot send charge log metadata: failed to parse user UUID");
         return -9;
     }
 
-    // Calculate buffer size needed the fixed size is at least 31 bytes
     size_t total_size = 31 + filename_len + display_name_len;
     std::unique_ptr<uint8_t[]> buf = heap_alloc_array<uint8_t>(total_size);
     if (buf == nullptr) {
@@ -2793,7 +3665,6 @@ int RemoteAccess::send_charge_log_metadata(const char *filename, size_t filename
         return -10;
     }
 
-    // Convert language enum to ISO 639-1 language code (2 characters)
     const char *lang_str;
     switch (language) {
         case Language::German:
@@ -2812,13 +3683,12 @@ int RemoteAccess::send_charge_log_metadata(const char *filename, size_t filename
     lang[0] = static_cast<uint8_t>(lang_str[0]);
     lang[1] = static_cast<uint8_t>(lang_str[1]);
 
-    // Build the header
     management_packet_header header;
     header.magic = 0x1234;
     header.length = static_cast<uint16_t>(total_size - sizeof(management_packet_header));
     header.seq_num = 0; // Server doesn't check sequence number for incoming packets
     header.version = 1;
-    header.type = PacketType::MetadataForChargeLog; // Charge log metadata packet type
+    header.type = PacketType::MetadataForChargeLog;
 
     size_t written = charge_log_send_metadata_packet::write_to_buffer(
         buf.get(), total_size,
@@ -2836,60 +3706,23 @@ int RemoteAccess::send_charge_log_metadata(const char *filename, size_t filename
     }
 
     // Send the packet through the inner socket to the management server
-    struct sockaddr_in dest_addr;
-    memset(&dest_addr, 0, sizeof(dest_addr));
-    dest_addr.sin_family = AF_INET;
-    dest_addr.sin_port = htons(12345);
-    // Management server is at 10.123.123.3
-    dest_addr.sin_addr.s_addr = inet_addr("10.123.123.3");
+    sockaddr_in6 dest_addr;
+    if (!management_socket_address(true, 12345, dest_addr)) {
+        logger.printfln("Cannot send charge log metadata: management peer discovery is incomplete");
+        return -12;
+    }
 
-    int ret = sendto(inner_socket, buf.get(), written, 0, reinterpret_cast<struct sockaddr *>(&dest_addr), sizeof(dest_addr));
+    int ret = sendto(inner_socket, buf.get(), written, 0, reinterpret_cast<const struct sockaddr *>(&dest_addr), sizeof(dest_addr));
     if (ret < 0) {
         logger.printfln("Failed to send charge log metadata: %s (%i)", strerror(errno), errno);
         return -12;
     }
 
-    logger.printfln("Sent charge log metadata packet (%zu bytes)", written);
     return 0;
 }
 
 bool RemoteAccess::is_connected_local_ip(const IPAddress &local_ip, const IPAddress &remote_ip) {
-    const uint32_t ip = static_cast<uint32_t>(local_ip);
-    const uint32_t masked_ip = ip & 0xFF00FFFFul; // Mask connection ID in third octet
-    constexpr uint32_t expected_masked_ip = ntohl((10u << 24) + (123u << 16) + (0u << 8) + (2u << 0)); // 10.123.x.2
-
-    if (masked_ip != expected_masked_ip) {
-        return false;
-    }
-
-    const uint32_t remote = static_cast<uint32_t>(remote_ip);
-
-    if (remote != ip + ntohl(1)) { // Remote must be local address + 1
-        return false;
-    }
-
-    const uint8_t conn_id = (ip >> 16) & 0xFF; // Third octet
-    size_t conn_idx;
-
-    for (size_t i = 0; i < MAX_USER_CONNECTIONS; i++) {
-        if (remote_connections[i].id == conn_id) {
-            conn_idx = i;
-            goto conn_idx_found;
-        }
-    }
-
-    logger.printfln("Local IP query couldn't find connection ID %hhu", conn_id);
-    return false;
-
-conn_idx_found:
-    // The connection state is currently updated up to 400ms after the WireGuard tunnel is established,
-    // which is too late for checking the immediately established HTTP connection.
-    // Use only the IP address checks for now.
-    //const ConnectionState conn_state = connection_state.get(conn_idx + 1)->get("state")->asEnum<ConnectionState>();
-    //return conn_state == ConnectionState::Connected;
-    (void)conn_idx;
-
-    return true;
+    return RemoteAccessTunnel::is_connected_address(local_ip, remote_ip);
 }
 
 [[gnu::const]]

@@ -81,15 +81,15 @@ table_lookup_extras = [
             break;
 
         case CarloGavazziPhase::L1:
-            table = &carlo_gavazzi_em100_and_et100_at_l1_table;
+            table = &carlo_gavazzi_em100_at_l1_table;
             break;
 
         case CarloGavazziPhase::L2:
-            table = &carlo_gavazzi_em100_and_et100_at_l2_table;
+            table = &carlo_gavazzi_em100_at_l2_table;
             break;
 
         case CarloGavazziPhase::L3:
-            table = &carlo_gavazzi_em100_and_et100_at_l3_table;
+            table = &carlo_gavazzi_em100_at_l3_table;
             break;
 
         default:
@@ -107,15 +107,15 @@ table_lookup_extras = [
             break;
 
         case CarloGavazziPhase::L1:
-            table = &carlo_gavazzi_em100_and_et100_at_l1_table;
+            table = &carlo_gavazzi_et100_at_l1_table;
             break;
 
         case CarloGavazziPhase::L2:
-            table = &carlo_gavazzi_em100_and_et100_at_l2_table;
+            table = &carlo_gavazzi_et100_at_l2_table;
             break;
 
         case CarloGavazziPhase::L3:
-            table = &carlo_gavazzi_em100_and_et100_at_l3_table;
+            table = &carlo_gavazzi_et100_at_l3_table;
             break;
 
         default:
@@ -130,7 +130,7 @@ table_lookup_extras = [
     ('Carlo Gavazzi ET300', 'max_register_count = 50;'),
     ('Carlo Gavazzi EM510', '''
         carlo_gavazzi_em510.phase = ephemeral_table_config->get("phase")->asEnum<CarloGavazziPhase>();
-        max_register_count = static_cast<size_t>(std::min(METER_MODBUS_TCP_REGISTER_BUFFER_SIZE, 50));
+        max_register_count = 50;
 
         switch (carlo_gavazzi_em510.phase) {
         case CarloGavazziPhase::None:
@@ -195,9 +195,12 @@ em100_and_et100_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'W L1+L2+L3 [W]',
-        'value_id': 'PowerActiveLSumImExDiff',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'W L1 plus L2 plus L3 [0.1 W]',
+        'value_id': 'PowerActiveLSumImExDiff',  # FIXME: direction?
+        'start_address': 0x04,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'VA [0.1 VA]',
@@ -210,6 +213,20 @@ em100_and_et100_single_phase_values = [
         'name': 'var [0.1 var]',
         'value_id': 'PowerReactiveL1IndCapDiff',  # FIXME: direction?
         'start_address': 0x08,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'W Demand [0.1 W]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x0A,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'W Demand Peak [0.1 W]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x0C,
         'value_type': 'S32LE',
         'scale_factor': 0.1,
     },
@@ -236,9 +253,12 @@ em100_and_et100_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'L1+L2+L3 kWh Positive Total [kWh]',
-        'value_id': 'EnergyActiveLSumImport',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'kWh Positive Total L1 plus L2 plus L3 [0.1 kWh]',
+        'value_id': 'EnergyActiveLSumImport',  # FIXME: direction?
+        'start_address': 0x10,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'kvarh Positive Total [0.1 kvarh]',
@@ -255,9 +275,12 @@ em100_and_et100_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'L1+L2+L3 kWh Negative Total [kWh]',
-        'value_id': 'EnergyActiveLSumExport',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'kWh Negative Total L1 plus L2 plus L3 [0.1 kWh]',
+        'value_id': 'EnergyActiveLSumExport',  # FIXME: direction?
+        'start_address': 0x20,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'kvarh Negative Total [0.1 kvarh]',
@@ -345,7 +368,7 @@ em270_and_em280_meter_values = [
     {
         'name': 'W Sum [0.1 W]',
         'value_id': 'PowerActiveLSumImExDiff',  # FIXME: direction?
-        'start_address': 0x22,
+        'start_address': 0x12,
         'value_type': 'S32LE',
         'scale_factor': 0.1,
     },
@@ -504,33 +527,34 @@ em270_and_em280_current_transformer_1_values = [
         'value_id': 'PowerReactiveL3IndCapDiff',  # FIXME: direction?
         'start_address': 0x0140,
         'value_type': 'S32LE',
+        'scale_factor': 0.1,
     },
     {
         'name': 'PF L1 [0.001]',
         'value_id': 'PowerFactorL1Directional',
         'start_address': 0x0142,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF L2 [0.001]',
         'value_id': 'PowerFactorL2Directional',
         'start_address': 0x0144,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF L3 [0.001]',
         'value_id': 'PowerFactorL3Directional',
         'start_address': 0x0146,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF Sum [0.001]',
         'value_id': 'PowerFactorLSumDirectional',
         'start_address': 0x0148,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
 ]
@@ -653,33 +677,34 @@ em270_and_em280_current_transformer_2_values = [
         'value_id': 'PowerReactiveL3IndCapDiff',  # FIXME: direction?
         'start_address': 0x0240,
         'value_type': 'S32LE',
+        'scale_factor': 0.1,
     },
     {
         'name': 'PF L1 [0.001]',
         'value_id': 'PowerFactorL1Directional',
         'start_address': 0x0242,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF L2 [0.001]',
         'value_id': 'PowerFactorL2Directional',
         'start_address': 0x0244,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF L3 [0.001]',
         'value_id': 'PowerFactorL3Directional',
         'start_address': 0x0246,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
     {
         'name': 'PF Sum [0.001]',
         'value_id': 'PowerFactorLSumDirectional',
         'start_address': 0x0248,
-        'value_type': 'S16',
+        'value_type': 'S32LE',
         'scale_factor': 0.001,
     },
 ]
@@ -707,9 +732,12 @@ em510_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'W L1+L2+L3 [W]',
-        'value_id': 'PowerActiveLSumImExDiff',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'W L1 plus L2 plus L3 [0.1 W]',
+        'value_id': 'PowerActiveLSumImExDiff',  # FIXME: direction?
+        'start_address': 0x04,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'VA [0.1 VA]',
@@ -722,6 +750,20 @@ em510_single_phase_values = [
         'name': 'var [0.1 var]',
         'value_id': 'PowerReactiveL1IndCapDiff',  # FIXME: direction?
         'start_address': 0x08,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'W Demand [0.1 W]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x0A,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'W Demand Peak [0.1 W]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x0C,
         'value_type': 'S32LE',
         'scale_factor': 0.1,
     },
@@ -747,9 +789,12 @@ em510_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'L1+L2+L3 kWh Positive Total [kWh]',
-        'value_id': 'EnergyActiveLSumImport',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'kWh Positive Total L1 plus L2 plus L3 [0.1 kWh]',
+        'value_id': 'EnergyActiveLSumImport',  # FIXME: direction?
+        'start_address': 0x10,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'kvarh Positive Total [0.1 kvarh]',
@@ -766,14 +811,31 @@ em510_single_phase_values = [
         'scale_factor': 0.1,
     },
     {
-        'name': 'L1+L2+L3 kWh Negative Total [kWh]',
-        'value_id': 'EnergyActiveLSumExport',
-        'start_address': 'START_ADDRESS_VIRTUAL',
+        'name': 'kWh Negative Total L1 plus L2 plus L3 [0.1 kWh]',
+        'value_id': 'EnergyActiveLSumExport',  # FIXME: direction?
+        'start_address': 0x20,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+        'duplicate': True,
     },
     {
         'name': 'kvarh Negative Total [0.1 kvarh]',
         'value_id': 'EnergyReactiveL1Capacitive',  # FIXME: direction?
         'start_address': 0x22,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'kWh Negative Partial [0.1 kWh]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x24,
+        'value_type': 'S32LE',
+        'scale_factor': 0.1,
+    },
+    {
+        'name': 'kvarh Negative Partial [0.1 kvarh]',
+        'value_id': 'VALUE_ID_GAP_FILLER',
+        'start_address': 0x26,
         'value_type': 'S32LE',
         'scale_factor': 0.1,
     },
@@ -792,7 +854,7 @@ em510_single_phase_values = [
         'scale_factor': 0.01,
     },
     {
-        'name': 'THD V L-N [%]',
+        'name': 'THD V L-N [0.01 %]',
         'value_id': 'VoltageTHDL1N',
         'start_address': 0x34,
         'value_type': 'S32LE',
@@ -813,6 +875,8 @@ def make_em510_single_phase_values(phase):
 specs = [
     {
         'name': 'Carlo Gavazzi EM24 DIN',
+        'table_id': 'Carlo Gavazzi EM24 DIN',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -978,6 +1042,20 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'W Demand Sum [0.1 W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x2E,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'VA Demand Sum [0.1 VA]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x30,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'PF L1 [0.001]',
                 'value_id': 'PowerFactorL1',
                 'start_address': 0x32,
@@ -1003,10 +1081,17 @@ specs = [
             },
             {
                 'name': 'PF Sum [0.001]',
-                'value_id': 'PowerFactorLSum',  # FIXME: negative values correspond to lead(C), positive value correspond to lag(L)
+                'value_id': 'PowerFactorLSum',
                 'start_address': 0x35,
                 'value_type': 'S16',
+                'drop_sign': True,  # negative values correspond to capacitive load, positive value correspond to inductive load
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x36,
+                'value_type': 'S16',
             },
             {
                 'name': 'Hz [0.1 Hz]',
@@ -1026,6 +1111,20 @@ specs = [
                 'name': 'kvarh Positive Total [0.1 kvarh]',
                 'value_id': 'EnergyReactiveLSumInductive',  # FIXME: direction?
                 'start_address': 0x40,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'kWh Positive Partial [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x42,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'kvarh Positive Partial [0.1 kvarh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x44,
                 'value_type': 'S32LE',
                 'scale_factor': 0.1,
             },
@@ -1068,6 +1167,8 @@ specs = [
     },
     {
         'name': 'Carlo Gavazzi EM24 E1',
+        'table_id': 'Carlo Gavazzi EM24 E1',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -1265,6 +1366,12 @@ specs = [
                 'scale_factor': 0.001,
             },
             {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Hz [0.1 Hz]',
                 'value_id': 'FrequencyLAvg',
                 'start_address': 0x33,
@@ -1323,25 +1430,48 @@ specs = [
         ],
     },
     {
-        'name': 'Carlo Gavazzi EM100 And ET100 At L1',
+        'name': 'Carlo Gavazzi EM100 At L1',
+        'table_id': 'Carlo Gavazzi EM100',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em100_and_et100_single_phase_values('L1')
     },
     {
-        'name': 'Carlo Gavazzi EM100 And ET100 At L2',
+        'name': 'Carlo Gavazzi EM100 At L2',
+        'table_id': 'Carlo Gavazzi EM100',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em100_and_et100_single_phase_values('L2')
     },
     {
-        'name': 'Carlo Gavazzi EM100 And ET100 At L3',
+        'name': 'Carlo Gavazzi EM100 At L3',
+        'table_id': 'Carlo Gavazzi EM100',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em100_and_et100_single_phase_values('L3')
     },
     {
+        'clone': 'Carlo Gavazzi EM100 At L1',
+        'name': 'Carlo Gavazzi ET100 At L1',
+        'table_id': 'Carlo Gavazzi ET100',
+    },
+    {
+        'clone': 'Carlo Gavazzi EM100 At L2',
+        'name': 'Carlo Gavazzi ET100 At L2',
+        'table_id': 'Carlo Gavazzi ET100',
+    },
+    {
+        'clone': 'Carlo Gavazzi EM100 At L3',
+        'name': 'Carlo Gavazzi ET100 At L3',
+        'table_id': 'Carlo Gavazzi ET100',
+    },
+    {
         'name': 'Carlo Gavazzi EM210',
+        'table_id': 'Carlo Gavazzi EM210',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -1533,6 +1663,12 @@ specs = [
                 'start_address': 0x31,
                 'value_type': 'S16',
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
             },
             {
                 'name': 'Hz [0.1 Hz]',
@@ -1566,48 +1702,52 @@ specs = [
     },
     {
         'name': 'Carlo Gavazzi EM270 Meter',
-        'virtual_meter': ('Carlo Gavazzi EM270', 'Meter'),
+        'table_id': 'Carlo Gavazzi EM270',
+        'selection': 'primary',
+        'virtual_meter': 'Meter',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': em270_and_em280_meter_values,
     },
     {
         'name': 'Carlo Gavazzi EM270 Current Transformer 1',
-        'virtual_meter': ('Carlo Gavazzi EM270', 'Current Transformer 1'),
+        'table_id': 'Carlo Gavazzi EM270',
+        'selection': 'primary',
+        'virtual_meter': 'Current Transformer 1',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': em270_and_em280_current_transformer_1_values,
     },
     {
         'name': 'Carlo Gavazzi EM270 Current Transformer 2',
-        'virtual_meter': ('Carlo Gavazzi EM270', 'Current Transformer 2'),
+        'table_id': 'Carlo Gavazzi EM270',
+        'selection': 'primary',
+        'virtual_meter': 'Current Transformer 2',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': em270_and_em280_current_transformer_2_values,
     },
     {
+        'clone': 'Carlo Gavazzi EM270 Meter',
         'name': 'Carlo Gavazzi EM280 Meter',
-        'virtual_meter': ('Carlo Gavazzi EM280', 'Meter'),
-        'fixed_location': 'Unknown',
-        'register_type': 'InputRegister',
-        'values': em270_and_em280_meter_values,
+        'table_id': 'Carlo Gavazzi EM280',
     },
     {
+        'clone': 'Carlo Gavazzi EM270 Current Transformer 1',
         'name': 'Carlo Gavazzi EM280 Current Transformer 1',
-        'virtual_meter': ('Carlo Gavazzi EM280', 'Current Transformer 1'),
-        'fixed_location': 'Unknown',
-        'register_type': 'InputRegister',
-        'values': em270_and_em280_current_transformer_1_values,
+        'table_id': 'Carlo Gavazzi EM280',
+        'virtual_meter': 'Current Transformer 1',
     },
     {
+        'clone': 'Carlo Gavazzi EM270 Current Transformer 2',
         'name': 'Carlo Gavazzi EM280 Current Transformer 2',
-        'virtual_meter': ('Carlo Gavazzi EM280', 'Current Transformer 2'),
-        'fixed_location': 'Unknown',
-        'register_type': 'InputRegister',
-        'values': em270_and_em280_current_transformer_2_values,
+        'table_id': 'Carlo Gavazzi EM280',
+        'virtual_meter': 'Current Transformer 2',
     },
     {
         'name': 'Carlo Gavazzi EM300',
+        'table_id': 'Carlo Gavazzi EM300',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -1799,6 +1939,12 @@ specs = [
                 'start_address': 0x31,
                 'value_type': 'S16',
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
             },
             {
                 'name': 'Hz [0.1 Hz]',
@@ -1860,6 +2006,8 @@ specs = [
     },
     {
         'name': 'Carlo Gavazzi ET300',
+        'table_id': 'Carlo Gavazzi ET300',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -2051,6 +2199,12 @@ specs = [
                 'start_address': 0x31,
                 'value_type': 'S16',
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
             },
             {
                 'name': 'Hz [0.1 Hz]',
@@ -2133,24 +2287,32 @@ specs = [
     },
     {
         'name': 'Carlo Gavazzi EM510 At L1',
+        'table_id': 'Carlo Gavazzi EM510',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em510_single_phase_values('L1')
     },
     {
         'name': 'Carlo Gavazzi EM510 At L2',
+        'table_id': 'Carlo Gavazzi EM510',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em510_single_phase_values('L2')
     },
     {
         'name': 'Carlo Gavazzi EM510 At L3',
+        'table_id': 'Carlo Gavazzi EM510',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': make_em510_single_phase_values('L3')
     },
     {
         'name': 'Carlo Gavazzi EM530',
+        'table_id': 'Carlo Gavazzi EM530',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -2342,6 +2504,12 @@ specs = [
                 'start_address': 0x31,
                 'value_type': 'S16',
                 'scale_factor': 0.001,
+            },
+            {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
             },
             {
                 'name': 'Hz [0.1 Hz]',
@@ -2400,6 +2568,20 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'kWh Negative Partial [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x52,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'kvarh Negative Partial [0.1 kvarh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x54,
+                'value_type': 'S32LE',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'kVAh Total [0.1 kVAh]',
                 'value_id': 'EnergyApparentLSumImExSum',  # FIXME: sum?
                 'start_address': 0x56,
@@ -2428,42 +2610,54 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L1-N [%]',
+                'name': 'Not available 1',  # these registers are documented as "not available" with value 0
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x88,
+                'value_type': 'S32LE',
+            },
+            {
+                'name': 'THD V L1-N [0.01 %]',
                 'value_id': 'VoltageTHDL1N',
                 'start_address': 0x8A,
                 'value_type': 'S32LE',
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L2-N [%]',
+                'name': 'THD V L2-N [0.01 %]',
                 'value_id': 'VoltageTHDL2N',
                 'start_address': 0x8C,
                 'value_type': 'S32LE',
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L3-N [%]',
+                'name': 'THD V L3-N [0.01 %]',
                 'value_id': 'VoltageTHDL3N',
                 'start_address': 0x8E,
                 'value_type': 'S32LE',
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L1-L2 [%]',
+                'name': 'Not available 2',  # these registers are documented as "not available" with value 0
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x90,
+                'value_type': 'S32LE',
+            },
+            {
+                'name': 'THD V L1-L2 [0.01 %]',
                 'value_id': 'VoltageTHDL1L2',
                 'start_address': 0x92,
                 'value_type': 'S32LE',
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L2-L3 [%]',
+                'name': 'THD V L2-L3 [0.01 %]',
                 'value_id': 'VoltageTHDL2L3',
                 'start_address': 0x94,
                 'value_type': 'S32LE',
                 'scale_factor': 0.01,
             },
             {
-                'name': 'THD V L3-L1 [%]',
+                'name': 'THD V L3-L1 [0.01 %]',
                 'value_id': 'VoltageTHDL3L1',
                 'start_address': 0x96,
                 'value_type': 'S32LE',
@@ -2472,11 +2666,14 @@ specs = [
         ],
     },
     {
+        'clone': 'Carlo Gavazzi EM530',
         'name': 'Carlo Gavazzi EM540',
-        'alias': 'Carlo Gavazzi EM530',
+        'table_id': 'Carlo Gavazzi EM540',
     },
     {
         'name': 'Carlo Gavazzi EM580',
+        'table_id': 'Carlo Gavazzi EM580',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -2670,6 +2867,12 @@ specs = [
                 'scale_factor': 0.001,
             },
             {
+                'name': 'Phase Sequence',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 0x32,
+                'value_type': 'S16',
+            },
+            {
                 'name': 'Hz [0.1 Hz]',
                 'value_id': 'FrequencyLAvg',
                 'start_address': 0x33,
@@ -2703,6 +2906,18 @@ specs = [
                 'start_address': 0x50,
                 'value_type': 'S32LE',
                 'scale_factor': 0.1,
+            },
+            {
+                'name': 'Undocumented 1',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 0x52,
+                'value_type': 'S32LE',
+            },
+            {
+                'name': 'Undocumented 2',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_address': 0x54,
+                'value_type': 'S32LE',
             },
             {
                 'name': 'kVAh Total [0.1 kVAh]',

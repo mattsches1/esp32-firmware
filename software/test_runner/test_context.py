@@ -61,8 +61,8 @@ class TestSuiteInfo:
     tests: list[TestCaseInfo]
     suite_setup:    TestFn | None = None
     suite_teardown: TestFn | None = None
-    test_setup:     TestFn | None = None
-    test_teardown:  TestFn | None = None
+    setup:     TestFn | None = None
+    teardown:  TestFn | None = None
 
 type JSON = typing.Mapping[str, JSON] | typing.Sequence[JSON] | str | int | float | bool | None
 
@@ -95,13 +95,17 @@ class TestContext:
         if self._brickd_host is None:
             return False
 
-        if self._brickd_host.startswith('warp4'):
+        testbox_host = self._brickd_host
+        if testbox_host in ('localhost', '127.0.0.1', '::1'):
+            testbox_host = socket.gethostname()
+
+        if testbox_host.startswith('warp4'):
             self._testbox = WARP4TestBox()
-        elif self._brickd_host.startswith('warp3'):
+        elif testbox_host.startswith('warp3'):
             self._testbox = WARP3TestBox()
-        elif self._brickd_host.startswith('warp2'):
+        elif testbox_host.startswith('warp2'):
             self._testbox = WARP2TestBox()
-        elif self._brickd_host.startswith('wem'):
+        elif testbox_host.startswith('wem'):
             self._testbox = WEMTestBox()
         else:
             return False
@@ -273,6 +277,9 @@ class TestContext:
                 except HTTPError as e:
                     e.msg += ":" + e.read().decode('utf-8')
                     exc = e
+                except URLError as e:
+                    if exc is None or not isinstance(e.reason, ConnectionRefusedError):
+                        exc = e
                 except Exception as e:
                     exc = e
 
@@ -282,6 +289,8 @@ class TestContext:
                 ssl._create_default_https_context = old_default_context
 
     def factory_reset(self):
+        self.check_device_health()
+
         if self._serial_port:
             self._erase_littlefs_header()
         else:
@@ -305,6 +314,8 @@ class TestContext:
                 raise
 
     def reboot(self, wait_for_host_responsive=True):
+        self.check_device_health()
+
         # Fast reboot via esptool, if serial port available
         if self._serial_port:
             with ESP32ROM(self._serial_port) as esp:
@@ -801,6 +812,14 @@ class TestContext:
 
             return False
 
+    def check_device_health(self):
+        self.assert_false(self.api('coredump/state/coredump_available'))
+
+        if self.debug_fs_enabled():
+            self.assert_(self.api('debug/state_slow/heap_integrity_ok'))
+            self.assert_(self.api('debug/state_slow/slot_accounting_ok'))
+
+
     # @dataclass
     # class Cap:
     #     val: typing.Any
@@ -854,7 +873,7 @@ class TestContext:
     #         raise
 
 
-def _run_test(tc: TestContext, name: str, fn: TestFn | None) -> bool:
+def _run_test(tc: TestContext, name: str, fn: TestFn | None, force_skip: bool) -> typing.Literal['skipped', 'skip_called', 'failed', 'errored', 'finished']:
     if tc._args.list_tests:
         if fn is not None:
             tc._wait_for_start()
@@ -872,18 +891,27 @@ def _run_test(tc: TestContext, name: str, fn: TestFn | None) -> bool:
         if name.endswith("/suite_teardown"):
             tc._restore_suite()
 
+        if force_skip:
+            tc._notify_test_skipped(reason=f"Preceding setup or teardown not finished")
+            return 'skipped'
+
         if fn is not None:
+            tc.check_device_health()
             fn(tc)
+            tc.check_device_health()
         tc._notify_test_success()
-        return True
+        return 'finished'
     except TestContext.SkipTestError as e:
         tc._notify_test_skipped(reason=str(e.args[0]))
+        return 'skip_called'
     except AssertionError as e:
         tc._notify_test_failure(error=str(e), tb=traceback.format_exc())
+        return 'failed'
     except Exception as e:
         tc._notify_test_error(error=str(e), tb=traceback.format_exc())
+        return 'errored'
 
-    return False
+    raise Exception("unreachable")
 
 def run_testsuite(l: dict[str, typing.Any]):
     suite = TestSuiteInfo(Path(l['__file__']).parts[-3], Path(l['__file__']).stem, [])
@@ -909,8 +937,8 @@ def run_testsuite(l: dict[str, typing.Any]):
 
         if k == "suite_setup": suite.suite_setup = v
         if k == "suite_teardown": suite.suite_teardown = v
-        if k == "setup": suite.test_setup = v
-        if k == "teardown": suite.test_teardown = v
+        if k == "setup": suite.setup = v
+        if k == "teardown": suite.teardown = v
 
     tc = TestContext(
             open(args.fifo_in_path, 'r', buffering=1) if args.fifo_in_path else None,
@@ -927,17 +955,37 @@ def run_testsuite(l: dict[str, typing.Any]):
     if not args.no_shuffle:
         random.shuffle(suite.tests)
 
-    if not _run_test(tc, f"{suite.module}/{suite.suite}/suite_setup", suite.suite_setup):
-        _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown)
-        return
+    run = [
+        'suite_setup',
+        'setup',
+        'test',
+        'teardown',
+        'suite_teardown'
+    ]
+
+    match _run_test(tc, f"{suite.module}/{suite.suite}/suite_setup", suite.suite_setup, 'suite_setup' not in run):
+        case 'skipped':
+            run = []
+        case 'skip_called' | 'failed' | 'errored':
+            run = ['suite_teardown']
+
 
     for t in suite.tests:
-        if not _run_test(tc, f"{suite.module}/{suite.suite}/setup", suite.test_setup):
-            _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.test_teardown)
-            break
+        run_test = run[:]
 
-        _run_test(tc, t.name, t.fn)
-        if not _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.test_teardown):
-            break
 
-    _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown)
+        match _run_test(tc, f"{suite.module}/{suite.suite}/setup", suite.setup, 'setup' not in run_test):
+            case 'skipped':
+                run_test = []
+            case 'skip_called' | 'failed' | 'errored':
+                run_test = ['teardown']
+                run = ['suite_teardown']
+
+
+        _run_test(tc, t.name, t.fn, 'test' not in run_test)
+
+        if _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.teardown, 'teardown' not in run_test) in ('failed', 'errored'):
+            run = ['suite_teardown']
+
+
+    _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown, 'suite_teardown' not in run)

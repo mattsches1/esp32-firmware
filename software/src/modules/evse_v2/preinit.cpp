@@ -165,7 +165,8 @@ void evse_v2_button_recovery_handler()
     auto start = now_us();
 
     uint32_t button_press_time = BUTTON_IS_PRESSED;
-    bool first = true;
+    bool pressed_printed = false;
+    bool ready_printed = false;
     while (true) {
         // Handle first boot with new firmware (i.e. the firmware supporting get_button_press_boot_time is not flashed yet)
         if (tf_evse_v2_get_button_press_boot_time(&evse, false, &button_press_time) == TF_E_NOT_SUPPORTED) {
@@ -181,12 +182,17 @@ void evse_v2_button_recovery_handler()
             break;
         }
 
-        if (first) {
+        if (!pressed_printed) {
             logger.printfln("Button is pressed. Waiting for release.");
-            first = false;
+            pressed_printed = true;
         } else {
             led_blink(blue_led_pin, 200, 1, 0);
             led_blink(green_led_pin, 200, 1, 0);
+        }
+
+        if (!ready_printed && deadline_elapsed(start + BUTTON_MIN_PRESS_THRES)) {
+            logger.printfln("Button is pressed for more than 10 seconds. Release now to activate recovery mode.");
+            ready_printed = true;
         }
 
         if (deadline_elapsed(start + BUTTON_MAX_PRESS_THRES)) {
@@ -208,6 +214,15 @@ void evse_v2_button_recovery_handler()
     uint8_t stage = recover_stage_from_flash();
 
     logger.printfln("Requested recovery stage %u.", stage);
+
+    auto error_indication = 2000 + stage + 1;
+
+    tf_evse_v2_set_indicator_led(&evse, 2003, 2000, 60, 255, 255, nullptr);
+    delay(1750);
+    tf_evse_v2_set_indicator_led(&evse, 0, 2000, 0, 0, 0, nullptr);
+    delay(1000);
+
+    tf_evse_v2_set_indicator_led(&evse, error_indication, 2000, 0, 255, 255, nullptr);
 
     // If this device is encrypted, don't allow access to PII without authentication.
     bool is_encrypted = ESP32Common::is_encrypted();
@@ -276,7 +291,9 @@ void evse_v2_button_recovery_handler()
 #if MODULE_SYSTEM_AVAILABLE()
             logger.printfln("Running stage 2: Formatting data partition");
 
-            system_.factory_reset(false);
+            // Delay here to finish showing the red blink indication.
+            delay(1750);
+            system_.factory_reset(false, false);
             logger.printfln("Stage 2 done");
 #endif
             break;

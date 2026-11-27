@@ -33,26 +33,7 @@
 #include "options.h"
 #include "gcc_warnings.h"
 
-static constexpr const char *DATA_MOUNTPOINT = "/data";
-
-#if OPTIONS_MIN_DATA_PARTITION_FORMAT() == 0
-static bool is_spiffs_available(const char *part_label, const char *base_path)
-{
-    LogSilencer ls;
-
-    esp_vfs_spiffs_conf_t conf = {
-        .base_path = base_path,
-        .partition_label = part_label,
-        .max_files = 10,
-        .format_if_mount_failed = false
-    };
-
-    esp_err_t err = esp_vfs_spiffs_register(&conf);
-    esp_vfs_spiffs_unregister(part_label);
-
-    return err == ESP_OK;
-}
-#endif
+bool should_factory_reset_bricklets = false;
 
 static bool is_littlefs_available(const char *part_label, const char *base_path)
 {
@@ -75,6 +56,25 @@ static bool is_littlefs_available(const char *part_label, const char *base_path)
 
     // Should only be ESP_NO_MEM
     return false;
+}
+
+
+#if OPTIONS_MIN_DATA_PARTITION_FORMAT() == 0
+static bool is_spiffs_available(const char *part_label, const char *base_path)
+{
+    LogSilencer ls;
+
+    esp_vfs_spiffs_conf_t conf = {
+        .base_path = base_path,
+        .partition_label = part_label,
+        .max_files = 10,
+        .format_if_mount_failed = false
+    };
+
+    esp_err_t err = esp_vfs_spiffs_register(&conf);
+    esp_vfs_spiffs_unregister(part_label);
+
+    return err == ESP_OK;
 }
 
 // Adapted from https://github.com/espressif/arduino-esp32/blob/master/libraries/LittleFS/examples/LITTLEFS_PlatformIO/src/main.cpp
@@ -113,24 +113,15 @@ static bool mirror_filesystem(fs::FS &fromFS, fs::FS &toFS, const String &root_n
         }
 
         File target = toFS.open(root_name + source.name(), FILE_WRITE);
-
-        while (source.available()) {
-            size_t read = source.read(buf, buf_size);
-            size_t written = target.write(buf, read);
-
-            if (written != read) {
-                logger.printfln("Failed to write file %s: written %u read %u", target.name(), written, read);
-                return false;
-            }
-        }
+        if (!copy_file(source, target, buf, buf_size))
+            return false;
     }
 
     return true;
 }
 
-bool should_factory_reset_bricklets = false;
 
-#if OPTIONS_MIN_DATA_PARTITION_FORMAT() == 0
+
 static void try_convert_spiffs(const char *partition_label)
 {
     /*
@@ -428,11 +419,16 @@ bool rewrite_data_partition(const std::function<bool(void)> &unmounted_task_fn)
     return true;
 }
 
-bool for_file_in(const char *dir, bool (*callback)(File *open_file), bool skip_directories)
+bool for_file_in(const char *dir, std::function<bool(File *open_file)> callback, bool skip_directories)
 {
     File root = LittleFS.open(dir);
+    return for_file_in(&root, callback, skip_directories);
+}
+
+bool for_file_in(File *root, std::function<bool(File *open_file)> callback, bool skip_directories)
+{
     File file;
-    while ((file = root.openNextFile())) {
+    while ((file = root->openNextFile())) {
         if (skip_directories && file.isDirectory()) {
             continue;
         }
@@ -477,6 +473,19 @@ bool for_filename_in(const char *dir, std::function<bool(const String &, bool)> 
     return true;
 }
 
+bool for_filepath_in(const char *dir, std::function<bool(const String &, bool)> callback)
+{
+    File root = LittleFS.open(dir);
+
+    String filename;
+    bool is_dir;
+    while (!(filename = root.getNextFileName(&is_dir)).isEmpty()) {
+        if (!callback(filename, is_dir))
+            return false;
+    }
+    return true;
+}
+
 
 void remove_directory(const char *path)
 {
@@ -513,6 +522,9 @@ void remove_directory(const char *path)
                 remove_directory(file_path.c_str());
             else
                 LittleFS.remove(file_path.c_str());
+
+            // Removing many files can take longer than the task watchdog timeout.
+            vTaskDelay(1);
             return true;
         }, false);
 
@@ -579,4 +591,17 @@ bool file_exists(fs::LittleFSFS &file_system, const char *path)
 
 bool file_exists(fs::LittleFSFS &file_system, const String &path) {
     return file_exists(file_system, path.c_str());
+}
+
+bool copy_file(File &src, File &dst, uint8_t *buf, size_t buf_size) {
+    while (src.available()) {
+        size_t read = src.read(buf, buf_size);
+        size_t written = dst.write(buf, read);
+
+        if (written != read) {
+            logger.printfln("Failed to copy file %s to %s: written %u read %u", src.path(), dst.path(), written, read);
+            return false;
+        }
+    }
+    return true;
 }

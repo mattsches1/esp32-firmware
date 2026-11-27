@@ -28,12 +28,12 @@
 #include "options.h"
 #include "gcc_warnings.h"
 
-static const char *prefix = "{\"topic\":\"";
-static const char *infix = "\",\"payload\":";
-static const char *suffix = "}\n";
-static size_t prefix_len = strlen(prefix);
-static size_t infix_len = strlen(infix);
-static size_t suffix_len = strlen(suffix);
+static constexpr const char * const prefix = "{\"topic\":\"";
+static constexpr const char * const infix  = "\",\"payload\":";
+static constexpr const char * const suffix = "}\n";
+static constexpr const size_t prefix_len   = constexpr_strlen(prefix);
+static constexpr const size_t infix_len    = constexpr_strlen(infix);
+static constexpr const size_t suffix_len   = constexpr_strlen(suffix);
 
 void WS::pre_setup()
 {
@@ -44,6 +44,26 @@ void WS::pre_setup()
 void WS::setup()
 {
     initialized = true;
+}
+
+static bool send_first_packet_payload(StringWriter *sw, const char * path, size_t path_len, size_t payload_max_len, std::function<void(StringWriter *sw)> cb) {
+    size_t req = prefix_len + path_len + infix_len + payload_max_len + suffix_len + 1; // +1 for the second \n
+
+    if (sw->getRemainingLength() < req) {
+        if (req > sw->getCapacity()) {
+            logger.printfln("%s exceeds max WS buffer capacity! Required %u, buffer capacity %u", path, req, sw->getCapacity());
+        }
+
+        return false;
+    }
+
+    sw->puts(prefix, prefix_len);
+    sw->puts(path, path_len);
+    sw->puts(infix, infix_len);
+    cb(sw);
+    sw->puts(suffix, suffix_len);
+
+    return true;
 }
 
 void WS::register_urls()
@@ -69,37 +89,61 @@ void WS::register_urls()
         sb.printf("{\"topic\":\"info/keep_alive\",\"payload\":{\"uptime\":%llu}}\n", now_us().to<millis_t>().as<uint64_t>());
 
         size_t i = 0;
-        bool done = false;
+        enum class State {
+            Api, Callbacks, Done
+        };
+        State state = State::Api;
 
-        while (!done) {
-            auto result = task_scheduler.await([&i, &done, &sb]() {
-                for (; i < api.states.size(); ++i) {
-                    auto &reg = api.states[i];
-                    auto path = reg.path;
-                    auto path_len = reg.get_path_len();
-                    auto config_len = reg.config->string_length(reg.keys_to_censor, reg.get_keys_to_censor_len());
-                    size_t req = prefix_len + path_len + infix_len + config_len + suffix_len + 1; // +1 for the second \n
+        while (state != State::Done) {
+            auto result = task_scheduler.await([this, &i, &state, &sb]() {
+                switch (state) {
+                    case State::Api:
+                        for (; i < api.states.size(); ++i) {
+                            auto &reg = api.states[i];
 
-                    if (sb.getRemainingLength() < req) {
-                        done = false;
+                            bool sent = send_first_packet_payload(
+                                &sb,
+                                reg.path,
+                                reg.get_path_len(),
+                                reg.config->string_length(reg.keys_to_censor, reg.get_keys_to_censor_len()),
+                                [&reg](StringWriter *sw){reg.config->to_string_except(reg.keys_to_censor, reg.get_keys_to_censor_len(), sw);}
+                            );
 
-                        if (req > sb.getCapacity()) {
-                            logger.printfln("API %s exceeds max WS buffer capacity! Required %u, buffer capacity %u", path, req, sb.getCapacity());
+                            if (!sent){
+                                return;
+                            }
                         }
 
-                        return;
-                    }
+                        state = static_cast<State>(to_underlying(state) + 1);
+                        i = 0;
+                        [[fallthrough]];
 
-                    sb.puts(prefix, prefix_len);
-                    sb.puts(path, path_len);
-                    sb.puts(infix, infix_len);
+                    case State::Callbacks:
+                        for (; i < this->init_packet_cbs.size(); ++i) {
+                            auto &reg = this->init_packet_cbs[i];
 
-                    reg.config->to_string_except(reg.keys_to_censor, reg.get_keys_to_censor_len(), &sb);
+                            bool sent = send_first_packet_payload(
+                                &sb,
+                                reg.path,
+                                reg.path_len,
+                                reg.max_length,
+                                reg.cb
+                            );
 
-                    sb.puts(suffix, suffix_len);
+                            if (!sent){
+                                return;
+                            }
+                        }
+
+                        state = static_cast<State>(to_underlying(state) + 1);
+                        i = 0;
+                        [[fallthrough]];
+
+                    case State::Done:
+                    default:
+                        break;
                 }
 
-                done = true;
             });
 
             if (!result) {
@@ -107,12 +151,12 @@ void WS::register_urls()
                 return false;
             }
 
-            if (!done && sb.getLength() == 0) {
+            if (state != State::Done && sb.getLength() == 0) {
                 client->close_HTTPThread();
                 return false;
             }
 
-            if (done) {
+            if (state == State::Done) {
                 sb.putc('\n');
             }
 
@@ -164,13 +208,13 @@ bool WS::pushRawStateUpdate(const String &payload, const String &path)
 }
 
 // returns true if it is okay to call pushStateUpdateEnd
-bool WS::pushStateUpdateBegin(StringBuilder *sb, size_t stateIdx, size_t payload_len, const char *path, size_t path_len)
+bool WS::pushStateUpdateBegin(StringBuilder *sb, size_t stateIdx, size_t payload_max_len, const char *path, size_t path_len)
 {
     if (!web_sockets.haveActiveClient()) {
         return false;
     }
 
-    if (!sb->setCapacity(prefix_len + path_len + infix_len + payload_len + suffix_len)) {
+    if (!sb->setCapacity(prefix_len + path_len + infix_len + payload_max_len + suffix_len)) {
         return false;
     }
 
@@ -192,10 +236,9 @@ bool WS::pushStateUpdateEnd(StringBuilder *sb)
     return web_sockets.sendToAllOwned(buf, len);
 }
 
-// returns true if it is okay to call pushRawStateUpdateEnd
-bool WS::pushRawStateUpdateBegin(StringBuilder *sb, size_t payload_len, const char *path, size_t path_len)
+bool WS::pushRawStateUpdateBegin(StringBuilder *sb, size_t payload_max_len, const char *path, size_t path_len)
 {
-    return pushStateUpdateBegin(sb, 0, payload_len, path, path_len);
+    return pushStateUpdateBegin(sb, 0, payload_max_len, path, path_len);
 }
 
 // returns true on success
@@ -214,6 +257,11 @@ IAPIBackend::WantsStateUpdate WS::wantsStateUpdate(size_t stateIdx)
 bool WS::haveActiveClient()
 {
     return web_sockets.haveActiveClient();
+}
+
+void WS::addFirstPacketCb(const char * const path, size_t path_len, size_t max_length, std::function<void(StringWriter *sb)> &&cb)
+{
+    this->init_packet_cbs.add({path, path_len, max_length, cb});
 }
 
 void WS::pre_reboot() {

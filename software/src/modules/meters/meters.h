@@ -107,7 +107,6 @@ public:
 
     static constexpr size_t HISTORY_JSON_SIZE = HISTORY_RING_BUF_SIZE * HISTORY_CHARS_PER_VALUE + 100;
 
-    Meters(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -139,7 +138,7 @@ public:
     MeterValueAvailability get_currents(uint32_t slot, float currents[INDEX_CACHE_CURRENT_COUNT], micros_t max_age = 0_us);
 
     // Remember to call finish_update when done updating all values for one read-out.
-    void update_value(uint32_t slot, uint32_t index, float new_value);
+    bool update_value(uint32_t slot, uint32_t index, float new_value, bool silent=false);
     void update_batch_values(uint32_t slot, size_t count, const uint32_t *indices, const float *new_values);
     void finish_update(uint32_t slot);
 

@@ -45,6 +45,11 @@ EvseCommon::EvseCommon()
 
 void EvseCommon::pre_setup()
 {
+    auto enabled_cfg = Config::Object({{"enabled", Config::Bool(false)}});
+
+    auto current_cfg = Config::Object({{"current", Config::Uint16(32000)}});
+
+    // States
     button_state = Config::Object({
         {"button_press_time", Config::Uint32(0)},
         {"button_release_time", Config::Uint32(0)},
@@ -65,28 +70,6 @@ void EvseCommon::pre_setup()
         {"color_v", Config::Uint8(0)},
     });
 
-    auto_start_charging = Config::Object({
-        {"auto_start_charging", Config::Bool(true)}
-    });
-
-    auto_start_charging_update = Config::Object({
-        {"auto_start_charging", Config::Bool(true)}
-    });
-
-    auto current_cfg = Config::Object({
-        {"current", Config::Uint16(32000)}
-    });
-
-    global_current = current_cfg;
-    global_current_update = global_current;
-
-    auto enabled_cfg = Config::Object({
-        {"enabled", Config::Bool(false)}
-    });
-
-    management_enabled = enabled_cfg;
-    management_enabled_update = management_enabled;
-
     management_state = Config::Object({
         {"central_user_management_enabled", Config::Bool(false)},
         {"manager_ip", Config::Str("0.0.0.0", 7, 15)},
@@ -94,20 +77,7 @@ void EvseCommon::pre_setup()
 
     user_current = current_cfg;
 
-    user_enabled = enabled_cfg;
-    user_enabled_update = user_enabled;
-
-    external_enabled = enabled_cfg;
-    external_enabled_update = external_enabled;
-
-    external_defaults = Config::Object({
-        {"current", Config::Uint16(0)},
-        {"clear_on_disconnect", Config::Bool(false)},
-    });
-    external_defaults_update = external_defaults;
-
-    management_current = current_cfg;
-    management_current_update = management_current;
+    // Actions
 
     external_current = current_cfg;
     external_current_update = external_current;
@@ -115,27 +85,209 @@ void EvseCommon::pre_setup()
     external_clear_on_disconnect = Config::Object({
         {"clear_on_disconnect", Config::Bool(false)}
     });
-
     external_clear_on_disconnect_update = external_clear_on_disconnect;
 
-    modbus_enabled = enabled_cfg;
-    modbus_enabled_update = modbus_enabled;
+    management_current = current_cfg;
 
-    ocpp_enabled = enabled_cfg;
-    ocpp_enabled_update = ocpp_enabled;
+    // EVSE configs
+    auto_start_charging = ConfigRoot{Config::Object({
+            {"auto_start_charging", Config::Bool(true)}
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
 
-    eebus_enabled = enabled_cfg;
-    eebus_enabled_update = eebus_enabled;
+            if (cfg.get("auto_start_charging")->asBool()) {
+                apply_slot_default(CHARGING_SLOT_AUTOSTART_BUTTON, 32000, true, false);
+            } else {
+                apply_slot_default(CHARGING_SLOT_AUTOSTART_BUTTON, 0, true, true);
+            }
 
-    p14a_enwg_enabled = enabled_cfg;
-    p14a_enwg_enabled_update = p14a_enwg_enabled;
+            return "";
+        }
+    };
 
-    boost_mode = enabled_cfg;
-    boost_mode_update = boost_mode;
+    global_current = ConfigRoot{
+        current_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
 
+            apply_slot_default(CHARGING_SLOT_GLOBAL, cfg.get("current")->asUint(), true, false);
+
+            return "";
+        }
+    };
+
+    management_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            bool enabled = cfg.get("enabled")->asBool();
+
+            if (enabled)
+                apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 0, true, true);
+            else
+                apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 32000, false, false);
+
+    #if MODULE_EVSE_V2_AVAILABLE()
+            if (!enabled) {
+                constexpr uint16_t h_0[] {
+                    0, 0, 0, 0, 0, 0, 0, 0
+                };
+                constexpr uint8_t s_0[] {
+                    0, 0, 0, 0, 0, 0, 0, 0
+                };
+                constexpr uint8_t v_0[] {
+                    0, 0, 0, 0, 0, 0, 0, 0
+                };
+
+                evse_v2.set_enumerate_configuration(h_0, s_0, v_0);
+            }
+    #endif
+            return "";
+        }
+    };
+
+    user_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource source) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            bool enabled = cfg.get("enabled")->asBool();
+
+#if MODULE_USERS_AVAILABLE()
+            if (enabled && source != ConfigSource::File) {
+                // TODO: is this necessary?
+                users.stop_charging(0, true);
+            }
+#endif
+
+            if (enabled)
+                apply_slot_default(CHARGING_SLOT_USER, 0, true, true);
+            else
+                apply_slot_default(CHARGING_SLOT_USER, 32000, false, false);
+
+            return "";
+        }
+    };
+
+    external_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            // We don't allow to disable the external slot anymore.
+            // However removing the API is a breaking change and calling evse/external_enabled_update with false
+            // should set the slot to 32 A to unblock the charger.
+            if (!cfg.get("enabled")->asBool())
+                backend->set_charging_slot(CHARGING_SLOT_EXTERNAL, 32000, true, false);
+
+            apply_slot_default(CHARGING_SLOT_EXTERNAL, 32000, true, false);
+
+            return "";
+        }
+    };
+
+    external_defaults = ConfigRoot{Config::Object({
+            {"current", Config::Uint16(0)},
+            {"clear_on_disconnect", Config::Bool(false)},
+        }), [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            apply_slot_default(CHARGING_SLOT_EXTERNAL, cfg.get("current")->asUint(), true, cfg.get("clear_on_disconnect")->asBool());
+            return "";
+        }
+    };
+
+    modbus_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            if (cfg.get("enabled")->asBool()) {
+                apply_slot_default(CHARGING_SLOT_MODBUS_TCP,        32000, true, false);
+                apply_slot_default(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, true, false);
+            }
+            else {
+                apply_slot_default(CHARGING_SLOT_MODBUS_TCP,        32000, false, false);
+                apply_slot_default(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, false, false);
+            }
+
+            return "";
+        }
+    };
+
+    ocpp_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            if (cfg.get("enabled")->asBool()) {
+                apply_slot_default(CHARGING_SLOT_OCPP, 32000, true, false);
+            }
+            else {
+                apply_slot_default(CHARGING_SLOT_OCPP, 32000, false, false);
+            }
+
+            return "";
+        }
+    };
+
+    eebus_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            if (cfg.get("enabled")->asBool()) {
+                apply_slot_default(CHARGING_SLOT_EEBUS, 32000, true, false);
+            }
+            else {
+                apply_slot_default(CHARGING_SLOT_EEBUS, 32000, false, false);
+            }
+
+            return "";
+        }
+    };
+
+    p14a_enwg_enabled = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            if (cfg.get("enabled")->asBool()) {
+                apply_slot_default(CHARGING_SLOT_P14A_ENWG, 32000, true, false);
+            }
+            else {
+                apply_slot_default(CHARGING_SLOT_P14A_ENWG, 32000, false, false);
+            }
+
+            return "";
+        }
+    };
+
+    boost_mode = ConfigRoot{
+        enabled_cfg,
+        [this](const Config &cfg, ConfigSource /*source*/) -> String {
+            if (!backend->is_initialized())
+                return "";
+
+            backend->set_boost_mode(cfg.get("enabled")->asBool());
+
+            return "";
+        }
+    };
+
+    // This is not persisted here, but in the require_meter/config
     require_meter_enabled = enabled_cfg;
-
-    require_meter_enabled_update = require_meter_enabled;
 
     meter_config = Config::Object({
         {"slot", Config::Uint8(0)}
@@ -163,7 +315,7 @@ void EvseCommon::pre_setup()
         [this](const Config *config) {
             backend->set_charging_slot(CHARGING_SLOT_AUTOMATION, config->get("current")->asUint(), true, false);
         },
-        [this](const Config *config) -> String {
+        [](const Config *config) -> String {
             uint32_t current = config->get("current")->asUint();
             if ((current != 0 && current < 6000) || current > 32000) {
                 return "Current must be 0 or between 6000 and 32000";
@@ -177,7 +329,7 @@ void EvseCommon::pre_setup()
         Config::Object({
             {"mode", Config::Enum(ConfigChargeMode::Fast)}
         }),
-        [this](const Config *cfg) {
+        [](const Config *cfg) {
             const String err = api.callCommand("evse/charge_mode_update", Config::ConfUpdateObject{{
                 {"mode", cfg->get("mode")->asEnumUnderlyingType<ConfigChargeMode>()}
             }});
@@ -324,6 +476,19 @@ bool EvseCommon::apply_defaults()
 
 void EvseCommon::setup()
 {
+    // If any config is not persisted yet, write them all after the first call to update_all_data
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/auto_start_charging", &auto_start_charging, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/global_current", &global_current, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/management_enabled", &management_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/user_enabled", &user_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/external_enabled", &external_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/external_defaults", &external_defaults, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/modbus_tcp_enabled", &modbus_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/ocpp_enabled", &ocpp_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/eebus_enabled", &eebus_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/p14a_enwg_enabled", &p14a_enwg_enabled, API::SavedDefaultConfig::Keep);
+    evse_configs_in_esp_flash &= api.restorePersistentConfig("evse/boost_mode", &boost_mode, API::SavedDefaultConfig::Keep);
+
     api.restorePersistentConfig("evse/meter_config", &meter_config);
     charger_meter_slot = meter_config.get("slot")->asUint();
 
@@ -339,6 +504,25 @@ void EvseCommon::setup()
 
     if (!backend->is_initialized())
         return;
+
+    if (evse_configs_in_esp_flash) {
+        // We have all EVSE configs; overwrite the EVSE's values.
+        // This has to happen after we've restored all configs,
+        // but before calling update_all_data for the first time.
+        auto_start_charging.validate(ConfigSource::File);
+        global_current.validate(ConfigSource::File);
+        management_enabled.validate(ConfigSource::File);
+        user_enabled.validate(ConfigSource::File);
+        external_enabled.validate(ConfigSource::File);
+        external_defaults.validate(ConfigSource::File);
+        modbus_enabled.validate(ConfigSource::File);
+        ocpp_enabled.validate(ConfigSource::File);
+        eebus_enabled.validate(ConfigSource::File);
+        p14a_enwg_enabled.validate(ConfigSource::File);
+        boost_mode.validate(ConfigSource::File);
+
+        backend->write_persistent_config_to_evse();
+    }
 
     // Get all data once before announcing the EVSE feature.
     backend->update_all_data();
@@ -407,8 +591,7 @@ void EvseCommon::handle_external_current_wd_task()
     bool need = automation.has_task_with_trigger(AutomationTriggerID::EVSEExternalCurrentWd);
 
     if (need && wd_trigger_task_id == 0) {
-        wd_trigger_task_id = task_scheduler.scheduleWithFixedDelay([this]() {
-            static bool was_triggered = false;
+        wd_trigger_task_id = task_scheduler.scheduleWithFixedDelay([this, was_triggered = false]() mutable {
             const bool elapsed = deadline_elapsed(last_external_update + 30_s);
             if (external_enabled.get("enabled")->asBool() && elapsed && !was_triggered) {
                 automation.trigger(AutomationTriggerID::EVSEExternalCurrentWd, nullptr, this);
@@ -688,6 +871,9 @@ void EvseCommon::register_urls()
     api.addState("evse/button_state", &button_state, {}, {}, true);
     api.addState("evse/slots", &slots);
     api.addState("evse/indicator_led", &indicator_led);
+    api.addState("evse/management_state", &management_state);
+    api.addState("evse/user_current", &user_current);
+    api.addState("evse/enumerate_value", &enumerate_value);
 
     //Actions
     api.addCommand("evse/stop_charging", Config::Null(), {}, [this](Language /*language*/, String &/*errmsg*/) {
@@ -717,203 +903,6 @@ void EvseCommon::register_urls()
 
     api.addState("evse/management_current", &management_current);
 
-    api.addState("evse/boost_mode", &boost_mode);
-    api.addCommand("evse/boost_mode_update", &boost_mode_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        backend->set_boost_mode(boost_mode_update.get("enabled")->asBool());
-    }, true);
-
-    api.addState("evse/auto_start_charging", &auto_start_charging);
-    api.addCommand("evse/auto_start_charging_update", &auto_start_charging_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        // 1. set auto start
-        // 2. make persistent
-        // 3. fake a start/stop charging
-
-        bool enable_auto_start = auto_start_charging_update.get("auto_start_charging")->asBool();
-
-        backend->set_charging_slot_clear_on_disconnect(CHARGING_SLOT_AUTOSTART_BUTTON, !enable_auto_start);
-
-        if (enable_auto_start) {
-            apply_slot_default(CHARGING_SLOT_AUTOSTART_BUTTON, 32000, true, false);
-        } else {
-            apply_slot_default(CHARGING_SLOT_AUTOSTART_BUTTON, 0, true, true);
-        }
-
-        if (enable_auto_start) {
-            backend->set_charging_slot_max_current(CHARGING_SLOT_AUTOSTART_BUTTON, 32000);
-        } else {
-            // Only "stop" charging if no car is currently plugged in.
-            // Clear on disconnect only triggers once, so we have to zero the current manually here.
-            uint8_t iec_state = state.get("iec61851_state")->asUint();
-            if (iec_state != 2 && iec_state != 3)
-                backend->set_charging_slot_max_current(CHARGING_SLOT_AUTOSTART_BUTTON, 0);
-        }
-    }, false);
-
-    api.addState("evse/global_current", &global_current);
-    api.addCommand("evse/global_current_update", &global_current_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        uint16_t current = global_current_update.get("current")->asUint();
-        backend->set_charging_slot_max_current(CHARGING_SLOT_GLOBAL, current);
-        apply_slot_default(CHARGING_SLOT_GLOBAL, current, true, false);
-    }, false);
-
-    api.addState("evse/management_enabled", &management_enabled);
-    api.addState("evse/management_state", &management_state);
-    api.addCommand("evse/management_enabled_update", &management_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = management_enabled_update.get("enabled")->asBool();
-
-        if (enabled == management_enabled.get("enabled")->asBool())
-            return;
-
-        if (enabled)
-            backend->set_charging_slot(CHARGING_SLOT_CHARGE_MANAGER, 0, true, true);
-        else
-            backend->set_charging_slot(CHARGING_SLOT_CHARGE_MANAGER, 32000, false, false);
-
-        if (enabled)
-            apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 0, true, true);
-        else
-            apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 32000, false, false);
-
-#if MODULE_EVSE_V2_AVAILABLE()
-        if (!enabled) {
-            constexpr uint16_t h_0[] {
-                0, 0, 0, 0, 0, 0, 0, 0
-            };
-            constexpr uint8_t s_0[] {
-                0, 0, 0, 0, 0, 0, 0, 0
-            };
-            constexpr uint8_t v_0[] {
-                0, 0, 0, 0, 0, 0, 0, 0
-            };
-
-            evse_v2.set_enumerate_configuration(h_0, s_0, v_0);
-        }
-#endif
-    }, false);
-
-    api.addState("evse/user_current", &user_current);
-    api.addState("evse/user_enabled", &user_enabled);
-    api.addCommand("evse/user_enabled_update", &user_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = user_enabled_update.get("enabled")->asBool();
-
-        if (enabled == user_enabled.get("enabled")->asBool())
-            return;
-
-#if MODULE_USERS_AVAILABLE()
-        if (enabled) {
-            users.stop_charging(0, true);
-        }
-#endif
-
-        if (enabled)
-            backend->set_charging_slot(CHARGING_SLOT_USER, 0, true, true);
-        else
-            backend->set_charging_slot(CHARGING_SLOT_USER, 32000, false, false);
-
-        if (enabled)
-            apply_slot_default(CHARGING_SLOT_USER, 0, true, true);
-        else
-            apply_slot_default(CHARGING_SLOT_USER, 32000, false, false);
-    }, false);
-
-    // We don't allow to disable the external slot anymore.
-    // However removing the API is a breaking change and calling evse/external_enabled_update with false
-    // should set the slot to 32 A to unblock the charger.
-    api.addState("evse/external_enabled", &external_enabled);
-    api.addCommand("evse/external_enabled_update", &external_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = external_enabled_update.get("enabled")->asBool();
-
-        if (enabled == external_enabled.get("enabled")->asBool())
-            return;
-
-        backend->set_charging_slot(CHARGING_SLOT_EXTERNAL, 32000, true, false);
-        apply_slot_default(CHARGING_SLOT_EXTERNAL, 32000, true, false);
-    }, false);
-
-    api.addState("evse/external_defaults", &external_defaults);
-    api.addCommand("evse/external_defaults_update", &external_defaults_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        apply_slot_default(CHARGING_SLOT_EXTERNAL, external_defaults_update.get("current")->asUint(), true, external_defaults_update.get("clear_on_disconnect")->asBool());
-    }, false);
-
-    api.addState("evse/modbus_tcp_enabled", &modbus_enabled);
-    api.addCommand("evse/modbus_tcp_enabled_update", &modbus_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = modbus_enabled_update.get("enabled")->asBool();
-
-        if (enabled == modbus_enabled.get("enabled")->asBool())
-            return;
-
-        if (enabled) {
-            backend->set_charging_slot(CHARGING_SLOT_MODBUS_TCP, 32000, true, false);
-            apply_slot_default(CHARGING_SLOT_MODBUS_TCP, 32000, true, false);
-
-
-            backend->set_charging_slot(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, true, false);
-            apply_slot_default(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, true, false);
-        }
-        else {
-            backend->set_charging_slot(CHARGING_SLOT_MODBUS_TCP, 32000, false, false);
-            apply_slot_default(CHARGING_SLOT_MODBUS_TCP, 32000, false, false);
-
-            backend->set_charging_slot(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, false, false);
-            apply_slot_default(CHARGING_SLOT_MODBUS_TCP_ENABLE, 32000, false, false);
-        }
-    }, false);
-
-    api.addState("evse/ocpp_enabled", &ocpp_enabled);
-    api.addCommand("evse/ocpp_enabled_update", &ocpp_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = ocpp_enabled_update.get("enabled")->asBool();
-
-        if (enabled == ocpp_enabled.get("enabled")->asBool())
-            return;
-
-        if (enabled) {
-            backend->set_charging_slot(CHARGING_SLOT_OCPP, 32000, true, false);
-            apply_slot_default(CHARGING_SLOT_OCPP, 32000, true, false);
-        }
-        else {
-            backend->set_charging_slot(CHARGING_SLOT_OCPP, 32000, false, false);
-            apply_slot_default(CHARGING_SLOT_OCPP, 32000, false, false);
-        }
-    }, false);
-
-    api.addState("evse/eebus_enabled", &eebus_enabled);
-    api.addCommand("evse/eebus_enabled_update", &eebus_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = eebus_enabled_update.get("enabled")->asBool();
-
-        if (enabled == eebus_enabled.get("enabled")->asBool())
-            return;
-
-        if (enabled) {
-            backend->set_charging_slot(CHARGING_SLOT_EEBUS, 32000, true, false);
-            apply_slot_default(CHARGING_SLOT_EEBUS, 32000, true, false);
-        }
-        else {
-            backend->set_charging_slot(CHARGING_SLOT_EEBUS, 32000, false, false);
-            apply_slot_default(CHARGING_SLOT_EEBUS, 32000, false, false);
-        }
-    }, false);
-
-    api.addState("evse/p14a_enwg_enabled", &p14a_enwg_enabled);
-    api.addCommand("evse/p14a_enwg_enabled_update", &p14a_enwg_enabled_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
-        bool enabled = p14a_enwg_enabled_update.get("enabled")->asBool();
-
-        if (enabled == p14a_enwg_enabled.get("enabled")->asBool())
-            return;
-
-        if (enabled) {
-            backend->set_charging_slot(CHARGING_SLOT_P14A_ENWG, 32000, true, false);
-            apply_slot_default(CHARGING_SLOT_P14A_ENWG, 32000, true, false);
-        }
-        else {
-            backend->set_charging_slot(CHARGING_SLOT_P14A_ENWG, 32000, false, false);
-            apply_slot_default(CHARGING_SLOT_P14A_ENWG, 32000, false, false);
-        }
-    }, false);
-
-    api.addPersistentConfig("evse/meter_config", &meter_config);
-
-    backend->post_register_urls();
-
 #if MODULE_AUTOMATION_AVAILABLE()
     handle_external_current_wd_task();
 
@@ -934,21 +923,35 @@ void EvseCommon::register_urls()
     api.addState("evse/automation_current", &automation_current);
     api.addCommand("evse/automation_current_update", &automation_current_update, {}, [this](Language /*language*/, String &/*errmsg*/) {
         backend->set_charging_slot_max_current(CHARGING_SLOT_AUTOMATION, automation_current_update.get("current")->asUint());
-    }, false); //TODO: should this be an action?
+    }, false);
 #endif
 
-    api.addState("evse/enumerate_value", &enumerate_value);
+    // EVSE configs
+    api.addPersistentConfig("evse/boost_mode", &boost_mode);
+    api.addPersistentConfig("evse/auto_start_charging", &auto_start_charging);
+    api.addPersistentConfig("evse/global_current", &global_current);
+    api.addPersistentConfig("evse/management_enabled", &management_enabled);
+    api.addPersistentConfig("evse/user_enabled", &user_enabled);
+    api.addPersistentConfig("evse/external_enabled", &external_enabled);
+    api.addPersistentConfig("evse/external_defaults", &external_defaults);
+    api.addPersistentConfig("evse/modbus_tcp_enabled", &modbus_enabled);
+    api.addPersistentConfig("evse/ocpp_enabled", &ocpp_enabled);
+    api.addPersistentConfig("evse/eebus_enabled", &eebus_enabled);
+    api.addPersistentConfig("evse/p14a_enwg_enabled", &p14a_enwg_enabled);
+
+    api.addPersistentConfig("evse/meter_config", &meter_config);
+
+    backend->post_register_urls();
 }
 
 void EvseCommon::register_events()
 {
 #if MODULE_AUTOMATION_AVAILABLE()
-    event.registerEvent("evse/state", {}, [this](const Config *cfg) {
+    event.registerEvent("evse/state", {}, [this, last_state = static_cast<uint32_t>(0)](const Config *cfg) mutable {
         // we need this since not only iec state changes trigger this api event.
-        static uint32_t last_state = 0;
         uint32_t state_now = cfg->get("charger_state")->asUint();
-        uint32_t states[2] = {last_state, state_now};
         if (last_state != state_now) {
+            uint32_t states[2] = {last_state, state_now};
             automation.trigger(AutomationTriggerID::ChargerState, (void *)states, this);
             last_state = state_now;
         }
@@ -1011,11 +1014,6 @@ void EvseCommon::set_modbus_enabled(bool enabled)
     backend->set_charging_slot_max_current(CHARGING_SLOT_MODBUS_TCP_ENABLE, enabled ? 32000 : 0);
 }
 
-uint32_t EvseCommon::get_charger_meter()
-{
-    return charger_meter_slot;
-}
-
 MeterValueAvailability EvseCommon::get_charger_meter_power(float *power, micros_t max_age)
 {
     return meters.get_power(this->get_charger_meter(), power, max_age);
@@ -1031,11 +1029,6 @@ MeterValueAvailability EvseCommon::get_charger_meter_energy(float *energy, micro
         return meters.get_energy_import(this->get_charger_meter(), energy, max_age);
 
     return result;
-}
-
-bool EvseCommon::get_use_imexsum()
-{
-    return use_imexsum;
 }
 
 void EvseCommon::set_require_meter_blocking(bool blocking)
@@ -1127,29 +1120,9 @@ void EvseCommon::set_indicator_led(int16_t indication, uint16_t duration, uint16
     backend->set_indicator_led(indication, duration, color_h, color_s, color_v, ret_status);
 }
 
-bool EvseCommon::get_central_user_management_enabled()
-{
-    return central_user_management_enabled;
-}
-
 void EvseCommon::set_central_user_management_enabled(bool enabled) {
     central_user_management_enabled = enabled;
     management_state.get("central_user_management_enabled")->updateBool(enabled);
-}
-
-ConfigRoot &EvseCommon::get_slots()
-{
-    return slots;
-}
-
-ConfigRoot &EvseCommon::get_low_level_state()
-{
-    return low_level_state;
-}
-
-ConfigRoot &EvseCommon::get_state()
-{
-    return state;
 }
 
 bool EvseCommon::get_management_enabled()

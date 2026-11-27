@@ -41,6 +41,7 @@ export interface state_slow {
     largest_free_iram_block: number;
     largest_free_psram_block: number;
     heap_integrity_ok: boolean;
+    slot_accounting_ok: boolean;
     loop_max_us: number;
     loop_max_fn_file: string;
     loop_max_fn_line: number;
@@ -59,6 +60,7 @@ export interface state_slow {
     conf_tuple_buf_size: number;
     conf_object_buf_size: number;
     conf_union_buf_size: number;
+    config_buf_size: number;
     ipsock_cur: number;
     ipsock_hwm: number;
     api_states: number;
