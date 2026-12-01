@@ -17,9 +17,12 @@
  * Boston, MA 02111-1307, USA.
  */
 
+//#include "generated/module_available.inc"
+
 import * as util from "../../ts/util";
 import * as API from "../../ts/api";
 import { h, Fragment, Component } from "preact";
+import { peek } from 'deepsignal';
 import { __ } from "../../ts/translation";
 import { FormRow } from "../../ts/components/form_row";
 import { InputText, InputTextPatterned } from "../../ts/components/input_text";
@@ -31,8 +34,11 @@ import { NavbarItem } from "../../ts/components/navbar_item";
 import { StatusSection } from "../../ts/components/status_section";
 import { DiscoveryResultItem, DiscoveryResultGroup } from "../../ts/components/discovery_result";
 import { Plus } from "react-feather";
-import { get_charge_manager_auth_info } from "../users/main"
+import { auth_info } from "../charge_manager/main"
 import { CMAuthType } from "../cm_networking/generated/cm_auth_type.enum";
+//#ifn MODULE_EVSE_COMMON_AVAILABLE
+import { PageHeader } from "../../ts/components/page_header";
+//#endif
 
 export const EvSymbol = <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M19 17h2c.6 0 1-.4 1-1v-3c0-.9-.7-1.7-1.5-1.9C18.7 10.6 16 10 16 10s-1.3-1.4-2.2-2.3c-.5-.4-1.1-.7-1.8-.7H5c-.6 0-1.1.4-1.4.9l-1.4 2.9A3.7 3.7 0 0 0 2 12v4c0 .6.4 1 1 1h2"/>
@@ -84,38 +90,46 @@ function find_matching_ev(evs: EvProfile[], mac: string, ignoreIndex?: number): 
     return -1;
 }
 
+export function get_ev_name(mac: string): string | null {
+    const evs = API.get("ev/config").evs;
+    const index = find_matching_ev(evs, mac);
+    return index >= 0 ? evs[index].name : null;
+}
+
 
 type EvProfile = API.getType["ev/config"]["evs"][0];
 
 // A seen EV MAC, optionally annotated with the name of the charger that saw it
 // (when it was received through central user management).
-type EvSeenMac = API.getType['ev/seen_macs'][0] & { charger_name?: string | null };
+type EvSeenMac = API.getType['ev/seen_macs'][0] & { charger_name?: string | null; seen_at_str: string };
 
 // Get EV MACs seen locally, merged with the EV MACs received from other chargers
 // through central user management. Returns all MACs deduplicated.
-async function get_all_seen_macs(): Promise<EvSeenMac[]> {
-    let central_management_enabled = util.is_central_management_enabled();
-
-    let now = API.get("info/keep_alive").uptime;
-
-    if (!central_management_enabled) {
-        return (API.get('ev/seen_macs') ?? []).map(m => {
-            const seen_mac: EvSeenMac = {...m, charger_name: null};
+function get_all_seen_macs(): EvSeenMac[] {
+//#if MODULE_EVSE_COMMON_AVAILABLE
+    // Local EV session tracking (ev/seen_macs) only exists on chargers.
+    if (!util.is_central_management_enabled()) {
+        const boot_up = new Date().valueOf() - peek(API.get("info/keep_alive"), "uptime");
+        return API.get('ev/seen_macs').map(m => {
+            const seen_mac: EvSeenMac = {...m, charger_name: null, seen_at_str: util.timestamp_sec_to_date((boot_up + m.seen_at) / 1000) };
             return seen_mac;
         });
-    } else {
-        return (await get_charge_manager_auth_info([CMAuthType.EV, CMAuthType.InjectedEV])).map(x => ({
+    }
+//#endif
+
+    return (auth_info.value
+            .filter(x => [CMAuthType.EV, CMAuthType.InjectedEV].indexOf(x.auth_info[0]) >= 0)
+            .map(x => ({
                 mac: (x.auth_info[1] as any).mac,
                 seen_at: x.seen_at,
+                seen_at_str: x.seen_at_str,
                 charger_name: x.charger_name,
-            } as EvSeenMac));
-    }
+            } as EvSeenMac)));
 }
 
 interface EvState {
     addEv: EvProfile;
     editEv: EvProfile;
-    seenMacs: EvSeenMac[];
 }
 
 function EvFormContent(props: {
@@ -207,21 +221,14 @@ function saveConfig(evs: EvProfile[]) {
 }
 
 export class Ev extends Component<{}, EvState> {
-    interval: number = null;
-
     constructor() {
         super();
 
         this.state = {
             addEv: {name: "", mac: "", capacity: 60, charging_efficiency: 0.92, user_id: 0},
             editEv: {name: "", mac: "", capacity: 60, charging_efficiency: 0.92, user_id: 0},
-            seenMacs: [],
         };
     }
-
-    refreshSeenMacs = () => {
-        get_all_seen_macs().then((macs) => this.setState({seenMacs: macs}));
-    };
 
     checkMacDuplicate(mac: string, ignoreIndex?: number): boolean {
         return find_matching_ev(API.get("ev/config").evs, mac, ignoreIndex) >= 0;
@@ -232,14 +239,16 @@ export class Ev extends Component<{}, EvState> {
             return <SubPage name="ev" />;
 
         const ev_config = API.get("ev/config");
+//#if MODULE_EVSE_COMMON_AVAILABLE
         const ev_state = API.get("ev/state");
-        const seen_macs = state.seenMacs;
         const has_active_ev = ev_state.mac !== "";
         const known_ev_index = has_active_ev ? find_matching_ev(ev_config.evs, ev_state.mac) : -1;
         const is_known_ev = known_ev_index >= 0;
+//#endif
 
         return (
             <SubPage name="ev" title={__("ev.content.ev")}>
+{/*#if MODULE_EVSE_COMMON_AVAILABLE*/}
                 <SubPage.Status collapsed={!has_active_ev}>
                     {has_active_ev ? <>
                         <FormRow label={__("ev.content.currently_connected")}>
@@ -269,6 +278,10 @@ export class Ev extends Component<{}, EvState> {
                         <InputText value={__("ev.content.no_active_ev")} />
                     </FormRow>}
                 </SubPage.Status>
+{/*#else*/}
+                {/* Without a SubPage.Status section, there is no header. Add one explicitly for WEM. */}
+                <PageHeader title={__("ev.content.ev")} />
+{/*#endif*/}
 
                 <FormRow label={__("ev.content.ev_profiles")} label_muted={__("ev.content.ev_profiles_desc")}>
                     <Table
@@ -324,19 +337,12 @@ export class Ev extends Component<{}, EvState> {
                     addTitle={__("ev.content.add_ev_title")}
                     addMessage={__("ev.content.add_ev_message")(ev_config.evs.length, EV_MAX_EVS)}
                     onAddShow={async () => {
-                        if (this.interval == null) {
-                            this.refreshSeenMacs();
-                            this.interval = window.setInterval(() => {
-                                this.refreshSeenMacs();
-                            }, 1000);
-                        }
                         this.setState({addEv: {name: "", mac: "", capacity: 60, charging_efficiency: 0.92, user_id: 0},
                     })}}
                     onAddGetChildren={() => {
-                        const visible_macs = seen_macs.filter(m => m.mac !== "");
+                        const visible_macs = get_all_seen_macs().filter(m => m.mac !== "");
                         const unauth_macs = visible_macs.filter(m => find_matching_ev(ev_config.evs, m.mac) < 0);
                         const auth_macs = visible_macs.filter(m => find_matching_ev(ev_config.evs, m.mac) >= 0);
-                        const uptime = API.get("info/keep_alive").uptime;
 
                         return [<>
                             <FormRow label={__("ev.content.add_ev_seen_macs")}>
@@ -347,7 +353,7 @@ export class Ev extends Component<{}, EvState> {
                                             title={<h5 class="font-monospace">{m.mac}</h5>}
                                             labelAdd={<Plus />}
                                             onClick={() => this.setState({addEv: {...state.addEv, mac: m.mac}})}>
-                                            <div>{__("ev.content.seen_mac_last_seen")(util.format_timespan_ms(uptime - m.seen_at))}</div>
+                                            <div>{__("ev.content.seen_mac_last_seen")(m.seen_at_str)}</div>
                                             {m.charger_name ? <div class="text-muted small">{__("ev.content.seen_mac_charger")(m.charger_name)}</div> : null}
                                         </DiscoveryResultItem>).concat(
                                         auth_macs.map(m => {
@@ -358,7 +364,7 @@ export class Ev extends Component<{}, EvState> {
                                                 labelAdd={<Plus />}
                                                 error={__("ev.content.mac_already_configured")(ev_config.evs[index].name)}
                                                 onClick={() => this.setState({addEv: {...state.addEv, mac: m.mac}})}>
-                                                <div>{__("ev.content.seen_mac_last_seen")(util.format_timespan_ms(uptime - m.seen_at))}</div>
+                                                <div>{__("ev.content.seen_mac_last_seen")(m.seen_at_str)}</div>
                                                 {m.charger_name ? <div class="text-muted small">{__("ev.content.seen_mac_charger")(m.charger_name)}</div> : null}
                                             </DiscoveryResultItem>;
                                         }))
@@ -378,12 +384,6 @@ export class Ev extends Component<{}, EvState> {
                     }}
                     onAddSubmit={async () => {
                         await saveConfig(ev_config.evs.concat(state.addEv));
-                    }}
-                    onAddHide={async () => {
-                        if (this.interval !== null) {
-                            clearInterval(this.interval);
-                            this.interval = null;
-                        }
                     }}
                     />
                 </FormRow>

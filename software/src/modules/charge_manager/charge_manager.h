@@ -19,9 +19,13 @@
 
 #pragma once
 
+#include <bitset>
+
 #include "module.h"
 #include "config.h"
 #include "generated/module_available.h"
+
+#include "modules/cm_networking/cm_networking_defs.h"
 
 #if MODULE_AUTOMATION_AVAILABLE()
 #include "modules/automation/automation_backend.h"
@@ -29,6 +33,8 @@
 
 #include "current_limits.h"
 #include "modules/cm_networking/generated/config_charge_mode.enum.h"
+
+#include "tools/string_builder.h"
 
 // File to store charger names for charge tracking, similar to USERNAME_FILE in the users module.
 // Each entry is: UID (4 bytes) + display name (32 bytes) = 36 bytes
@@ -115,9 +121,13 @@ public:
 
     // we need the config to be public since we need access to it in users module setup
     ConfigRoot config;
-    ConfigRoot state;
 
     bool fast_charger_in_c = false;
+
+    struct ChargeTrackerCache {
+        std::bitset<MAX_CONTROLLED_CHARGERS> valid{};
+        std::bitset<MAX_CONTROLLED_CHARGERS> currently_charging{};
+    };
 
 private:
     bool seen_all_chargers();
@@ -169,6 +179,8 @@ private:
     */
     ConfigChargeMode get_default_mode();
 
+    void build_auth_info_json(StringWriter *sw, uint8_t client_id);
+
     size_t charger_count = 0;
 
     micros_t last_available_current_update = 0_us;
@@ -177,6 +189,7 @@ private:
 
     ConfigRoot low_level_config;
 
+    ConfigRoot state;
     ConfigRoot low_level_state;
 
     ConfigRoot available_current;
@@ -205,10 +218,6 @@ private:
 
     bool all_chargers_seen = false;
 
-    // Aggregate auth info changes over one packet from every managed charger.
-    uint64_t auth_info_chargers_seen = 0;
-    bool auth_info_changed = false;
-
     bool watchdog_triggered = false;
 
     std::unique_ptr<const char *[]> hosts;
@@ -232,6 +241,8 @@ private:
     int16_t override_next_client_send = 0;
 
     micros_t last_allocator_run_override = 0_us;
+
+    ChargeTrackerCache charge_tracker_cache{};
 };
 
 #include "generated/module_available_end.h"

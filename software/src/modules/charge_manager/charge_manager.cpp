@@ -187,6 +187,7 @@ void ChargeManager::pre_setup()
          * u >= 1 user authorized
          */
         {"u", Config::Int16(0)},
+        {"soc", Config::Uint8(CM_STATE_V6_EV_SOC_UNKNOWN)}, // Last EV SoC reported by this charger in percent. 255 = unknown.
     });
 
     // This has to fit in the 10k WebSocket send buffer with 64 chargers with long names.
@@ -199,7 +200,6 @@ void ChargeManager::pre_setup()
         {"l_spread", Config::Tuple(4, Config::Int32(0))},
         {"l_max_pv", Config::Int32(0)},
         {"alloc", Config::Tuple(4, Config::Int32(0))},
-        {"auth_changed", Config::Bool(false)},
         {"chargers", Config::Array(
             {},
             &state_chargers_prototype,
@@ -342,15 +342,13 @@ void ChargeManager::pre_setup()
 static bool is_packet_stale(
     uint8_t client_id,
     cm_state_v1 *v1,
-    ChargerState *charger_state,
+    ChargerState &target,
     ChargerAllocationState *charger_allocation_state,
     const char * const *hosts,
     const std::function<const char *(uint8_t)> &get_charger_name
     )
 {
     auto now = now_us();
-    // TODO: bounds check
-    auto &target = charger_state[client_id];
     auto &target_alloc = charger_allocation_state[client_id];
 
     // Don't update if the uptimes are the same.
@@ -383,33 +381,69 @@ static constexpr int16_t NOT_AUTHORIZED = -1;
 static constexpr int16_t UNKNOWN_NFC_TAG = -2;
 static constexpr int16_t AUTHD_ANONYMOUSLY = 0;
 
+static bool get_uid_str(uint32_t uid, char uid_str[15])
+{
+    bool is_local_charger = false;
+    if (uid == esp32_common.get_uid_num()) {
+        is_local_charger = true;
+    } else {
+        tf_base58_encode(uid, uid_str);
+    }
+    return is_local_charger;
+}
+
+// charge_tracker.currentlyCharging is very expensive,
+// as it opens a file on the data partition to read its size.
+// Caching whether we've written a charge start or stop last
+// reduces the time spent in the task that processes managed
+// charger's packages by > 90 %.
+// Before this change, that task was by far the most expensive one.
+static bool currently_charging(uint8_t charger_idx, uint32_t uid, ChargeManager::ChargeTrackerCache &cache)
+{
+    if (cache.valid[charger_idx])
+        return cache.currently_charging[charger_idx];
+
+    char uid_str[15];
+    bool is_local_charger = get_uid_str(uid, uid_str);
+
+    bool charging = charge_tracker.currentlyCharging(is_local_charger ? nullptr : uid_str);
+
+    cache.currently_charging[charger_idx] = charging;
+    cache.valid[charger_idx] = true;
+    return charging;
+}
+
+static void set_currently_charging(bool charging, int8_t charger_idx, ChargeManager::ChargeTrackerCache &cache)
+{
+    cache.currently_charging[charger_idx] = charging;
+    cache.valid[charger_idx] = true;
+}
+
 static void update_charge_tracking(
-    uint8_t client_id,
     cm_state_v1 *v1,
     const CurrentAllocatorConfig *cfg,
-    ChargerState *charger_state)
+    ChargerState &target,
+    uint8_t charger_idx,
+    ChargeManager::ChargeTrackerCache &cache)
 {
 #if MODULE_CHARGE_TRACKER_AVAILABLE()
     if (!cfg->enable_central_management)
         return;
 
     auto now = now_us();
-    // TODO: bounds check
-    auto &target = charger_state[client_id];
 
     // Populate first and last tracked charge when we first see this charger
     if (target.last_update == 0_us) {
         char uid_str[15];
-        bool is_local_charger = false;
-        if (target.uid == esp32_common.get_uid_num()) {
-            is_local_charger = true;
-        } else {
-            tf_base58_encode(target.uid, uid_str);
-        }
+        bool is_local_charger = get_uid_str(target.uid, uid_str);
 
         ChargeStart cs;
 
-        if (charge_tracker.currentlyCharging(is_local_charger ? nullptr : uid_str, &cs)) {
+        // No need to use the cache here: This only happens once per charger and the cache does not store the ChargeStart's user id.
+        bool charging = charge_tracker.currentlyCharging(is_local_charger ? nullptr : uid_str, &cs);
+        set_currently_charging(charging, charger_idx, cache);
+
+        if (charging) {
             if (v1->charger_state != 0 && (target.authenticated_user_id < 0 || target.authenticated_user_id == cs.user_id)) {
                 // Car is still connected and we trust our charge tracking. Authenticate for tracked user.
                 target.authenticated_user_id = cs.user_id;
@@ -421,22 +455,17 @@ static void update_charge_tracking(
                     0, // We don't know when the car was disconnected -> unknown duration
                     v1->energy_abs,
                     is_local_charger ? nullptr : uid_str);
+                set_currently_charging(false, charger_idx, cache);
             }
         }
     }
 
     // If tracking, a vehicle is plugged in and we are authenticated, track a start if not done already.
     if (v1->charger_state != 0 && target.authenticated_user_id != NOT_AUTHORIZED && target.authenticated_user_id != UNKNOWN_NFC_TAG) {
-        char uid_str[15];
-        bool is_local_charger = false;
-        if (target.uid == esp32_common.get_uid_num()) {
-            is_local_charger = true;
-        } else {
-            tf_base58_encode(target.uid, uid_str);
-        }
+        if (!currently_charging(charger_idx, target.uid, cache)) {
+            char uid_str[15];
+            bool is_local_charger = get_uid_str(target.uid, uid_str);
 
-        // TODO: optimize this!
-        if (!charge_tracker.currentlyCharging(is_local_charger ? nullptr : uid_str)) {
             uint32_t charge_start = 0;
             timeval _timeval;
             if (rtc.clock_synced(&_timeval))
@@ -449,34 +478,33 @@ static void update_charge_tracking(
                                        CMAuthType::None,
                                        Config::ConfVariant(),
                                        is_local_charger ? nullptr : uid_str);
+            set_currently_charging(true, charger_idx, cache);
+            target.charge_start_tracked = now;
         }
     }
 
     // If tracking and no vehicle is plugged in track a stop if not done already.
     if (v1->charger_state == 0) {
-        char uid_str[15];
-        bool is_local_charger = false;
-        if (target.uid == esp32_common.get_uid_num()) {
-            is_local_charger = true;
-        } else {
-            tf_base58_encode(target.uid, uid_str);
-        }
+        if (currently_charging(charger_idx, target.uid, cache)) {
+            char uid_str[15];
+            bool is_local_charger = get_uid_str(target.uid, uid_str);
 
-        if (charge_tracker.currentlyCharging(is_local_charger ? nullptr : uid_str)) {
+            auto charge_duration = target.charge_start_tracked != 0_us ? (now - target.charge_start_tracked) : 0_us;
+
             charge_tracker.endCharge(
-                (now - target.last_plug_in).to<seconds_t>().as<uint32_t>(),
+                charge_duration.to<seconds_t>().as<uint32_t>(),
                 v1->energy_abs,
                 is_local_charger ? nullptr : uid_str);
+            set_currently_charging(false, charger_idx, cache);
         }
+
+        target.charge_start_tracked = 0_us;
     }
 #endif
 }
 
-static bool on_auth_success(uint8_t new_user_id,
-    uint8_t client_id,
-    ChargerState *charger_state)
+static bool on_auth_success(uint8_t new_user_id, ChargerState &target)
 {
-    auto &target = charger_state[client_id];
     if (target.authenticated_user_id == NOT_AUTHORIZED || target.authenticated_user_id == UNKNOWN_NFC_TAG) {
         // Authorize
         target.authenticated_user_id = new_user_id;
@@ -495,44 +523,74 @@ static bool on_auth_success(uint8_t new_user_id,
     return true;
 }
 
+static constexpr const millis_t AUTH_STALE_THRES = 2_s;
+static constexpr const micros_t CABLE_TIMEOUT = 30_s; // Keep authd for up to this value even if no cable is plugged in yet.
+static constexpr const micros_t DEFAULT_DEADTIME_POST_START = 30_s; // Ignore auths for this time after successfully authed. Prevents immediate deauth when presenting the same tag twice.
+
 static bool update_authentication(
     uint8_t client_id,
     cm_state_v1 *v1,
     cm_state_v5 *v5,
     const CurrentAllocatorConfig *cfg,
-    ChargerState *charger_state)
+    ChargerState &target)
 {
-    // TODO: bounds check
-    auto &target = charger_state[client_id];
+    auto now = now_us();
 
     bool auth_info_changed = false;
     if (v5 == nullptr) {
         memset(target.auth_info, 0, sizeof(target.auth_info));
+        // TODO: should we return true once in the case of a firmware downgrade? Deciding to not handle this right now.
     } else {
-        // The newest auth info is at index 0. So it is enough to compare the first entry to see if anything changed.
-        auth_info_changed = target.auth_info[0] != v5->auth_info[0];
-        if (auth_info_changed) {
+        ChargerState::AuthInfo new_auths[ARRAY_SIZE(v5->auth_info)];
+        for (size_t i = 0; i < std::size(v5->auth_info); ++i) {
+            new_auths[i] = ChargerState::AuthInfo{v5->auth_info[i]};
+
+            if (v5->auth_info[i].get_relative_last_seen_s() == 0) {
+                new_auths[i].seen_at = 0_ms;
+            } else {
+                for (size_t j = 0; j < std::size(target.auth_info); ++j) {
+                    auto &cached_info = target.auth_info[j];
+                    if (cached_info.is_other(v5->auth_info[i])) {
+                        continue;
+                    }
+
+                    if (!cached_info.is_older_than(v5->auth_info[i])) {
+                        new_auths[i].seen_at = cached_info.seen_at;
+                    }
+                }
+
+                if (new_auths[i].seen_at == 0_ms) {
+                    // Loop above didn't find a matching cached info.
+                    // This is a new entry.
+                    new_auths[i].seen_at = (now - seconds_t{v5->auth_info[i].get_relative_last_seen_s()}).to<millis_t>();
+                }
+            }
+
+            auth_info_changed |= target.auth_info[i].is_other_or_older_than(new_auths[i]);
 
 #if MODULE_NFC_AVAILABLE() && MODULE_AUTOMATION_AVAILABLE()
-            // Fire the NFC automation trigger for tags that were just seen by a
-            // managed charger. Skip this device's own state packets. Locally seen
-            // tags already fire the trigger via NFC::tag_seen.
-            const cm_auth_info &newest = v5->auth_info[0];
-            if ((v1->esp32_uid != esp32_common.get_uid_num()) &&
-                ((newest.auth_method == CMAuthType::NFC) || (newest.auth_method == CMAuthType::InjectedNFC)) &&
-                (newest.last_seen_s != 0) &&
-                (newest.last_seen_s < 2)) {
-                nfc.remote_tag_seen(newest.nfc.tag_type, newest.nfc.tag_id, newest.nfc.tag_id_len, static_cast<int8_t>(client_id));
+            if (i == 0 && auth_info_changed) {
+                // TODO: should this pass through the charge_authorization module?
+                // With the idea that we could for example add EV automation rules similar to the NFC ones?
+
+                // Fire the NFC automation trigger for tags that were just seen by a
+                // managed charger. Skip this device's own state packets. Locally seen
+                // tags already fire the trigger via NFC::tag_seen.
+                const auto &newest = new_auths[0];
+                if ((v1->esp32_uid != esp32_common.get_uid_num()) &&
+                    ((newest.auth_method == CMAuthType::NFC) || (newest.auth_method == CMAuthType::InjectedNFC)) &&
+                    (newest.seen_at != 0_ms) &&
+                    (newest.seen_at + AUTH_STALE_THRES < now)) {
+                    nfc.remote_tag_seen(newest.nfc.tag_type, newest.nfc.tag_id, newest.nfc.tag_id_len, static_cast<int8_t>(client_id));
+                }
             }
 #endif
         }
-        memcpy(target.auth_info, v5->auth_info, sizeof(target.auth_info));
-    }
 
-    micros_t deadtime = 30_s;
-#if MODULE_NFC_AVAILABLE()
-    deadtime = nfc.get_deadtime_post_start();
-#endif
+        for (size_t i = 0; i < std::size(new_auths); ++i) {
+            target.auth_info[i] = new_auths[i];
+        }
+    }
 
     // If central auth is disabled, always authorize
     if (!cfg->enable_central_management) {
@@ -540,6 +598,11 @@ static bool update_authentication(
         target.user_current = get_user_current(target.authenticated_user_id);
         return auth_info_changed;
     }
+
+    micros_t deadtime = DEFAULT_DEADTIME_POST_START;
+#if MODULE_NFC_AVAILABLE()
+    deadtime = nfc.get_deadtime_post_start();
+#endif
 
     // De-authorize on plug out
     if (v1->charger_state == 0 && target.charger_state != 0) {
@@ -551,9 +614,12 @@ static bool update_authentication(
     }
 
     // De-authorize when the last auth expires and there is still no car connected
-    if (target.last_auth_success_timestamp != 0_us && deadline_elapsed(target.last_auth_success_timestamp + 30_s) && v1->charger_state == 0) {
+    if (target.last_auth_success_timestamp != 0_us && deadline_elapsed(target.last_auth_success_timestamp + CABLE_TIMEOUT) && v1->charger_state == 0) {
         target.authenticated_user_id = NOT_AUTHORIZED;
         target.user_current = 0;
+
+        // Allow re-auth immediately
+        target.last_auth_success_timestamp = -deadtime;
     }
 
     // If we are still in the auth deadtime, ignore new auths.
@@ -565,20 +631,20 @@ static bool update_authentication(
         return auth_info_changed;
 
     micros_t latest_auth_fail = 0_us;
-    for (int i = ARRAY_SIZE(v5->auth_info) - 1; i >= 0; --i) {
-        const cm_auth_info &info = v5->auth_info[i];
-        if (info.last_seen_s != 0 && info.last_seen_s < 2) {
+    for (int i = ARRAY_SIZE(target.auth_info) - 1; i >= 0; --i) {
+        const auto &info = target.auth_info[i];
+        if (info.seen_at != 0_ms && (info.seen_at + AUTH_STALE_THRES >= now)) {
             int16_t tag_auth = NOT_AUTHORIZED;
 #if MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
             tag_auth = charge_authorization.find_user(info);
             if (tag_auth == -1)
                 tag_auth = UNKNOWN_NFC_TAG;
 #endif
-            if (tag_auth >= AUTHD_ANONYMOUSLY && on_auth_success((uint8_t) tag_auth, client_id, charger_state)) {
-                target.last_auth_success_timestamp = now_us() - seconds_t{info.last_seen_s};
+            if (tag_auth >= AUTHD_ANONYMOUSLY && on_auth_success((uint8_t) tag_auth, target)) {
+                target.last_auth_success_timestamp = info.seen_at;
                 break; // A successful auth wins immediately.
             } else if (tag_auth == UNKNOWN_NFC_TAG) {
-                latest_auth_fail = now_us() - seconds_t{info.last_seen_s};
+                latest_auth_fail = info.seen_at;
             }
         }
     }
@@ -590,7 +656,7 @@ static bool update_authentication(
     return auth_info_changed;
 }
 
-static void update_uid(uint8_t client_id, cm_state_v1 *v1, Config *config, ChargerState *charger_state) {
+static void update_uid(uint8_t client_id, cm_state_v1 *v1, Config *config, ChargerState &target) {
     if (client_id >= config->get("chargers")->count())
         return;
 
@@ -602,19 +668,23 @@ static void update_uid(uint8_t client_id, cm_state_v1 *v1, Config *config, Charg
         const String &name = config->get("chargers")->get(client_id)->get("name")->asString();
         charge_manager.rename_charger(v1->esp32_uid, name);
     }
-    auto &target = charger_state[client_id];
+
     target.uid = v1->esp32_uid;
 }
 
-static void update_charge_mode(uint8_t client_id, cm_state_v1 *v1, cm_state_v4 *v4, ChargerState *charger_state) {
+static void update_charge_mode(uint8_t client_id, cm_state_v1 *v1, cm_state_v4 *v4, ChargerState &target) {
     // If requested_charge_mode is default, no charge mode change is requested.
     if (v4 != nullptr && v4->requested_charge_mode != (uint8_t)ConfigChargeMode::Default)
-        charger_state[client_id].charge_mode = charge_manager.config_cm_to_cm((ConfigChargeMode)v4->requested_charge_mode);
+        target.charge_mode = charge_manager.config_cm_to_cm((ConfigChargeMode)v4->requested_charge_mode);
 
     // If the car is unplugged, change back to the default charge mode once.
-    if (v1->charger_state == 0 && charger_state[client_id].charger_state != 0) {
-        charger_state[client_id].charge_mode = charge_manager.config_cm_to_cm(ConfigChargeMode::Default);
+    if (v1->charger_state == 0 && target.charger_state != 0) {
+        target.charge_mode = charge_manager.config_cm_to_cm(ConfigChargeMode::Default);
     }
+}
+
+static void update_soc(cm_state_v6 *v6, ChargerState &target) {
+    target.ev_soc = (v6 != nullptr) ? v6->ev_soc : CM_STATE_V6_EV_SOC_UNKNOWN;
 }
 
 bool ChargeManager::send_client_packet(uint8_t i) {
@@ -653,6 +723,18 @@ bool ChargeManager::send_client_packet(uint8_t i) {
         phases = 0; // 0 phases are ignored except with WARP* firmware == 2.6.0. 2.6.1 fixed this two weeks later
     }
 
+    // Charge parameters of the connected EV.
+    uint16_t ev_capacity = 0;           // 0.1 kWh, 0 = unknown
+    uint8_t ev_charging_efficiency = 0; // percent, 0 = unknown
+#if MODULE_EV_AVAILABLE()
+    for (const auto &info : this->charger_state[i].auth_info) {
+        if (info.seen_at != 0_ms && (info.auth_method == CMAuthType::EV || info.auth_method == CMAuthType::InjectedEV)) {
+            ev.get_charge_parameters(info.ev.mac, &ev_capacity, &ev_charging_efficiency);
+            break;
+        }
+    }
+#endif
+
     return cm_networking.send_manager_update(i,
                                              ignore_allocation,
                                              current,
@@ -662,43 +744,75 @@ bool ChargeManager::send_client_packet(uint8_t i) {
                                              this->supported_charge_mode_bitmask,
                                              auth_feedback,
                                              this->ca_config->enable_central_management,
-                                             this->ca_config->enable_central_management);
+                                             this->ca_config->enable_central_management,
+                                             ev_capacity,
+                                             ev_charging_efficiency);
 }
+
+// three auths @ ~ 100 bytes max. No need to be exact here.
+constexpr const size_t MAX_AUTH_INFO_LEN_PER_CHARGER = 512;
 
 void ChargeManager::start_manager_task()
 {
     auto get_charger_name_fn = [this](uint8_t i){ return this->get_charger_name(i);};
 
-    cm_networking.register_manager(this->hosts.get(), charger_count, [this, get_charger_name_fn](uint8_t client_id, cm_state_v1 *v1, cm_state_v2 *v2, cm_state_v3 *v3, cm_state_v4 *v4, cm_state_v5 *v5) mutable {
+    {
+        ws.addFirstPacketCb(constexpr_strlen("charge_manager/chargers/123/auth_info") + 1 /*\0*/, MAX_AUTH_INFO_LEN_PER_CHARGER, [this, i = (uint8_t)0](StringWriter *sw, bool first_call) mutable {
+            if (first_call)
+                i = 0;
+
+            for (; i < this->charger_count; ++i) {
+                char path_buf[constexpr_strlen("charge_manager/chargers/123/auth_info") + 1 /*\0*/];
+                size_t written = snprintf(path_buf, std::size(path_buf), "charge_manager/chargers/%u/auth_info", i);
+
+                if (!ws.format_pre_payload(sw, path_buf, written, MAX_AUTH_INFO_LEN_PER_CHARGER))
+                    return false;
+
+                this->build_auth_info_json(sw, i);
+                ws.format_post_payload(sw);
+            }
+
+            return true;
+        });
+    }
+
+    cm_networking.register_manager(this->hosts.get(), charger_count, [this, get_charger_name_fn](uint8_t client_id, cm_state_v1 *v1, cm_state_v2 *v2, cm_state_v3 *v3, cm_state_v4 *v4, cm_state_v5 *v5, cm_state_v6 *v6) mutable {
+            if (client_id >= this->charger_count)
+                return;
+
+            auto &target = this->charger_state[client_id];
+
             if (is_packet_stale(
                     client_id,
                     v1,
-                    this->charger_state,
+                    target,
                     this->charger_allocation_state,
                     this->hosts.get(),
                     get_charger_name_fn))
                 return;
 
-            update_uid(client_id, v1, &this->config, this->charger_state);
+            update_uid(client_id, v1, &this->config, target);
 
-            update_charge_mode(client_id, v1, v4, this->charger_state);
+            update_charge_mode(client_id, v1, v4, target);
 
-            this->auth_info_changed |= update_authentication(client_id, v1, v5, this->ca_config, this->charger_state);
-            this->auth_info_chargers_seen |= uint64_t{1} << client_id;
+            update_soc(v6, target);
 
-            // this has the problem that in case one charger is not reachable, the auth_changed flag will never be reset.
-            // Maybe we should fix this but ignore for now
-            static_assert(MAX_CONTROLLED_CHARGERS <= 64, "auth info charger tracking mask is too small");
-            const uint64_t all_chargers_mask = this->charger_count == 64
-                ? std::numeric_limits<uint64_t>::max()
-                : (uint64_t{1} << this->charger_count) - 1;
-            if (this->auth_info_chargers_seen == all_chargers_mask) {
-                this->state.get("auth_changed")->updateBool(this->auth_info_changed);
-                this->auth_info_changed = false;
-                this->auth_info_chargers_seen = 0;
+            auto auth_info_changed = update_authentication(client_id, v1, v5, this->ca_config, target);
+
+            if (auth_info_changed) {
+                constexpr const size_t prefix_len = constexpr_strlen("charge_manager/chargers/123/auth_info");
+                char path_buf[prefix_len + 1 /*\0*/];
+                snprintf(path_buf, std::size(path_buf), "charge_manager/chargers/%u/auth_info", client_id);
+
+                StringBuilder sb;
+
+                if (ws.pushRawStateUpdateBegin(&sb, MAX_AUTH_INFO_LEN_PER_CHARGER, path_buf, strlen(path_buf))) {
+                    this->build_auth_info_json(&sb, client_id);
+                    ws.pushRawStateUpdateEnd(&sb);
+                }
             }
 
-            update_charge_tracking(client_id, v1, this->ca_config, this->charger_state);
+            update_charge_tracking(v1, this->ca_config, target, client_id, this->charge_tracker_cache);
 
             update_from_client_packet(
                     client_id,
@@ -706,7 +820,7 @@ void ChargeManager::start_manager_task()
                     v2,
                     v3,
                     this->ca_config,
-                    this->charger_state,
+                    target,
                     this->charger_allocation_state,
                     this->hosts.get(),
                     get_charger_name_fn
@@ -954,6 +1068,7 @@ void ChargeManager::setup()
         charger_state[i].phase_rotation = convert_phase_rotation(config.get("chargers")->get(i)->get("rot")->asEnum<CMPhaseRotation>());
         charger_state[i].last_phase_switch = -ca_config->global_hysteresis;
         charger_state[i].authenticated_user_id = NOT_AUTHORIZED;
+        charger_state[i].ev_soc = CM_STATE_V6_EV_SOC_UNKNOWN;
     }
 
     reset_limits();
@@ -1406,67 +1521,25 @@ void ChargeManager::register_urls()
         return request.send_bytes(200, buf.get(), read);
     });
 
+    // Keep this API for debug purposes.
+    // The web interfaces receives auth_info via web sockets.
     server.on_HTTPThread("/charge_manager/auth_info", HTTP_GET, [this](WebServerRequest request) {
-        auto now = now_us();
         constexpr size_t BUF_SIZE = 20480;
         auto buf = heap_alloc_array<char>(BUF_SIZE);
         if (buf == nullptr) {
             return request.send_plain(507);
         }
 
-        TFJsonSerializer json{buf.get(), BUF_SIZE};
-        json.addArray();
-
+        StringWriter sw{buf.get(), BUF_SIZE};
+        sw.putc('[');
         for (size_t idx = 0; idx < this->charger_count; ++idx) {
-            json.addArray();
-            for (int i = 0; i < 3; ++i) {
-                const auto &info = this->charger_state[idx].auth_info[i];
-                json.addObject();
-                json.addMemberNumber("seen_at", (now - seconds_t{info.last_seen_s}).to<millis_t>().as<int64_t>());
-                json.addMemberArray("auth_info");
-                json.addNumber(static_cast<uint8_t>(info.auth_method));
-
-                switch (info.auth_method) {
-                    case CMAuthType::NFC:
-                    case CMAuthType::InjectedNFC: {
-                            char tag_id_str[CM_AUTH_INFO_TAG_ID_STRING_LEN + 1];
-                            hexdump(info.nfc.tag_id, info.nfc.tag_id_len, tag_id_str, ARRAY_SIZE(tag_id_str), HexdumpCase::Upper, ':');
-                            json.addObject();
-                            json.addMemberString("tag_id", tag_id_str);
-                            json.addMemberNumber("tag_type", info.nfc.tag_type);
-                            json.endObject();
-                        }
-                        break;
-
-                    case CMAuthType::EV:
-                    case CMAuthType::InjectedEV:{
-                            char mac_str[ARRAY_SIZE(info.ev.mac) * 3];
-                            hexdump(info.ev.mac, ARRAY_SIZE(info.ev.mac), mac_str, ARRAY_SIZE(mac_str), HexdumpCase::Upper, ':');
-
-                            json.addObject();
-                            json.addMemberString("mac", mac_str);
-                            json.endObject();
-
-                        }
-                        break;
-
-                    case CMAuthType::None:
-                    case CMAuthType::Lost:
-                    default:
-                        json.addNull();
-                        break;
-                }
-                json.endArray();
-
-                json.endObject();
-            }
-            json.endArray();
+            this->build_auth_info_json(&sw, idx);
+            if (idx != this->charger_count - 1)
+                sw.putc(',');
         }
+        sw.putc(']');
 
-        json.endArray();
-        json.end();
-
-        return request.send_json(200, json);
+        return request.send_json(200, sw);
     });
 #endif
 
@@ -1600,6 +1673,7 @@ void ChargeManager::update_charger_state_config(uint8_t idx) {
     charger_cfg->get("uid")->updateUint(charger.uid);
 
     charger_cfg->get("u")->updateInt(charger.authenticated_user_id);
+    charger_cfg->get("soc")->updateUint(charger.ev_soc);
 
     uint8_t bits = (charger.phases << 3) | (charger.phase_switch_supported << 2) | (charger.cp_disconnect_state << 1) | charger.cp_disconnect_supported;
     ll_charger_cfg->get("b")->updateUint(bits);
@@ -1739,4 +1813,60 @@ void ChargeManager::reset_limits()
         this->limits.min_expiration_ts[i] = 0_us;
     }
     this->limits.max_pv_expiration_ts = 0_us;
+}
+
+void ChargeManager::build_auth_info_json(StringWriter *sw, uint8_t idx) {
+    // Only allow writing up to MAX_AUTH_INFO_LEN_PER_CHARGER:
+    // The remaining buffer may be larger, if we are sending a web socket frame.
+    // Don't allow to take away the space for the web socket frame content suffix.
+    assert(sw->getRemainingLength() >= MAX_AUTH_INFO_LEN_PER_CHARGER);
+    TFJsonSerializer json{sw->getRemainingPtr(), MAX_AUTH_INFO_LEN_PER_CHARGER};
+
+    json.addArray();
+    for (int i = 0; i < 3; ++i) {
+        const auto &info = this->charger_state[idx].auth_info[i];
+        json.addObject();
+        json.addMemberNumber("seen_at", info.seen_at.to<millis_t>().as<int64_t>());
+        json.addMemberArray("auth_info");
+        json.addNumber(static_cast<uint8_t>(info.auth_method));
+
+        switch (info.auth_method) {
+            case CMAuthType::NFC:
+            case CMAuthType::InjectedNFC: {
+                    char tag_id_str[CM_AUTH_INFO_TAG_ID_STRING_LEN + 1];
+                    hexdump(info.nfc.tag_id, info.nfc.tag_id_len, tag_id_str, ARRAY_SIZE(tag_id_str), HexdumpCase::Upper, ':');
+                    json.addObject();
+                    json.addMemberString("tag_id", tag_id_str);
+                    json.addMemberNumber("tag_type", info.nfc.tag_type);
+                    json.endObject();
+                }
+                break;
+
+            case CMAuthType::EV:
+            case CMAuthType::InjectedEV:{
+                    char mac_str[ARRAY_SIZE(info.ev.mac) * 3];
+                    hexdump(info.ev.mac, ARRAY_SIZE(info.ev.mac), mac_str, ARRAY_SIZE(mac_str), HexdumpCase::Upper, ':');
+
+                    json.addObject();
+                    json.addMemberString("mac", mac_str);
+                    json.endObject();
+
+                }
+                break;
+
+            case CMAuthType::None:
+            case CMAuthType::Lost:
+            default:
+                json.addNull();
+                break;
+        }
+        json.endArray();
+
+        json.endObject();
+    }
+    json.endArray();
+
+    json.end();
+
+    sw->setLength(sw->getLength() + json.buf_strlen);
 }
