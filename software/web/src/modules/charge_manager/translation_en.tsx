@@ -39,7 +39,7 @@ let x = {
             "enable_watchdog_muted": "only enable if using the API (not required for normal charge manager use!)",
             "enable_watchdog_desc": "Sets the available current to the default value if it is not updated every 30 seconds",
             "enable_central_management": "Central management",
-            "enable_central_management_desc": "Tracks charges of controlled chargers on this device (the charge manager). Users must authorize (for example via NFC tag) to charge. Users and NFC tags must be configured on this device.",
+            "enable_central_management_desc": "Tracks charges of controlled chargers on this device (the charge manager). Users must authorize (for example via NFC tag or autocharge) to charge. Users and NFC tags must be configured on this device.",
 
             "verbose": "Current distribution log enabled",
             "verbose_desc": "Creates log entries whenever current is redistributed",
@@ -229,6 +229,8 @@ let x = {
             "ampere_allocated": "allocated",
             "ampere_supported": "supported",
 
+            "soc": "SoC",
+
             "last_update_prefix": "Unavailable for",
             "last_update_suffix": "",
             "save_failed": "Failed to save the charge manager settings.",
@@ -295,7 +297,6 @@ let x = {
             "cd_supported_by_charger": "Charger limit",
             "cd_left_over": "Left over current",
             "cd_user_limit": "User limit",
-            "currently_charging_user": "Charging user",
             "authorize_charger": "Authorize",
             "authorize_charger_for_user": "Authorize charge for user",
             "authorize_charger_no_users": "No users configured",
