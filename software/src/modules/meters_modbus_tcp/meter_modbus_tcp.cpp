@@ -113,6 +113,7 @@ void MeterModbusTCP::setup(Config *ephemeral_config)
         return;
     }
 
+    primary_table = table;
     max_register_count = std::min(static_cast<size_t>(METER_MODBUS_TCP_REGISTER_BUFFER_SIZE), max_register_count);
 
     if (table->fixed_location != MeterLocation::Unknown) {
@@ -168,6 +169,10 @@ void MeterModbusTCP::connect_callback(TFGenericTCPClientConnectResult result, TF
 
     generic_read_request.data = register_buffer;
     generic_read_request.done_callback = [this]{ read_done(); };
+
+    if (reset_table_on_connect) {
+        table = primary_table;
+    }
 
     read_index = 0;
     read_next();
@@ -242,14 +247,13 @@ void MeterModbusTCP::read_done()
             timeout->updateUint(timeout->asUint() + 1);
         }
         else if (generic_read_request.result == TFModbusTCPClientTransactionResult::ModbusIllegalDataAddress
-              && is_goodwe_inverter_grid_meter()
-              && goodwe_inverter.grid_detect_state == GoodweGridDetectState::Reading
+              && table == &goodwe_inverter_grid_detect_table
               && generic_read_request.start_address == GoodweInverterGridDetectAddress::ActiveEnergyTotalBuyTotal) {
-            goodwe_inverter.grid_detect_state = GoodweGridDetectState::Detected32bitEnergy;
+            logger.printfln_meter("Goodwe inverter with 32-bit grid energy registers detected (reading 64-bit grid energy register returns error)");
+
             table = &goodwe_inverter_grid_32bit_energy_table;
             read_index = 0;
 
-            logger.printfln_meter("Goodwe inverter with 32-bit grid energy registers detected (reading 64-bit grid energy register returns error)");
             meters.declare_value_ids(slot, table->ids, table->ids_length);
         }
 
@@ -528,352 +532,446 @@ bool MeterModbusTCP::parse()
         value = static_cast<float>(value_f64);
     }
 
-    if (table == &sungrow_hybrid_inverter_output_type_table
-     && spec->start_address == SungrowHybridInverterOutputTypeAddress::OutputType) {
-        switch (c16.u) {
-        case 0:
-            table = &sungrow_hybrid_inverter_1p2l_table;
-            logger.printfln_meter("Sungrow 1P2L hybrid inverter detected");
-            break;
+    if (table == &sungrow_hybrid_inverter_output_type_table) {
+        if (spec->start_address == SungrowHybridInverterOutputTypeAddress::OutputType) {
+            switch (c16.u) {
+            case 0:
+                logger.printfln_meter("Sungrow 1P2L hybrid inverter detected");
+                table = &sungrow_hybrid_inverter_1p2l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 1:
-            table = &sungrow_hybrid_inverter_3p4l_table;
-            logger.printfln_meter("Sungrow 3P4L hybrid inverter detected");
-            break;
+            case 1:
+                logger.printfln_meter("Sungrow 3P4L hybrid inverter detected");
+                table = &sungrow_hybrid_inverter_3p4l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 2:
-            table = &sungrow_hybrid_inverter_3p3l_table;
-            logger.printfln_meter("Sungrow 3P3L hybrid inverter detected");
-            break;
+            case 2:
+                logger.printfln_meter("Sungrow 3P3L hybrid inverter detected");
+                table = &sungrow_hybrid_inverter_3p3l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Sungrow hybrid inverter has unknown output type: %u", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Sungrow hybrid inverter has unknown output type: %u", c16.u);
+                break;
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &sungrow_string_inverter_output_type_table
-     && spec->start_address == SungrowStringInverterOutputTypeAddress::OutputType) {
-        switch (c16.u) {
-        case 0:
-            table = &sungrow_string_inverter_1p2l_table;
-            logger.printfln_meter("Sungrow 1P2L string inverter detected");
-            break;
+    if (table == &sungrow_string_inverter_output_type_table) {
+        if (spec->start_address == SungrowStringInverterOutputTypeAddress::OutputType) {
+            switch (c16.u) {
+            case 0:
+                logger.printfln_meter("Sungrow 1P2L string inverter detected");
+                table = &sungrow_string_inverter_1p2l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 1:
-            table = &sungrow_string_inverter_3p4l_table;
-            logger.printfln_meter("Sungrow 3P4L string inverter detected");
-            break;
+            case 1:
+                logger.printfln_meter("Sungrow 3P4L string inverter detected");
+                table = &sungrow_string_inverter_3p4l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 2:
-            table = &sungrow_string_inverter_3p3l_table;
-            logger.printfln_meter("Sungrow 3P3L string inverter detected");
-            break;
+            case 2:
+                logger.printfln_meter("Sungrow 3P3L string inverter detected");
+                table = &sungrow_string_inverter_3p3l_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Sungrow string inverter has unknown output type: %u", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Sungrow string inverter has unknown output type: %u", c16.u);
+                break;
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &deye_hybrid_inverter_battery_device_type_table
-     && spec->start_address == DeyeHybridInverterBatteryDeviceTypeAddress::DeviceType) {
-        switch (c16.u) {
-        case 0x0002:
-        case 0x0003:
-        case 0x0004:
-            logger.printfln_meter("Deye hybrid inverter has unsupported device type: 0x%04x", c16.u);
-            return false;
+    if (table == &deye_hybrid_inverter_battery_device_type_table) {
+        if (spec->start_address == DeyeHybridInverterBatteryDeviceTypeAddress::DeviceType) {
+            switch (c16.u) {
+            case 0x0002:
+            case 0x0003:
+            case 0x0004:
+                logger.printfln_meter("Deye hybrid inverter has unsupported device type: 0x%04x", c16.u);
+                break;
 
-        case 0x0005:
-            table = &deye_hybrid_inverter_battery_low_voltage_table;
-            logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
-            break;
+            case 0x0005:
+                logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
+                table = &deye_hybrid_inverter_battery_low_voltage_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 0x0006:
-        case 0x0106:
-            table = &deye_hybrid_inverter_battery_high_voltage_table;
-            logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
-            break;
+            case 0x0006:
+            case 0x0106:
+                logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
+                table = &deye_hybrid_inverter_battery_high_voltage_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Deye hybrid inverter has unknown device type: 0x%04x", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Deye hybrid inverter has unknown device type: 0x%04x", c16.u);
+                break;
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &deye_hybrid_inverter_pv_device_type_table
-     && spec->start_address == DeyeHybridInverterPVDeviceTypeAddress::DeviceType) {
-        switch (c16.u) {
-        case 0x0002:
-        case 0x0003:
-        case 0x0004:
-            logger.printfln_meter("Deye hybrid inverter has unsupported device type: 0x%04x", c16.u);
-            return false;
+    if (table == &deye_hybrid_inverter_pv_device_type_table) {
+        if (spec->start_address == DeyeHybridInverterPVDeviceTypeAddress::DeviceType) {
+            switch (c16.u) {
+            case 0x0002:
+            case 0x0003:
+            case 0x0004:
+                logger.printfln_meter("Deye hybrid inverter has unsupported device type: 0x%04x", c16.u);
+                return false;
 
-        case 0x0005:
-            table = &deye_hybrid_inverter_pv_low_voltage_table;
-            logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
-            break;
+            case 0x0005:
+                logger.printfln_meter("Deye hybrid inverter with low-voltage battery detected");
+                table = &deye_hybrid_inverter_pv_low_voltage_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 0x0006:
-        case 0x0106:
-            table = &deye_hybrid_inverter_pv_high_voltage_table;
-            logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
-            break;
+            case 0x0006:
+            case 0x0106:
+                logger.printfln_meter("Deye hybrid inverter with high-voltage battery detected: 0x%04x", c16.u);
+                table = &deye_hybrid_inverter_pv_high_voltage_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Deye hybrid inverter has unknown device type: 0x%04x", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Deye hybrid inverter has unknown device type: 0x%04x", c16.u);
+                return false;
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &goodwe_inverter_grid_detect_table
-     && spec->start_address == GoodweInverterGridDetectAddress::ActiveEnergyTotalBuyTotal
-     && goodwe_inverter.grid_detect_state == GoodweGridDetectState::Reading) {
-        if (c64.u == UINT64_MAX) {
-            table = &goodwe_inverter_grid_32bit_energy_table;
-            goodwe_inverter.grid_detect_state = GoodweGridDetectState::Detected32bitEnergy;
-            logger.printfln_meter("Goodwe inverter with 32-bit grid energy registers detected (reading 64-bit grid energy register returns invalid value)");
-        }
-        else {
-            table = &goodwe_inverter_grid_64bit_energy_table;
-            goodwe_inverter.grid_detect_state = GoodweGridDetectState::Detected64bitEnergy;
-            logger.printfln_meter("Goodwe inverter with 64-bit grid energy registers detected");
+    if (table == &goodwe_inverter_grid_detect_table) {
+        if (spec->start_address == GoodweInverterGridDetectAddress::ActiveEnergyTotalBuyTotal) {
+            if (c64.u == UINT64_MAX) {
+                logger.printfln_meter("Goodwe inverter with 32-bit grid energy registers detected (reading 64-bit grid energy register returns invalid value)");
+                table = &goodwe_inverter_grid_32bit_energy_table;
+            }
+            else {
+                logger.printfln_meter("Goodwe inverter with 64-bit grid energy registers detected");
+                table = &goodwe_inverter_grid_64bit_energy_table;
+            }
+
+            meters.declare_value_ids(slot, table->ids, table->ids_length);
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &goodwe_inverter_battery_modes_table
-     && spec->start_address == GoodweInverterBatteryModesAddress::Battery1Mode
-     && goodwe_inverter.battery_1_mode < 0) {
-        goodwe_inverter.battery_1_mode = c16.u;
+    if (table == &goodwe_inverter_battery_modes_table) {
+        if (spec->start_address == GoodweInverterBatteryModesAddress::Battery1Mode) {
+            goodwe_inverter.battery_1_mode = c16.u;
 
-        if (goodwe_inverter.battery_1_mode == UINT16_MAX) {
-            // The undocumented value 65535 has been observed in the wild. Treat it as "no battery"
-            goodwe_inverter.battery_1_mode = 0;
+            if (goodwe_inverter.battery_1_mode == UINT16_MAX) {
+                // The undocumented value 65535 has been observed in the wild. Treat it as "no battery"
+                goodwe_inverter.battery_1_mode = 0;
+            }
+
+            return true;
         }
 
-        return true;
-    }
+        if (spec->start_address == GoodweInverterBatteryModesAddress::Battery2Mode) {
+            goodwe_inverter.battery_2_mode = c16.u;
 
-    if (table == &goodwe_inverter_battery_modes_table
-     && spec->start_address == GoodweInverterBatteryModesAddress::Battery2Mode
-     && goodwe_inverter.battery_2_mode < 0) {
-        goodwe_inverter.battery_2_mode = c16.u;
+            if (goodwe_inverter.battery_2_mode == UINT16_MAX) {
+                // The undocumented value 65535 has been observed in the wild. Treat it as "no battery"
+                goodwe_inverter.battery_2_mode = 0;
+            }
 
-        if (goodwe_inverter.battery_2_mode == UINT16_MAX) {
-            // The undocumented value 65535 has been observed in the wild. Treat it as "no battery"
-            goodwe_inverter.battery_2_mode = 0;
-        }
-
-        if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode != 0) {
-            table = &goodwe_inverter_battery_1_plus_2_table;
-            logger.printfln_meter("Goodwe inverter with battery 1 and 2 detected");
-        }
-        else if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode == 0) {
-            table = &goodwe_inverter_battery_1_table;
-            logger.printfln_meter("Goodwe inverter with battery 1 detected");
-        }
-        else if (goodwe_inverter.battery_1_mode == 0 && goodwe_inverter.battery_2_mode != 0) {
-            table = &goodwe_inverter_battery_2_table;
-            logger.printfln_meter("Goodwe inverter with battery 2 detected");
-        }
-        else {
-            goodwe_inverter.battery_1_mode = -1;
-            goodwe_inverter.battery_2_mode = -1;
-            logger.printfln_meter("Goodwe inverter without battery detected");
-            return false;
+            if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode != 0) {
+                logger.printfln_meter("Goodwe inverter with battery 1 and 2 detected");
+                table = &goodwe_inverter_battery_1_plus_2_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (goodwe_inverter.battery_1_mode != 0 && goodwe_inverter.battery_2_mode == 0) {
+                logger.printfln_meter("Goodwe inverter with battery 1 detected");
+                table = &goodwe_inverter_battery_1_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (goodwe_inverter.battery_1_mode == 0 && goodwe_inverter.battery_2_mode != 0) {
+                logger.printfln_meter("Goodwe inverter with battery 2 detected");
+                table = &goodwe_inverter_battery_2_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else {
+                logger.printfln_meter("Goodwe inverter without battery detected");
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &fronius_gen24_plus_battery_type_table
-     && spec->start_address == FroniusGEN24PlusBatteryTypeAddress::InputIDOrModelID) {
-        switch (c16.u) {
-        case 1: // module/1/ID: Input ID
-            table = &fronius_gen24_plus_battery_integer_table;
-            fronius_gen24_plus.integer_start_address_shift = 0;
-            logger.printfln_meter("Fronius GEN24 Plus inverter in SunSpec int+sf mode detected");
-            break;
+    if (table == &fronius_gen24_plus_battery_type_table) {
+        if (spec->start_address == FroniusGEN24PlusBatteryTypeAddress::DeviceModel) {
+            if (c16.u == ((static_cast<uint16_t>('P') << 8) | static_cast<uint16_t>('r'))
+             || c16.u == ((static_cast<uint16_t>('S') << 8) | static_cast<uint16_t>('y'))) {
+                return true;
+            }
 
-        case 160: // ID: SunSpec Model ID
-            table = &fronius_gen24_plus_battery_float_table;
-            fronius_gen24_plus.integer_start_address_shift = 10;
-            logger.printfln_meter("Fronius GEN24 Plus inverter in SunSpec float mode detected");
-            break;
-
-        default:
-            logger.printfln_meter("Fronius GEN24 Plus inverter has malformed MPPT model: %u", c16.u);
+            logger.printfln_meter("Could not detect Fronius GEN24 [Plus] inverter: %u", c16.u);
             return false;
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
+        if (spec->start_address == FroniusGEN24PlusBatteryTypeAddress::IntegerModelIDOrFloatVArMaxPct) {
+            fronius_gen24_plus.integer_model_id_or_float_varmaxpct = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusGEN24PlusBatteryTypeAddress::IntegerModelLengthOrFloatVArAvalPct) {
+            fronius_gen24_plus.integer_model_length_or_float_varavalpct = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusGEN24PlusBatteryTypeAddress::IntegerInput1IDOrFloatModelID) {
+            fronius_gen24_plus.integer_input1_id_or_float_model_id = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusGEN24PlusBatteryTypeAddress::IntegerInput1IDStringOrFloatModelLength) {
+            fronius_gen24_plus.integer_input1_id_string_or_float_model_length = c16.u;
+
+            if (fronius_gen24_plus.integer_model_id_or_float_varmaxpct == 160
+             && fronius_gen24_plus.integer_model_length_or_float_varavalpct == 88
+             && fronius_gen24_plus.integer_input1_id_or_float_model_id == 1
+             && fronius_gen24_plus.integer_input1_id_string_or_float_model_length == ((static_cast<uint16_t>('M') << 8) | static_cast<uint16_t>('P'))) {
+                logger.printfln_meter("Fronius GEN24 Plus inverter in SunSpec int+sf mode detected");
+                fronius_gen24_plus.integer_start_address_shift = 0;
+                table = &fronius_gen24_plus_battery_integer_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (fronius_gen24_plus.integer_model_id_or_float_varmaxpct == 160
+                  && fronius_gen24_plus.integer_model_length_or_float_varavalpct == 48
+                  && fronius_gen24_plus.integer_input1_id_or_float_model_id == 1
+                  && fronius_gen24_plus.integer_input1_id_string_or_float_model_length == ((static_cast<uint16_t>('M') << 8) | static_cast<uint16_t>('P'))) {
+                logger.printfln_meter("Fronius GEN24 inverter without battery in SunSpec int+sf mode detected");
+            }
+            else if (fronius_gen24_plus.integer_input1_id_or_float_model_id == 160
+                  && fronius_gen24_plus.integer_input1_id_string_or_float_model_length == 88) {
+                logger.printfln_meter("Fronius GEN24 Plus inverter in SunSpec float mode detected");
+                fronius_gen24_plus.integer_start_address_shift = 10;
+                table = &fronius_gen24_plus_battery_float_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (fronius_gen24_plus.integer_input1_id_or_float_model_id == 160
+                  && fronius_gen24_plus.integer_input1_id_string_or_float_model_length == 48) {
+                logger.printfln_meter("Fronius GEN24 inverter without battery in SunSpec float mode detected");
+            }
+            else {
+                logger.printfln_meter("Could not detect Fronius GEN24 [Plus] inverter: %u, %u, %u, %u",
+                                      fronius_gen24_plus.integer_model_id_or_float_varmaxpct,
+                                      fronius_gen24_plus.integer_model_length_or_float_varavalpct,
+                                      fronius_gen24_plus.integer_input1_id_or_float_model_id,
+                                      fronius_gen24_plus.integer_input1_id_string_or_float_model_length);
+            }
+        }
+
         return false;
     }
 
-    if (table == &huawei_sun2000_battery_product_model_table
-     && spec->start_address == HuaweiSUN2000BatteryProductModelAddress::EnergyStorageProductModel
-     && huawei_sun2000.energy_storage_product_model < 0) {
-        switch (c16.u) {
-        case 0: // None
-            logger.printfln_meter("Huawei SUN2000 inverter has no battery connected");
-            return false;
+    if (table == &huawei_sun2000_battery_product_model_table) {
+        if (spec->start_address == HuaweiSUN2000BatteryProductModelAddress::EnergyStorageProductModel) {
+            switch (c16.u) {
+            case 0: // None
+                logger.printfln_meter("Huawei SUN2000 inverter has no battery connected");
+                break;
 
-        case 1: // LG RESU
-            table = &huawei_sun2000_battery_lg_resu_table;
-            logger.printfln_meter("Huawei SUN2000 inverter with LG RESU battery detected");
-            break;
+            case 1: // LG RESU
+                logger.printfln_meter("Huawei SUN2000 inverter with LG RESU battery detected");
+                table = &huawei_sun2000_battery_lg_resu_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 2: // Huawei LUNA2000
-            table = &huawei_sun2000_battery_huawei_luna2000_table;
-            logger.printfln_meter("Huawei SUN2000 inverter with Huawei LUNA2000 battery detected");
-            break;
+            case 2: // Huawei LUNA2000
+                logger.printfln_meter("Huawei SUN2000 inverter with Huawei LUNA2000 battery detected");
+                table = &huawei_sun2000_battery_huawei_luna2000_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Huawei SUN2000 inverter has unknown battery model: %u", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Huawei SUN2000 inverter has unknown battery model: %u", c16.u);
+                break;
+            }
         }
 
-        huawei_sun2000.energy_storage_product_model = c16.u;
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &huawei_sun2000_pv_string_count_table
-     && spec->start_address == HuaweiSUN2000PVStringCountAddress::NumberOfPVStrings) {
-        switch (c16.u) {
-        case 0:
-            table = &huawei_sun2000_pv_no_strings_table;
-            break;
+    if (table == &huawei_sun2000_pv_string_count_table) {
+        if (spec->start_address == HuaweiSUN2000PVStringCountAddress::NumberOfPVStrings) {
+            switch (c16.u) {
+            case 0:
+                table = &huawei_sun2000_pv_no_strings_table;
+                break;
 
-        case 1:
-            table = &huawei_sun2000_pv_1_string_table;
-            break;
+            case 1:
+                table = &huawei_sun2000_pv_1_string_table;
+                break;
 
-        case 2:
-            table = &huawei_sun2000_pv_2_strings_table;
-            break;
+            case 2:
+                table = &huawei_sun2000_pv_2_strings_table;
+                break;
 
-        case 3:
-            table = &huawei_sun2000_pv_3_strings_table;
-            break;
+            case 3:
+                table = &huawei_sun2000_pv_3_strings_table;
+                break;
 
-        case 4:
-            table = &huawei_sun2000_pv_4_strings_table;
-            break;
+            case 4:
+                table = &huawei_sun2000_pv_4_strings_table;
+                break;
 
-        case 5:
-            table = &huawei_sun2000_pv_5_strings_table;
-            break;
+            case 5:
+                table = &huawei_sun2000_pv_5_strings_table;
+                break;
 
-        case 6:
-            table = &huawei_sun2000_pv_6_strings_table;
-            break;
+            case 6:
+                table = &huawei_sun2000_pv_6_strings_table;
+                break;
 
-        case 7:
-            table = &huawei_sun2000_pv_7_strings_table;
-            break;
+            case 7:
+                table = &huawei_sun2000_pv_7_strings_table;
+                break;
 
-        case 8:
-            table = &huawei_sun2000_pv_8_strings_table;
-            break;
+            case 8:
+                table = &huawei_sun2000_pv_8_strings_table;
+                break;
 
-        case 9:
-        default:
-            table = &huawei_sun2000_pv_9_strings_table;
-            break;
+            case 9:
+            default:
+                table = &huawei_sun2000_pv_9_strings_table;
+                break;
+            }
+
+            logger.printfln_meter("Huawei SUN2000 inverter has %u PV string%s", c16.u, c16.u != 1 ? "s" : "");
+            meters.declare_value_ids(slot, table->ids, table->ids_length);
         }
 
-        logger.printfln_meter("Huawei SUN2000 inverter has %u PV string%s", c16.u, c16.u != 1 ? "s" : "");
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &huawei_sun2000_smart_dongle_battery_product_model_table
-     && spec->start_address == HuaweiSUN2000SmartDongleBatteryProductModelAddress::EnergyStorageProductModel
-     && huawei_sun2000_smart_dongle.energy_storage_product_model < 0) {
-        switch (c16.u) {
-        case 0: // None
-            logger.printfln_meter("Huawei SUN2000 inverter has no battery connected");
-            return false;
+    if (table == &huawei_sun2000_smart_dongle_battery_product_model_table) {
+        if (spec->start_address == HuaweiSUN2000SmartDongleBatteryProductModelAddress::EnergyStorageProductModel) {
+            switch (c16.u) {
+            case 0: // None
+                logger.printfln_meter("Huawei SUN2000 inverter has no battery connected");
+                break;
 
-        case 1: // LG RESU
-            table = &huawei_sun2000_smart_dongle_battery_lg_resu_table;
-            logger.printfln_meter("Huawei SUN2000 inverter with LG RESU battery detected");
-            break;
+            case 1: // LG RESU
+                logger.printfln_meter("Huawei SUN2000 inverter with LG RESU battery detected");
+                table = &huawei_sun2000_smart_dongle_battery_lg_resu_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        case 2: // Huawei LUNA2000
-            table = &huawei_sun2000_smart_dongle_battery_huawei_luna2000_table;
-            logger.printfln_meter("Huawei SUN2000 inverter with Huawei LUNA2000 battery detected");
-            break;
+            case 2: // Huawei LUNA2000
+                logger.printfln_meter("Huawei SUN2000 inverter with Huawei LUNA2000 battery detected");
+                table = &huawei_sun2000_smart_dongle_battery_huawei_luna2000_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+                break;
 
-        default:
-            logger.printfln_meter("Huawei SUN2000 inverter has unknown battery model: %u", c16.u);
-            return false;
+            default:
+                logger.printfln_meter("Huawei SUN2000 inverter has unknown battery model: %u", c16.u);
+                break;
+            }
         }
 
-        huawei_sun2000_smart_dongle.energy_storage_product_model = c16.u;
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
-    if (table == &fronius_verto_plus_battery_type_table
-     && spec->start_address == FroniusVertoPlusBatteryTypeAddress::InputIDOrModelID) {
-        switch (c16.u) {
-        case 1: // module/1/ID: Input ID
-            table = &fronius_verto_plus_battery_integer_table;
-            fronius_verto_plus.integer_start_address_shift = 0;
-            logger.printfln_meter("Fronius Verto Plus inverter in SunSpec int+sf mode detected");
-            break;
+    if (table == &fronius_verto_plus_battery_type_table) {
+        if (spec->start_address == FroniusVertoPlusBatteryTypeAddress::DeviceModel) {
+            if (c16.u == ((static_cast<uint16_t>('V') << 8) | static_cast<uint16_t>('e'))) {
+                return true;
+            }
 
-        case 160: // ID: SunSpec Model ID
-            table = &fronius_verto_plus_battery_float_table;
-            fronius_verto_plus.integer_start_address_shift = 10;
-            logger.printfln_meter("Fronius Verto Plus inverter in SunSpec float mode detected");
-            break;
-
-        default:
-            logger.printfln_meter("Fronius Verto Plus inverter has malformed MPPT model: %u", c16.u);
+            logger.printfln_meter("Could not detect Fronius Verto [Plus] inverter: %u", c16.u);
             return false;
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
+        if (spec->start_address == FroniusVertoPlusBatteryTypeAddress::IntegerModelIDOrFloatVArMaxPct) {
+            fronius_verto_plus.integer_model_id_or_float_varmaxpct = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusVertoPlusBatteryTypeAddress::IntegerModelLengthOrFloatVArAvalPct) {
+            fronius_verto_plus.integer_model_length_or_float_varavalpct = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusVertoPlusBatteryTypeAddress::IntegerInput1IDOrFloatModelID) {
+            fronius_verto_plus.integer_input1_id_or_float_model_id = c16.u;
+            return true;
+        }
+
+        if (spec->start_address == FroniusVertoPlusBatteryTypeAddress::IntegerInput1IDStringOrFloatModelLength) {
+            fronius_verto_plus.integer_input1_id_string_or_float_model_length = c16.u;
+
+            if (fronius_verto_plus.integer_model_id_or_float_varmaxpct == 160
+             && fronius_verto_plus.integer_model_length_or_float_varavalpct == 108
+             && fronius_verto_plus.integer_input1_id_or_float_model_id == 1
+             && fronius_verto_plus.integer_input1_id_string_or_float_model_length == ((static_cast<uint16_t>('M') << 8) | static_cast<uint16_t>('P'))) {
+                logger.printfln_meter("Fronius Verto Plus inverter in SunSpec int+sf mode detected");
+                fronius_verto_plus.integer_start_address_shift = 0;
+                table = &fronius_verto_plus_battery_integer_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (fronius_verto_plus.integer_model_id_or_float_varmaxpct == 160
+                  && fronius_verto_plus.integer_model_length_or_float_varavalpct == 68
+                  && fronius_verto_plus.integer_input1_id_or_float_model_id == 1
+                  && fronius_verto_plus.integer_input1_id_string_or_float_model_length == ((static_cast<uint16_t>('M') << 8) | static_cast<uint16_t>('P'))) {
+                logger.printfln_meter("Fronius Verto inverter without battery in SunSpec int+sf mode detected");
+            }
+            else if (fronius_verto_plus.integer_input1_id_or_float_model_id == 160
+                  && fronius_verto_plus.integer_input1_id_string_or_float_model_length == 108) {
+                logger.printfln_meter("Fronius Verto Plus inverter in SunSpec float mode detected");
+                fronius_verto_plus.integer_start_address_shift = 10;
+                table = &fronius_verto_plus_battery_float_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (fronius_verto_plus.integer_input1_id_or_float_model_id == 160
+                  && fronius_verto_plus.integer_input1_id_string_or_float_model_length == 68) {
+                logger.printfln_meter("Fronius Verto inverter without battery in SunSpec float mode detected");
+            }
+            else {
+                logger.printfln_meter("Could not detect Fronius Verto [Plus] inverter: %u, %u, %u, %u",
+                                      fronius_verto_plus.integer_model_id_or_float_varmaxpct,
+                                      fronius_verto_plus.integer_model_length_or_float_varavalpct,
+                                      fronius_verto_plus.integer_input1_id_or_float_model_id,
+                                      fronius_verto_plus.integer_input1_id_string_or_float_model_length);
+            }
+        }
+
         return false;
     }
 
-    if (table == &phoenix_contact_empro_detect_table
-     && spec->start_address == PhoenixContactEMproDetectAddress::DayOrYear) {
-        if (c16.u >= 1 && c16.u <= 31) {
-            table = &phoenix_contact_empro_v160_table;
-            logger.printfln_meter("Phoenix Contact EMpro meter with register table 1.6.0 detected");
-        }
-        else if (c16.u >= 2000 && c16.u <= 2099) {
-            table = &phoenix_contact_empro_v201_table;
-            logger.printfln_meter("Phoenix Contact EMpro meter with register table 2.0.1 detected");
-        }
-        else {
-            logger.printfln_meter("Phoenix Contact EMpro meter day/year register has unexpected value: %u", c16.u);
-            return false;
+    if (table == &phoenix_contact_empro_detect_table) {
+        if (spec->start_address == PhoenixContactEMproDetectAddress::DayOrYear) {
+            if (c16.u >= 1 && c16.u <= 31) {
+                logger.printfln_meter("Phoenix Contact EMpro meter with register table 1.6.0 detected");
+                table = &phoenix_contact_empro_v160_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else if (c16.u >= 2000 && c16.u <= 2099) {
+                logger.printfln_meter("Phoenix Contact EMpro meter with register table 2.0.1 detected");
+                table = &phoenix_contact_empro_v201_table;
+                meters.declare_value_ids(slot, table->ids, table->ids_length);
+            }
+            else {
+                logger.printfln_meter("Phoenix Contact EMpro meter day/year register has unexpected value: %u", c16.u);
+            }
         }
 
-        meters.declare_value_ids(slot, table->ids, table->ids_length);
         return false;
     }
 
