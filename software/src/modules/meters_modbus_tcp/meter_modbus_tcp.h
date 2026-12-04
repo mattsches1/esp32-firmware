@@ -96,17 +96,12 @@ private:
     MeterModbusTCPTableID table_id;
 #include "generated/meter_modbus_tcp_virtual_meter_union.inc"
     const TableSpec *table = nullptr;
+    const TableSpec *primary_table = nullptr;
     bool read_allowed = false;
     size_t read_index = 0;
     size_t max_register_count = METER_MODBUS_TCP_REGISTER_BUFFER_SIZE;
+    bool reset_table_on_connect = false;
     uint16_t register_buffer[METER_MODBUS_TCP_REGISTER_BUFFER_SIZE];
-
-    enum class GoodweGridDetectState {
-        Idle,
-        Reading,
-        Detected32bitEnergy,
-        Detected64bitEnergy,
-    };
 
     union {
         // Sungrow hybrid inverter
@@ -147,9 +142,8 @@ private:
 
         // GoodWe inverter
         struct {
-            GoodweGridDetectState grid_detect_state;
-            int battery_1_mode;
-            int battery_2_mode;
+            uint16_t battery_1_mode;
+            uint16_t battery_2_mode;
             float battery_1_voltage;
             float battery_1_current;
             float battery_1_power;
@@ -177,6 +171,10 @@ private:
 
         // Fronius GEN24 Plus
         struct {
+            uint16_t integer_model_id_or_float_varmaxpct;
+            uint16_t integer_model_length_or_float_varavalpct;
+            uint16_t integer_input1_id_or_float_model_id;
+            uint16_t integer_input1_id_string_or_float_model_length;
             size_t integer_start_address_shift;
             int16_t dca_sf;
             int16_t dcv_sf;
@@ -196,6 +194,10 @@ private:
 
         // Fronius Verto Plus
         struct {
+            uint16_t integer_model_id_or_float_varmaxpct;
+            uint16_t integer_model_length_or_float_varavalpct;
+            uint16_t integer_input1_id_or_float_model_id;
+            uint16_t integer_input1_id_string_or_float_model_length;
             size_t integer_start_address_shift;
             int16_t dca_sf;
             int16_t dcv_sf;
@@ -251,16 +253,6 @@ private:
             float dc_power;
             int16_t dc_power_sf;
         } solaredge_hybrid_inverter;
-
-        // Huawei SUN2000
-        struct {
-            int energy_storage_product_model;
-        } huawei_sun2000;
-
-        // Huawei SUN2000 Smart Dongle
-        struct {
-            int energy_storage_product_model;
-        } huawei_sun2000_smart_dongle;
 
         // Fox ESS H3 Smart hybrid inverter
         struct {

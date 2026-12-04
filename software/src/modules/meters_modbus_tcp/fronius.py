@@ -19,9 +19,47 @@ table_prototypes = [
     ('Fronius Verto Plus', ['device_address', 'virtual_meter']),
 ]
 
+table_lookup_extras = [
+    ('Fronius GEN24 Plus', 'reset_table_on_connect = true;'),
+    ('Fronius Verto Plus', 'reset_table_on_connect = true;'),
+]
+
 default_device_addresses = [
     ('Fronius GEN24 Plus', 1),
     ('Fronius Verto Plus', 1),
+]
+
+battery_values_virtual = [
+    {
+        'name': 'Battery Current [A]',
+        'value_id': 'CurrentDCChaDisDiff',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
+    {
+        'name': 'Battery Voltage [V]',
+        'value_id': 'VoltageDC',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
+    {
+        'name': 'Battery Power [W]',
+        'value_id': 'PowerDCChaDisDiff',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
+    {
+        'name': 'Battery State Of Charge [%]',
+        'value_id': 'StateOfCharge',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
+    {
+        'name': 'Battery Charge Energy [kWh]',
+        'value_id': 'EnergyDCCharge',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
+    {
+        'name': 'Battery Discharge Energy [kWh]',
+        'value_id': 'EnergyDCDischarge',
+        'start_number': 'START_NUMBER_VIRTUAL',
+    },
 ]
 
 battery_integer_values_gen24 = [
@@ -111,37 +149,7 @@ battery_integer_values_gen24 = [
         'start_number': 40366,
         'value_type': 'S16',  # SunSpec: sunssf
     },
-    {
-        'name': 'Battery Current [A]',
-        'value_id': 'CurrentDCChaDisDiff',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Voltage [V]',
-        'value_id': 'VoltageDC',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Power [W]',
-        'value_id': 'PowerDCChaDisDiff',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery State Of Charge [%]',
-        'value_id': 'StateOfCharge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Charge Energy [kWh]',
-        'value_id': 'EnergyDCCharge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Discharge Energy [kWh]',
-        'value_id': 'EnergyDCDischarge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-]
+] + battery_values_virtual
 
 battery_integer_values_verto = [
     {
@@ -230,37 +238,7 @@ battery_integer_values_verto = [
         'start_number': 40386,
         'value_type': 'S16',  # SunSpec: sunssf
     },
-    {
-        'name': 'Battery Current [A]',
-        'value_id': 'CurrentDCChaDisDiff',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Voltage [V]',
-        'value_id': 'VoltageDC',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Power [W]',
-        'value_id': 'PowerDCChaDisDiff',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery State Of Charge [%]',
-        'value_id': 'StateOfCharge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Charge Energy [kWh]',
-        'value_id': 'EnergyDCCharge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-    {
-        'name': 'Battery Discharge Energy [kWh]',
-        'value_id': 'EnergyDCDischarge',
-        'start_number': 'START_NUMBER_VIRTUAL',
-    },
-]
+] + battery_values_virtual
 
 
 def make_battery_values(battery_integer_values, start_number_offset):
@@ -283,9 +261,33 @@ specs = [
         'register_type': 'HoldingRegister',
         'values': [
             {
-                'name': 'module/1/ID: Input ID or ID: SunSpec Model ID | Input ID or Model ID',
+                'name': 'Md: Device | Device Model',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40021,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'ID: SunSpec Model ID or VArMaxPct: Reactive power in percent of VArMax | Integer Model ID or Float VArMaxPct',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40254,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'L: SunSpec Model Length or VArAvalPct: Reactive power in percent of VArAval | Integer Model Length or Float VArAvalPct',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40255,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'module/1/ID: Input ID or ID: SunSpec Model ID | Integer Input1 ID or Float Model ID',
                 'value_id': 'VALUE_ID_META',
                 'start_number': 40264,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'module/1/IDStr: Input ID String or L: SunSpec Model Length | Integer Input1 ID String or Float Model Length',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40265,
                 'value_type': 'U16',
             },
         ],
@@ -315,9 +317,33 @@ specs = [
         'register_type': 'HoldingRegister',
         'values': [
             {
-                'name': 'module/1/ID: Input ID or ID: SunSpec Model ID | Input ID or Model ID',
+                'name': 'Md: Device | Device Model',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40021,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'ID: SunSpec Model ID or VArMaxPct: Reactive power in percent of VArMax | Integer Model ID or Float VArMaxPct',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40254,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'L: SunSpec Model Length or VArAvalPct: Reactive power in percent of VArAval | Integer Model Length or Float VArAvalPct',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40255,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'module/1/ID: Input ID or ID: SunSpec Model ID | Integer Input1 ID or Float Model ID',
                 'value_id': 'VALUE_ID_META',
                 'start_number': 40264,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'module/1/IDStr: Input ID String or L: SunSpec Model Length | Integer Input1 ID String or Float Model Length',
+                'value_id': 'VALUE_ID_META',
+                'start_number': 40265,
                 'value_type': 'U16',
             },
         ],

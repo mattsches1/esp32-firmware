@@ -172,7 +172,7 @@ void ChargeManager::pre_setup()
         {"ac", Config::Uint16(0)},      // "allocated_current" - last current limit send to the charger
         {"ap", Config::Uint(0, 0, 3)},  // "allocated_phases" - last phase limit send to the charger
         {"sc", Config::Uint16(0)},      // "supported_current" - maximum current supported by the charger
-        {"sp", Config::Uint(0, 0, 3)},  // "supported_phases" - maximum phases supported by the charger. Is 1 or 3 for a not phase-switchable charger. Bit 2 is set if it can be switched.
+        {"sp", Config::Uint(0, 0, 7)},  // "supported_phases" - maximum phases supported by the charger. Is 1 or 3 for a not phase-switchable charger. Bit 2 is set if it can be switched.
         {"lu", Config::Uptime()},       // "last_update" - The last time we received a CM packet from this charger
         {"n",  Config::Str("", 0, 32)}, // "name" - Configured display name. Has to be duplicated in case the config was written but we didn't reboot.
         {"uid",  Config::Uint32(0)},      // "uid" - The ESP's UID
@@ -194,7 +194,7 @@ void ChargeManager::pre_setup()
     // -> Be stingy with the key names. If we need more space we could switch to an array for all numbers.
     // This API only exists to communicate with the web interface and is not documented.
     state = Config::Object({
-        {"state", Config::Uint8(0)}, // 0 - not configured, 1 - active, 2 - shutdown
+        {"state", Config::Uint8(0, 2)}, // 0 - not configured, 1 - active, 2 - shutdown
         {"l_raw", Config::Tuple(4, Config::Int32(0))},
         {"l_min", Config::Tuple(4, Config::Int32(0))},
         {"l_spread", Config::Tuple(4, Config::Int32(0))},
@@ -657,16 +657,16 @@ static bool update_authentication(
 }
 
 static void update_uid(uint8_t client_id, cm_state_v1 *v1, Config *config, ChargerState &target) {
-    if (client_id >= config->get("chargers")->count())
-        return;
+    auto cfg = config->get("chargers")->get(client_id);
 
-    // Populate and save UID if not yet stored for this charger
-    if (config->get("chargers")->get(client_id)->get("uid")->asUint() == 0 && v1->esp32_uid != 0) {
-        config->get("chargers")->get(client_id)->get("uid")->updateUint(v1->esp32_uid);
-        api.writeConfig("charge_manager/config", config);
+    if (v1->esp32_uid != 0 && v1->esp32_uid != cfg->get("uid")->asUint()) {
+        cfg->get("uid")->updateUint(v1->esp32_uid);
 
-        const String &name = config->get("chargers")->get(client_id)->get("name")->asString();
+        const String &name = cfg->get("name")->asString();
         charge_manager.rename_charger(v1->esp32_uid, name);
+
+        // Write config after all_charger_names file to be robust against power-cycles.
+        api.writeConfig("charge_manager/config", config);
     }
 
     target.uid = v1->esp32_uid;
