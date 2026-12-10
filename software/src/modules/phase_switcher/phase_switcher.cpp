@@ -19,11 +19,12 @@
 #include "bindings/errors.h"
 
 #include "event_log_prefix.h"
+#include "modules/charge_manager/charge_manager.h"
+#include "modules/evse_common/evse_common.h"
 #include "generated/module_dependencies.h"
 #include "tools.h"
 #include "modules/web_server/web_server.h"
 #include "modules.h"
-#include "delay_timer.h"
 
 extern TF_HAL hal;
 extern WebServer server;
@@ -33,29 +34,17 @@ static constexpr millis_t RELAY_MONOFLOP_REFRESH_INTERVAL = 5_s;
 void PhaseSwitcher::pre_setup()
 {
     api_config = Config::Object({
-        {"operating_mode", Config::Uint8(3)},
-        {"delay_time_more_phases", Config::Uint(5 * 60, 10, 60 * 60)},
-        {"delay_time_less_phases", Config::Uint(60, 10, 60 * 60)},
-        {"minimum_duration", Config::Uint(15 * 60, 10, 60 * 60)},
+        {"enabled", Config::Bool(true)},
         {"pause_time", Config::Uint(2 * 60, 10, 60 * 60)},
         {"enable_cp_disconnect", Config::Bool(false)}
     });
 
     api_state = Config::Object({
-        {"operating_mode", Config::Uint8(3)},
-        {"available_charging_power", Config::Uint16(0)},
         {"requested_phases", Config::Uint8(0)},
         {"requested_phases_pending", Config::Uint8(0)},
         {"active_phases", Config::Uint8(1)}, // 0 - no phase active, 1 - one phase active, 2 - two phases active, 3 = three phases active
-        {"standalone_sequencer_state", Config::Uint8(0)},
         {"emulate_energy_manager_state", Config::Uint8(0)},
-        {"time_since_state_change", Config::Uint32(0)},
-        {"delay_time", Config::Uint32(0)},
         {"contactor_state", Config::Bool(false)}
-    });
-
-    api_available_charging_power = Config::Object({
-        {"power", Config::Uint16(0)}
     });
 
     api_low_level_state = Config::Object({
@@ -72,18 +61,6 @@ void PhaseSwitcher::pre_setup()
             Config::Bool(false),
             Config::Bool(false),
             }, Config::get_prototype_bool_false(), 4, 4, Config::type_id<Config::ConfBool>())
-        },
-        {"current_on_delay_time", Config::Array({
-                Config::Uint32(0),
-                Config::Uint32(0),
-                Config::Uint32(0),
-            }, Config::get_prototype_uint32_0(), 3, 3, Config::type_id<Config::ConfUint>())
-        },
-        {"current_off_delay_time", Config::Array({
-                Config::Uint32(0),
-                Config::Uint32(0),
-                Config::Uint32(0),
-            }, Config::get_prototype_uint32_0(), 3, 3, Config::type_id<Config::ConfUint>())
         }
     });
 
@@ -104,19 +81,16 @@ void PhaseSwitcher::setup()
     api.restorePersistentConfig("phase_switcher/config", &api_config);
     api_config_in_use = api_config;
 
-    operating_mode = PhaseSwitcherMode(api_config_in_use.get("operating_mode")->asUint());
-    enabled = operating_mode != PhaseSwitcherMode::disabled;
+    enabled = api_config_in_use.get("enabled")->asBool();
     cp_disconnect_enabled = api_config_in_use.get("enable_cp_disconnect")->asBool();
 
     api.addFeature("phase_switcher");
-    if (operating_mode == emulate_energy_manager) {
+    if (cp_disconnect_enabled) {
         api.addFeature("cp_disconnect");
     }
 
 #if MODULE_POWER_MANAGER_AVAILABLE()
-    if (operating_mode == emulate_energy_manager) {
-        power_manager.register_phase_switcher_backend(this);
-    }
+    power_manager.register_phase_switcher_backend(this);
 #endif
 
     io_scheduler.driveUncancelable(
@@ -171,20 +145,6 @@ bool PhaseSwitcher::setup_bricklets()
     return true;
 }
 
-uint16_t PhaseSwitcher::evse_get_max_current()
-{
-    if (api.hasFeature("evse")) {
-        uint16_t max_current_supply_cable = api.getState("evse/slots")->get(0)->get("max_current")->asUint();
-        uint16_t max_current_charging_cable = api.getState("evse/slots")->get(1)->get("max_current")->asUint();
-        uint16_t max_current_configuration = api.getState("evse/slots")->get(5)->get("max_current")->asUint();
-
-        return(min(min(max_current_supply_cable, max_current_charging_cable), max_current_configuration));
-    } else {
-        logger.printfln("Failed to retrieve max. current from EVSE bricklet. Using 6 A.");
-        return(6000);
-    }
-}
-
 void PhaseSwitcher::register_urls()
 {
     if (!initialized)
@@ -195,12 +155,6 @@ void PhaseSwitcher::register_urls()
     api.addState("phase_switcher/state", &api_state);
  
     api.addState("phase_switcher/low_level_state", &api_low_level_state);
-
-    api.addCommand("phase_switcher/available_charging_power", &api_available_charging_power, {}, [this](Language /*language*/, String &/*errmsg*/){
-        if (enabled && operating_mode != emulate_energy_manager && !quick_charging_active){
-            set_available_charging_power(api_available_charging_power.get("power")->asUint());
-        }
-    }, false);
 
     api.addCommand("phase_switcher/start_quick_charging", Config::Null(), {}, [this](Language /*language*/, String &/*errmsg*/){
         start_quick_charging();
@@ -225,7 +179,7 @@ void PhaseSwitcher::register_urls()
 
 bool PhaseSwitcher::phase_switching_capable()
 {
-    return operating_mode == emulate_energy_manager;
+    return enabled;
 }
 
 bool PhaseSwitcher::can_switch_phases_now(uint32_t phases_wanted)
@@ -269,7 +223,7 @@ bool PhaseSwitcher::is_external_control_allowed()
 
 void PhaseSwitcher::filter_command_packet(cm_command_packet *command_packet)
 {
-    if (!initialized || operating_mode != emulate_energy_manager || CM_COMMAND_FLAGS_IGNORE_ALLOCATION_IS_SET(command_packet->v1.command_flags)) {
+    if (!initialized || !enabled || CM_COMMAND_FLAGS_IGNORE_ALLOCATION_IS_SET(command_packet->v1.command_flags)) {
         return;
     }
 
@@ -414,11 +368,9 @@ void PhaseSwitcher::filter_command_packet(cm_command_packet *command_packet)
 
 void PhaseSwitcher::filter_state_packet(cm_state_packet *state_packet)
 {
-    if (!initialized || operating_mode != emulate_energy_manager) {
+    if (!initialized || !enabled) {
         return;
     }
-
-    last_state_packet = now_us();
 
     state_packet->v1.feature_flags |= CM_FEATURE_FLAGS_PHASE_SWITCH_MASK; // Fake phase-switching support
     if (cp_disconnect_enabled) {
@@ -538,105 +490,6 @@ uint8_t PhaseSwitcher::get_active_phases()
     }
 }
 
-uint8_t PhaseSwitcher::get_phases_for_power(uint16_t available_charging_power)
-{
-    uint16_t max_current = evse_get_max_current();
-
-    uint16_t max_power_one_phase = (max_current * 230 / 1000);
-    uint16_t max_power_two_phases = (max_current * 230 * 2 / 1000);
-
-    // if (debug){
-    //     logger.printfln("  get_phases_for_power w/ available_charging_power %d", available_charging_power);
-    //     logger.printfln("  get_phases_for_power w/ MIN_POWER_ONE_PHASE %d, MIN_POWER_TWO_PHASES %d, MIN_POWER_THREE_PHASES %d", MIN_POWER_ONE_PHASE, MIN_POWER_TWO_PHASES, MIN_POWER_THREE_PHASES);
-    //     logger.printfln("  get_phases_for_power w/ operating_mode %d", operating_mode);
-    //     logger.printfln("  max. allowed current %d", max_current);
-    // }    
-
-    switch(operating_mode){
-        case one_phase_static:
-            if (available_charging_power >= MIN_POWER_ONE_PHASE){
-                return 1;
-            } else {
-                return 0;
-            }
-
-        case two_phases_static:
-            if (available_charging_power >= MIN_POWER_TWO_PHASES){
-                return 2;
-            } else {
-                return 0;
-            }
-
-        case three_phases_static:
-            if (available_charging_power >= MIN_POWER_THREE_PHASES){
-                return 3;
-            } else {
-                return 0;
-            }
-
-        case one_two_phases_dynamic:
-            if (available_charging_power >= MIN_POWER_TWO_PHASES && available_charging_power > max_power_one_phase){
-                return 2;
-            } else if (available_charging_power >= MIN_POWER_ONE_PHASE){
-                return 1;
-            } else {
-                return 0;
-            }
-
-        case one_three_phases_dynamic:
-            if (available_charging_power >= MIN_POWER_THREE_PHASES && available_charging_power > max_power_one_phase){
-                return 3;
-            } else if (available_charging_power >= MIN_POWER_ONE_PHASE){
-                return 1;
-            } else {
-                return 0;
-            }
-
-        case one_two_three_phases_dynamic:
-            if (available_charging_power >= MIN_POWER_THREE_PHASES && available_charging_power > max_power_two_phases){
-                return 3;
-            } else if (available_charging_power >= MIN_POWER_TWO_PHASES && available_charging_power > max_power_one_phase){
-                return 2;
-            } else if (available_charging_power >= MIN_POWER_ONE_PHASE){
-                return 1;
-            } else {
-                return 0;
-            }
-        
-        default:
-            return 0;
-    }
-}
-
-void PhaseSwitcher::set_available_charging_power(uint16_t available_charging_power)
-{
-    PhaseSwitcher::available_charging_power = available_charging_power;
-    requested_phases_pending = get_phases_for_power(available_charging_power);
-    // if (debug) logger.printfln("  set_available_charging_power w/ requested_phases_pending %d, requested_phases %d", requested_phases_pending, requested_phases);
-    set_current(available_charging_power, requested_phases);
-}
-
-void PhaseSwitcher::set_current(uint16_t available_charging_power, uint8_t phases)
-{
-    uint32_t requested_current;
-    
-    if (phases != 0){
-        requested_current = max(min(available_charging_power * 1000 / 230 / phases, 32000), 6000);
-    } else {
-        requested_current = 32000;    
-    }
-
-    String error = api.callCommand("evse/external_current_update", Config::ConfUpdateObject{{
-        {"current", requested_current}
-    }});
-    if (!error.isEmpty()) {
-        logger.printfln("External_current_update failed; current=%lu; error=%s",
-                        static_cast<unsigned long>(requested_current),
-                        error.c_str());
-    }
-    // if (debug) logger.printfln("Setting current for %d W charging power at %d phases to %.2f A", available_charging_power, phases, ((float)requested_current)/1000);
-}
-
 void PhaseSwitcher::handle_button()
 {
     if (!api.hasFeature("evse"))
@@ -678,42 +531,25 @@ void PhaseSwitcher::start_quick_charging()
         return;
     }
 
-    if (operating_mode == emulate_energy_manager) {
-        if (charger_state == CHARGER_STATE_NOT_PLUGGED_IN) {
-            logger.printfln("Quick charging request ignored because car is not plugged in");
-        } else if (charger_state == CHARGER_STATE_ERROR) {
-            logger.printfln("Quick charging request ignored because charger is in error state");
-        } else {
-            logger.printfln("Quick charging requested, setting charge mode to Fast");
-            charge_mode_before_quick_charging = api.getState("power_manager/charge_mode", false)->get("mode")->asUint();
-            if (debug) logger.printfln("  Charge mode before quick charging: %d", charge_mode_before_quick_charging);
-            String error = api.callCommand("power_manager/charge_mode_update", Config::ConfUpdateObject{{
-                {"mode", static_cast<uint8_t>(ConfigChargeMode::Fast)}
-            }});
-            if (error.isEmpty()) {
-                quick_charging_active = true;
-            } else {
-                logger.printfln("Setting charge mode to Fast failed; error=%s", error.c_str());
-            }
-            error = api.callCommand("evse/start_charging", nullptr);
-            if (!error.isEmpty()) {
-                logger.printfln("Sending start command to EVSE failed; error=%s", error.c_str());
-            }
-        }
+    if (charger_state == CHARGER_STATE_NOT_PLUGGED_IN) {
+        logger.printfln("Quick charging request ignored because car is not plugged in");
+    } else if (charger_state == CHARGER_STATE_ERROR) {
+        logger.printfln("Quick charging request ignored because charger is in error state");
     } else {
-        if (standalone_sequencer_state == standby || standalone_sequencer_state == stopped_by_evse){
-            logger.printfln("Quick charging requested");
+        logger.printfln("Quick charging requested, setting charge mode to Fast");
+        charge_mode_before_quick_charging = api.getState("power_manager/charge_mode", false)->get("mode")->asUint();
+        if (debug) logger.printfln("  Charge mode before quick charging: %d", charge_mode_before_quick_charging);
+        String error = api.callCommand("power_manager/charge_mode_update", Config::ConfUpdateObject{{
+            {"mode", static_cast<uint8_t>(ConfigChargeMode::Fast)}
+        }});
+        if (error.isEmpty()) {
             quick_charging_active = true;
-            requested_phases_pending_delayed = 3;
-            requested_phases = 3;
-            String error = api.callCommand("evse/external_current_update", Config::ConfUpdateObject{{
-                {"current", 32000}
-            }});
-            if (!error.isEmpty()) {
-                logger.printfln("Quick-charge current update failed; error=%s", error.c_str());
-            }
         } else {
-            logger.printfln("Quick charging request ignored because sequencer is not in standby state");
+            logger.printfln("Setting charge mode to Fast failed; error=%s", error.c_str());
+        }
+        error = api.callCommand("evse/start_charging", nullptr);
+        if (!error.isEmpty()) {
+            logger.printfln("Sending start command to EVSE failed; error=%s", error.c_str());
         }
     }
 }
@@ -725,290 +561,11 @@ void PhaseSwitcher::handle_evse()
         return;
     }
 
-    charger_state = ChargerState(api.getState("evse/state", false)->get("charger_state")->asUint());
-    static ChargerState last_charger_state = charger_state;
+    charger_state = api.getState("evse/state", false)->get("charger_state")->asUint();
+    static uint8_t last_charger_state = charger_state;
     if (debug && charger_state != last_charger_state){
         logger.printfln("  handle_evse: charger_state changed from %d to %d", last_charger_state, charger_state);
         last_charger_state = charger_state;
-    }
-
-    iec61851_state = IEC61851State(api.getState("evse/state", false)->get("iec61851_state")->asUint());
-    auto_start_charging = api.getState("evse/auto_start_charging", false)->get("auto_start_charging")->asBool();
-}
-
-void PhaseSwitcher::monitor_requested_phases()
-{
-    if (quick_charging_active){
-        requested_phases_pending_delayed = 3;
-    } else {
-        for (int i=0; i<=2; i++){
-            if (delayed_phase_request[i]){
-                delayed_phase_request[i] = delay_timer[i].on_delay(delay_timer[i].off_delay((requested_phases_pending >= i+1), seconds_t{api_config_in_use.get("delay_time_less_phases")->asUint()}), seconds_t{api_config_in_use.get("delay_time_more_phases")->asUint()});
-            } else {
-                delayed_phase_request[i] = delay_timer[i].off_delay(delay_timer[i].on_delay((requested_phases_pending >= i+1), seconds_t{api_config_in_use.get("delay_time_more_phases")->asUint()}), seconds_t{api_config_in_use.get("delay_time_less_phases")->asUint()});
-            }
-        }
-
-        requested_phases_pending_delayed = 0;
-        for (int i=0; i<=2; i++){
-            if (delayed_phase_request[i]){
-                requested_phases_pending_delayed = i+1;
-            }
-        }
-    } 
-
-    if (debug){
-        static uint8_t sequencer_last_requested_phases_pending_delayed = requested_phases_pending_delayed;
-        if (requested_phases_pending_delayed != sequencer_last_requested_phases_pending_delayed){
-            logger.printfln("  requested_phases_pending_delayed changed from %d to %d; requested_phases_pending: %d; requested_phases: %d", sequencer_last_requested_phases_pending_delayed, requested_phases_pending_delayed, requested_phases_pending, requested_phases);
-            sequencer_last_requested_phases_pending_delayed = requested_phases_pending_delayed;
-        }
-    }    
-}
-
-void PhaseSwitcher::em_emulation_sequencer()
-{
-    if (operating_mode != emulate_energy_manager) {
-        return;
-    }
-
-    // FIXME
-
-
-}
-
-void PhaseSwitcher::standalone_sequencer()
-{
-    if (operating_mode == emulate_energy_manager) {
-        standalone_sequencer_state = inactive;
-        return;
-    }
-
-    if (!enabled || charger_state == not_connected || charger_state == error){
-        standalone_sequencer_state = inactive;
-        quick_charging_active = false;
-        requested_phases = 0;
-        return;
-    }
-
-    switch(standalone_sequencer_state){
-        case inactive:                      sequencer_state_inactive(); break;
-        case standby:                       sequencer_state_standby(); break;
-        case cancelling_evse_start:         sequencer_state_cancelling_evse_start(); break;
-        case sending_start_command_to_evse: sequencer_state_sending_start_command_to_evse(); break;
-        case waiting_for_evse_start:        sequencer_state_waiting_for_evse_start(); break;
-        case active:                        sequencer_state_active(); break;
-        case quick_charging:                sequencer_state_quick_charging(); break;
-        case waiting_for_evse_stop:         sequencer_state_waiting_for_evse_stop(); break;
-        case pausing_while_switching:       sequencer_state_pausing_while_switching(); break;
-        case stopped_by_evse:               sequencer_state_stopped_by_evse(); break;
-    }
-
-    static PhaseSwitcherState last_sequencer_state = inactive;
-    if (last_sequencer_state != standalone_sequencer_state){
-        if (debug) logger.printfln("  Sequencer state changed to: %d", standalone_sequencer_state);
-        last_state_change = now_us();
-        last_sequencer_state = standalone_sequencer_state;
-    } 
-}
-
-void PhaseSwitcher::sequencer_state_inactive()
-{
-    if (charger_state == waiting_for_charge_release && (auto_start_charging || iec61851_state == b_connected)){
-        logger.printfln("Vehicle connected, changing to standby state.");
-        standalone_sequencer_state = standby;
-    } else if (charger_state == ready_for_charging || charger_state == charging){
-        if (delayed_phase_request[0]){
-            logger.printfln("Charging initiated by EVSE while power is sufficient, waiting for EVSE to start charging.");
-            if (!quick_charging_active){
-                requested_phases = requested_phases_pending_delayed;
-                set_current(api_available_charging_power.get("power")->asUint(), requested_phases);
-            }
-            standalone_sequencer_state = waiting_for_evse_start;
-        } else {
-            logger.printfln("Charging initiated by EVSE but requested power is not sufficient. Requesting EVSE to stop charging.");
-            standalone_sequencer_state = cancelling_evse_start;
-        }
-    } 
-}
-
-void PhaseSwitcher::sequencer_state_standby()
-{
-    if (delayed_phase_request[0] || quick_charging_active){
-        logger.printfln("Requesting EVSE to start charging.");
-        if (!quick_charging_active){
-            requested_phases = requested_phases_pending_delayed;
-            set_current(api_available_charging_power.get("power")->asUint(), requested_phases);
-            if (debug) logger.printfln("  Sequencer state standby; delayed_phase_request[0]: %d; requested_phases: %d", delayed_phase_request[0], requested_phases);
-        }
-        standalone_sequencer_state = sending_start_command_to_evse;
-    } else if (charger_state == ready_for_charging || charger_state == charging){
-        logger.printfln("Charging initiated by EVSE but requested power is not sufficient. Requesting EVSE to stop charging.");
-        standalone_sequencer_state = cancelling_evse_start;
-    }
-}
-
-void PhaseSwitcher::sequencer_state_cancelling_evse_start()
-{
-    static uint32_t watchdog_start = 0;
-
-    if (millis_t{millis() - watchdog_start} >= EVSE_STOP_TIMEOUT){
-        logger.printfln("Sending stop API request to EVSE.");
-        String error = api.callCommand("evse/stop_charging", nullptr);
-        if (!error.isEmpty()) {
-            logger.printfln("Stop_charging failed; error=%s", error.c_str());
-        }
-        watchdog_start = millis();
-    }
-
-    if (charger_state != ready_for_charging && charger_state != charging){
-        logger.printfln("Charging stopped by EVSE, changing to standby state.");
-        watchdog_start = 0;
-        standalone_sequencer_state = standby;
-    }
-
-}
-
-void PhaseSwitcher::sequencer_state_sending_start_command_to_evse()
-{
-    logger.printfln("Sending start command to EVSE.");
-    String error = api.callCommand("evse/start_charging", nullptr);
-    if (!error.isEmpty()) {
-        logger.printfln("Start_charging failed; error=%s", error.c_str());
-    }
-    standalone_sequencer_state = waiting_for_evse_start;
-}
-
-void PhaseSwitcher::sequencer_state_waiting_for_evse_start()
-{
-    static uint32_t watchdog_start = 0;
-    static uint8_t start_retries = 0;
-
-    if (watchdog_start == 0){
-        watchdog_start = millis();
-    }
-
-    if (millis_t{millis() - watchdog_start} >= EVSE_START_TIMEOUT){
-        if (start_retries < EVSE_START_RETRIES){
-            logger.printfln("Waiting for EVSE timed out, retrying attempt %d.", start_retries + 1);
-            standalone_sequencer_state = sending_start_command_to_evse;
-            watchdog_start = millis();
-            start_retries++;
-        } else {
-            logger.printfln("Waited for EVSE to start charging for %d times. Aborting.", EVSE_START_RETRIES);
-            start_retries = 0;
-            watchdog_start = 0;
-            standalone_sequencer_state = stopped_by_evse;
-        }
-    }
-
-    if (charger_state == charging){
-        if (quick_charging_active){
-            logger.printfln("Charging started by EVSE, changing to quick charging active state.");
-            standalone_sequencer_state = quick_charging;
-        } else {
-            logger.printfln("Charging started by EVSE, changing to active state.");
-            standalone_sequencer_state = active;
-        }
-        watchdog_start = 0;
-        start_retries = 0;
-    }
-}
-
-void PhaseSwitcher::sequencer_state_active()
-{
-    static uint8_t last_requested_phases_pending_delayed;
-    static bool init = false;
-
-    if (!init) {
-        last_requested_phases_pending_delayed = requested_phases_pending_delayed;
-        init = true;
-    }
-
-    const bool minimum_duration_elapsed = now_us() - last_state_change >= seconds_t{api_config_in_use.get("minimum_duration")->asUint()};
-
-    if (requested_phases_pending_delayed != last_requested_phases_pending_delayed && minimum_duration_elapsed){
-        logger.printfln("Change to %d phase charging requested while charging with %d phases. Requesting EVSE to stop charging.", requested_phases_pending_delayed, last_requested_phases_pending_delayed);
-        init = false;
-        standalone_sequencer_state = waiting_for_evse_stop;
-    }
-
-    if (charger_state != charging){
-        logger.printfln("Charging stopped by EVSE. Waiting either for disconnect or quick charge request.");
-        init = false;
-        quick_charging_active = false;
-        requested_phases = 0;
-        standalone_sequencer_state = stopped_by_evse;
-    }
-}
-
-void PhaseSwitcher::sequencer_state_quick_charging()
-{
-    if (charger_state != charging){
-        logger.printfln("Charging stopped by EVSE. Waiting for either disconnect or quick charge request.");
-        set_available_charging_power(api_available_charging_power.get("power")->asUint());
-        standalone_sequencer_state = stopped_by_evse;
-        quick_charging_active = false;
-    }
-}
-
-void PhaseSwitcher::sequencer_state_waiting_for_evse_stop()
-{
-    static uint32_t watchdog_start = 0;
-
-    if (millis_t{millis() - watchdog_start} >= EVSE_STOP_TIMEOUT){
-        logger.printfln("Sending stop API request to EVSE.");
-        String error = api.callCommand("evse/stop_charging", nullptr);
-        if (!error.isEmpty()) {
-            logger.printfln("Stop_charging failed; error=%s", error.c_str());
-        }
-        watchdog_start = millis();
-    }
-
-    if (charger_state != charging){
-        if (requested_phases_pending_delayed >= 1 && !contactor_error){
-            logger.printfln("EVSE stopped charging, waiting for pause time to elapse.");
-            requested_phases = requested_phases_pending_delayed;
-            standalone_sequencer_state = pausing_while_switching;
-        } else {
-            logger.printfln("EVSE stopped charging, waiting for car to be disconnected.");
-            requested_phases = 0;
-            standalone_sequencer_state = standby;
-        }
-    } 
-}
-
-void PhaseSwitcher::sequencer_state_pausing_while_switching()
-{
-    if (now_us() - last_state_change >= seconds_t{api_config_in_use.get("pause_time")->asUint()}){
-        logger.printfln("Pause time elapsed, restarting charging with %d phases.", requested_phases);
-        logger.printfln("Waiting for EVSE to start charging.");
-        set_current(api_available_charging_power.get("power")->asUint(), requested_phases);
-        standalone_sequencer_state = waiting_for_evse_start;
-    }
-}
-
-void PhaseSwitcher::sequencer_state_stopped_by_evse()
-{
-    if (quick_charging_active){
-        logger.printfln("Requesting EVSE to start charging.");
-        standalone_sequencer_state = sending_start_command_to_evse;
-    } else if (charger_state == ready_for_charging || charger_state == charging){
-        if (delayed_phase_request[0]){
-            requested_phases = requested_phases_pending_delayed;
-            set_current(api_available_charging_power.get("power")->asUint(), requested_phases);
-            standalone_sequencer_state = waiting_for_evse_start;
-            if (debug){
-                static bool last_phase_requesed = false;
-                if (delayed_phase_request[0] != last_phase_requesed){
-                    logger.printfln("  Charger state changed to %d, requested_phases %d", charger_state, requested_phases);
-                    last_phase_requesed = delayed_phase_request[0];
-                }
-            }    
-        } else {
-            logger.printfln("Charging initiated by EVSE but requested power is not sufficient. Requesting EVSE to stop charging.");
-            standalone_sequencer_state = cancelling_evse_start;
-        }
     }
 }
 
@@ -1016,8 +573,7 @@ bool PhaseSwitcher::prepare_io()
 {
     if (!api.hasFeature("evse") ||
         !get_evse_relay_output(evse_relay_output) ||
-        !api.getState("evse/state", false) ||
-        !api.getState("evse/auto_start_charging", false)) {
+        !api.getState("evse/state", false)) {
         return false;
     }
 
@@ -1025,10 +581,6 @@ bool PhaseSwitcher::prepare_io()
     if (enabled) {
         handle_evse();
         handle_button();
-        if (enabled && operating_mode != emulate_energy_manager) {
-            monitor_requested_phases();
-        }
-        standalone_sequencer();
     }
 
     update_outputs(evse_relay_output);
@@ -1093,7 +645,7 @@ void PhaseSwitcher::update_outputs(bool evse_relay_output)
         }
     }
 
-    if (debug && operating_mode == emulate_energy_manager) {
+    if (debug) {
         static bool have_last_values = false;
         static bool last_targets[4] = {};
         static bool last_feedback[4] = {};
@@ -1187,46 +739,16 @@ void PhaseSwitcher::contactor_check()
     }
     
     this->contactor_error = (contactor_error[0] || contactor_error[1] || contactor_error[2] || contactor_error[3]);
-
-    if (this->contactor_error && operating_mode != emulate_energy_manager){
-        switch(standalone_sequencer_state){
-            case waiting_for_evse_start:
-            case active:                    
-            case quick_charging:
-                logger.printfln("Requesting EVSE to stop charging.");
-                standalone_sequencer_state = waiting_for_evse_stop;
-                break;
-            case waiting_for_evse_stop:
-                break;
-            default:
-                standalone_sequencer_state = inactive; 
-                break;
-        }
-    }
 }
 
 void PhaseSwitcher::update_all_data()
 {
     // state
-    api_state.get("operating_mode")->updateUint(uint8_t(operating_mode));
-    api_state.get("available_charging_power")->updateUint(available_charging_power);
     api_state.get("requested_phases")->updateUint(requested_phases);
     api_state.get("requested_phases_pending")->updateUint(requested_phases_pending);
     api_state.get("active_phases")->updateUint(get_active_phases());
-    api_state.get("standalone_sequencer_state")->updateUint(uint8_t(standalone_sequencer_state));
     api_state.get("emulate_energy_manager_state")->updateUint(uint8_t(switching_state));
-    api_state.get("time_since_state_change")->updateUint((now_us() - last_state_change).to<seconds_t>().as<uint32_t>());
-
-    if (requested_phases_pending > requested_phases){
-        api_state.get("delay_time")->updateUint(delay_timer[requested_phases_pending-1].current_value_on_delay);
-    } else if (requested_phases_pending < requested_phases){
-        api_state.get("delay_time")->updateUint(delay_timer[requested_phases-1].current_value_off_delay);
-    } else {
-        api_state.get("delay_time")->updateUint(0);
-    }
-
     api_state.get("contactor_state")->updateBool(contactor_error);
-
 
     // low level state
     for (int i = 0; i <= 3; ++i)
@@ -1234,9 +756,4 @@ void PhaseSwitcher::update_all_data()
 
     for (int i = 0; i <= 3; ++i)
         api_low_level_state.get("input_channels")->get(i)->updateBool(input_channels[i]);
-
-    for (int i = 0; i <= 2; ++i) {
-        api_low_level_state.get("current_on_delay_time")->get(i)->updateUint(delay_timer[i].current_value_on_delay);
-        api_low_level_state.get("current_off_delay_time")->get(i)->updateUint(delay_timer[i].current_value_off_delay);
-    }
 }

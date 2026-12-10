@@ -18,11 +18,10 @@
 
 #pragma once
 
-#include "config.h"
-
 #include "bindings/base58.h"
 #include "bindings/hal_common.h"
 #include "bindings/errors.h"
+#include "modules/event_log/event_log.h"
 
 extern EventLog logger;
 

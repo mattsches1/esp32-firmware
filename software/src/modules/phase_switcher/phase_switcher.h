@@ -23,27 +23,14 @@
 #include "bindings/bricklet_industrial_digital_in_4_v2.h"
 
 #include "config.h"
-#include "modules/event_log/event_log.h"
 #include "modules/cm_networking/cm_networking_defs.h"
 #include "modules/power_manager/phase_switcher_back-end.h"
-#include "modules/charge_manager/charge_manager.h"
-#include "modules/evse_common/evse_common.h"
 
 #include "bricklet.h"
 #include "device_module.h"
 
-#include "delay_timer.h"
-
-static constexpr millis_t EVSE_START_TIMEOUT = 30_s;
-#define EVSE_START_RETRIES 3
-static constexpr millis_t EVSE_STOP_TIMEOUT = 10_s;
-
 static constexpr millis_t QUICK_CHARGE_BUTTON_PRESSED_TIME = 2_s;
 static constexpr millis_t QUICK_CHARGE_DELAY_TIME = 1_s;
-
-#define MIN_POWER_ONE_PHASE (6 * 230)
-#define MIN_POWER_TWO_PHASES (6 * 230 * 2)
-#define MIN_POWER_THREE_PHASES (6 * 230 * 3)
 
 typedef Bricklet<TF_IndustrialQuadRelayV2, 
                 tf_industrial_quad_relay_v2_create> QuadRelayBricklet;
@@ -72,46 +59,6 @@ public:
     void filter_state_packet(cm_state_packet *state_packet);
 
 private:
-    typedef enum {
-        inactive = 0,
-        standby = 1,
-        cancelling_evse_start = 5,
-        sending_start_command_to_evse = 7,
-        waiting_for_evse_start = 10,
-        active = 20,
-        quick_charging = 25,
-        waiting_for_evse_stop = 30,
-        pausing_while_switching = 40,
-        stopped_by_evse = 50
-    } PhaseSwitcherState;
-
-    typedef enum {
-        not_connected = 0,
-        waiting_for_charge_release = 1,
-        ready_for_charging = 2,
-        charging = 3,
-        error = 4
-    } ChargerState;
-
-    typedef enum {
-        a_not_connected = 0,
-        b_connected = 1,
-        c_charging = 2,
-        d_charging_with_ventilation = 3,
-        ef_error = 4
-    } IEC61851State;
-
-    typedef enum {
-        disabled = 0,
-        one_phase_static = 1,
-        two_phases_static = 2,
-        three_phases_static = 3,
-        one_two_phases_dynamic = 4,
-        one_three_phases_dynamic = 5,
-        one_two_three_phases_dynamic = 6,
-        emulate_energy_manager = 7
-    } PhaseSwitcherMode;
-
     enum class SwitchingState : uint8_t {
         Inactive = 0,
         Standby,
@@ -124,34 +71,13 @@ private:
     };
 
     bool setup_bricklets();
-    uint16_t evse_get_max_current();
 
     uint8_t get_active_phases();
-    void set_available_charging_power(uint16_t available_charging_power);
-    void set_current(uint16_t available_charging_power, uint8_t phases);
-    uint8_t get_phases_for_power(uint16_t available_charging_power);
-    uint8_t get_phases_from_delayed_phase_requests(bool delayed_phase_request[3]);
     bool get_evse_relay_output(bool &relay_output);
     void start_quick_charging();
 
     void handle_button();
     void handle_evse();
-
-    void monitor_requested_phases();
-
-    void em_emulation_sequencer();
-
-    void standalone_sequencer();
-    void sequencer_state_inactive();
-    void sequencer_state_standby();
-    void sequencer_state_cancelling_evse_start();
-    void sequencer_state_sending_start_command_to_evse();
-    void sequencer_state_waiting_for_evse_start();
-    void sequencer_state_active();
-    void sequencer_state_quick_charging();
-    void sequencer_state_waiting_for_evse_stop();
-    void sequencer_state_pausing_while_switching();
-    void sequencer_state_stopped_by_evse();
 
     bool prepare_io();
     void fetch_all_data();
@@ -185,25 +111,14 @@ private:
     bool debug = false;
 
     ConfigRoot api_state;
-    ConfigRoot api_available_charging_power;
     ConfigRoot api_config;
     ConfigRoot api_config_in_use;
     ConfigRoot api_low_level_state;
 
     bool enabled;
-    PhaseSwitcherMode operating_mode;
-    uint8_t requested_phases_pending, requested_phases_pending_delayed, requested_phases = 1;
-    uint16_t available_charging_power;
-    PhaseSwitcherState standalone_sequencer_state;
-    bool delayed_phase_request[3] = {false, false, false};
-    DelayTimer delay_timer[3];
-
-    ChargerState charger_state;
-    IEC61851State iec61851_state;
-    uint8_t auto_start_charging;
-
-    SwitchingState switching_state = SwitchingState::Standby, last_switching_state = SwitchingState::Standby;
-    micros_t last_state_packet = -1_h; // System boot is time 0. Timestamps must be initialized with old enough values for correct deadline calculation after start-up.
+    SwitchingState switching_state = SwitchingState::Standby;
+    uint8_t requested_phases_pending, requested_phases = 1;
+    uint8_t charger_state;
     bool allocated_current_after_last_disconnect = true;
     bool cp_disconnect_enabled;
     bool skip_cp_disconnect = false;
