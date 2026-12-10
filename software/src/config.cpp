@@ -24,6 +24,7 @@
 #include "event_log_prefix.h"
 #include "main_dependencies.h"
 #include "config/visitors.h"
+#include "tools/malloc.h"
 #include "tools/printf.h"
 #include "tools/string_builder.h"
 
@@ -63,6 +64,26 @@ void config_abort_on_type_error(const char *fn_name, const Config *config_is, co
 #endif
 
     esp_system_abort(msg);
+}
+
+bool Config::slotEmpty(const Slot *slot, size_t slotIdx)
+{
+    (void) slotIdx;
+    return slot->value.tag == ConfVariant::Tag::UNINITIALIZED;
+}
+
+void Config::slotDebugHook(const Slot *slot, size_t slotIdx)
+{
+    (void) slot;
+    (void) slotIdx;
+}
+
+Config::Slot *Config::allocSlotBuf(size_t elements)
+{
+    const size_t buf_size = sizeof(Config::Slot) * elements;
+    auto result = malloc_prefer(buf_size, DRAM, PSRAM);
+    memset(result, to_underlying(Config::ConfVariant::Tag::UNINITIALIZED), buf_size);
+    return static_cast<Config::Slot *>(result);
 }
 
 bool Config::containsNull(const ConfUpdate *update)
@@ -976,10 +997,10 @@ Config::to_json_result Config::to_json(const char *const *keys_to_censor, size_t
     return result;
 }
 
-void Config::save_to_file(File &file)
+void Config::save_to_file(File &file, const char *const *keys_to_censor, size_t keys_to_censor_len) const
 {
     // Asserts checked in ::to_json.
-    to_json_result result = this->to_json(nullptr, 0);
+    to_json_result result = this->to_json(keys_to_censor, keys_to_censor_len);
 
     if (result.failed_allocation_size > 0) {
         logger.printfln("JSON doc allocation failure while writing file %s; needed %u.", file.name(), result.failed_allocation_size);
@@ -1104,7 +1125,15 @@ void Config::to_string_except(const char *const *keys_to_censor, size_t keys_to_
 uint8_t Config::was_updated(uint8_t api_backend_flag) const
 {
     ASSERT_MAIN_THREAD();
-    return (value.updated & api_backend_flag) | Config::apply_visitor(is_updated{api_backend_flag}, value);
+
+    uint8_t result = value.updated & api_backend_flag;
+
+    // Short-circuit: Recurse only if the the maximum possible amount of bits is not already set.
+    if (result != api_backend_flag) {
+        result |= Config::apply_visitor(is_updated{api_backend_flag}, value);
+    }
+
+    return result;
 }
 
 void Config::clear_updated(uint8_t api_backend_flag)

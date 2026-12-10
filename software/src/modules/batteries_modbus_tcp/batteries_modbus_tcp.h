@@ -30,6 +30,8 @@
 #include "generated/kostal_plenticore_g3_variant.enum.h"
 #include "modules/batteries/ibattery_generator.h"
 
+#include "options.h"
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #include "gcc_warnings.h"
@@ -82,9 +84,9 @@ private:
     Config state_prototype;
     //Config errors_prototype;
 
-    ConfigRoot test_config;
-    std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> test_table_prototypes;
-    ConfigRoot test_continue_config;
+    ConfigRoot test_start_config;
+    std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> test_start_table_prototypes;
+    ConfigRoot test_keep_alive_config;
     ConfigRoot test_stop_config;
 
     struct Test {
@@ -97,7 +99,8 @@ private:
         uint32_t cookie;
         uint8_t device_address;
         uint16_t transaction_id_mask = UINT16_MAX;
-        uint16_t repeat_interval; // seconds
+        seconds_t repeat_interval;
+        seconds_t kostal_plenticore_g3_watchdog_timeout = 0_s;
         BatteryMode mode;
         BatteryModbusTCPTableID table_id;
         Config *discover_table_config = nullptr;
@@ -121,6 +124,7 @@ private:
     Test *test = nullptr;
 
     BatteryModbusTCP *instances[OPTIONS_BATTERIES_MAX_SLOTS()];
+    millis_t last_force_mode[OPTIONS_BATTERIES_MAX_SLOTS()];
 
     micros_t last_trace_timestamp = -1_us;
 };
@@ -128,3 +132,5 @@ private:
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
+
+#include "options_end.h"

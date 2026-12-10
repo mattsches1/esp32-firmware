@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'SMA Hybrid Inverter Battery',  # FIXME: handle NAN markers
-        'virtual_meter': ('SMA Hybrid Inverter', 'Battery'),
+        'table_id': 'SMA Hybrid Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
@@ -31,6 +33,12 @@ specs = [
                 'name': 'Bat.ChaStt [%]',
                 'value_id': 'StateOfCharge',
                 'start_address': 30845,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'Bat.Diag.ActlCapacNom [%]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 30847,
                 'value_type': 'U32BE',
             },
             {

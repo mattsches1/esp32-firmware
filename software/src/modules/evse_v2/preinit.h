@@ -1,4 +1,6 @@
-/* Delay timer helper for warp-charger
+/* esp32-firmware
+ * Copyright (C) 2020-2021 Erik Fleckstein <erik@tinkerforge.com>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -15,20 +17,4 @@
  * Boston, MA 02111-1307, USA.
  */
 
-#pragma once
-
-#include "config.h"
-
-class DelayTimer{
-
-public:
-    bool on_delay(bool signal, seconds_t delay);
-    bool off_delay(bool signal, seconds_t delay);
-
-    uint32_t current_value_on_delay, current_value_off_delay;
-
-private:
-    micros_t deadline_on = 0_us;
-    micros_t deadline_off = 0_us;
-};
-                                    
+constexpr const char * const RECOVERY_STATE_PATH = "/.evse_v2_recovery";

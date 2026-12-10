@@ -144,12 +144,11 @@ export function InputFloat(props: InputFloatProps | InputFloatReadonlyProps) {
         </span>
         : undefined
     }
-    {invalidFeedback}
     {'onValue' in props && !props.readonly ?
         <>
             <Button variant="primary"
                     disabled={props.disabled || (props.value == props.min)}
-                    className="px-1 rounded-0"
+                    className="px-1 py-0 rounded-0"
                     style="margin-right: .125rem !important;"
                     onClick={() => {
                         let v = props.value;
@@ -161,7 +160,7 @@ export function InputFloat(props: InputFloatProps | InputFloatReadonlyProps) {
             </Button>
             <Button variant="primary"
                     disabled={props.disabled || (props.value == props.max)}
-                    className="px-1 rounded-start-0 rounded-end"
+                    className="px-1 py-0 rounded-start-0 rounded-end"
                     onClick={() => {
                         let v = props.value;
                         let target = (v - (v % pow10)) + pow10;
@@ -194,6 +193,7 @@ export function InputFloat(props: InputFloatProps | InputFloatReadonlyProps) {
             </Button>
         </ButtonGroup>
     }
+    {invalidFeedback}
 </div>
 }
 

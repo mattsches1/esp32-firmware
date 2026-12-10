@@ -21,7 +21,6 @@
 
 #include "module.h"
 #include "config.h"
-#include "options.h"
 #include "lwip/sockets.h"  // For struct pollfd
 #include "qca700x.h"
 #include "slac.h"
@@ -32,7 +31,10 @@
 #include "iso20.h"
 #include "debug_mode.h"
 #include "pib_manager.h"
+#include "modem_firmware.h"
 #include "bindings/bricklet_evse_v2.h"
+
+#include "options.h"
 
 // If defined, the iso15118 module logs verbose, per-message protocol decode dumps
 // (DIN70121 / ISO15118-2 / ISO15118-20 / SLAC / SDP) to the "iso15118" tracelog via trace_iso().
@@ -83,7 +85,6 @@ public:
     struct pollfd fds[FDS_COUNT];
     void set_poll_fd(int index, int fd) { fds[index].fd = fd; }
 
-    ISO15118(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -163,6 +164,32 @@ public:
 #endif
     }
 
+    bool use_prefer_din() const {
+#if OPTIONS_ISO15118_ENABLE_TESTING_OPTIONS()
+        return config_experimental.get("prefer_din")->asBool();
+#else
+        return false;
+#endif
+    }
+
+    // When true, the ChargeParameterDiscoveryRes with EVSE_Shutdown that ends the DC SoC session does not contain an SAScheduleList.
+    bool use_shutdown_omit_schedule() const {
+#if OPTIONS_ISO15118_ENABLE_TESTING_OPTIONS()
+        return config_experimental.get("shutdown_omit_schedule")->asBool();
+#else
+        return false;
+#endif
+    }
+
+    // When true, the SAScheduleList in the ChargeParameterDiscoveryRes with EVSE_Shutdown that ends the DC SoC session uses a non-zero PMax instead of 0 W.
+    bool use_shutdown_nonzero_pmax() const {
+#if OPTIONS_ISO15118_ENABLE_TESTING_OPTIONS()
+        return config_experimental.get("shutdown_nonzero_pmax")->asBool();
+#else
+        return false;
+#endif
+    }
+
     // Post-SoC round pending, ending at SLAC matching or with Failed_NoNegotiation.
     bool nonegotiation_pending = false;
     // Deadline for the reconnect wait, polled in state_machines_loop().
@@ -172,6 +199,7 @@ public:
     micros_t communication_setup_deadline = 0_us;
     void begin_reslac_for_nonegotiation();
     bool end_hlc_after_session_stop(uint64_t &next_timeout);
+    void handle_avln_disconnected();
 
     // Switch to IEC 61851 temporary mode (EVSE controls charging, reverts to ISO15118 on disconnect)
     void switch_to_iec_temporary();
@@ -190,6 +218,8 @@ public:
 
     void cancel_pending_tasks();
 
+    void rearm_for_next_ev();
+
     // Modem shutdown policy for begin_iec_transition():
     // None:      Caller handles the modem (already off, off pending, or keep on).
     // Immediate: No open socket, disable right away.
@@ -203,6 +233,8 @@ public:
     bool prepare_for_pib_blocking(uint32_t timeout_ms);
     bool is_pib_modem_ready() const { return qca700x.is_modem_detected() && qca700x.is_l2tap_ready() && slac.state == SLACState::WaitForSlacParamRequest; }
 
+    void stop_modem_if_disabled();
+
     // Returns current limit and phase info
     ChargingInformation get_charging_information() const;
 
@@ -215,6 +247,7 @@ public:
     ISO20 iso20;
     DebugMode debug_mode;
     PibManager pib_manager;
+    ModemFirmware modem_firmware;
 
     char evseid_iso[14];
     uint16_t evseid_iso_len;
@@ -222,3 +255,5 @@ public:
     uint8_t evseid_din[16];
     uint16_t evseid_din_len;
 };
+
+#include "options_end.h"

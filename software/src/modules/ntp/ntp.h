@@ -37,7 +37,6 @@ private:
     micros_t sync_expires_at = 0_us;
 
 public:
-    NTP(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -50,4 +49,5 @@ public:
 
 private:
     void apply_config();
+    void time_synced(micros_t synced_at);
 };

@@ -546,6 +546,16 @@ class Scanner:
             else:
                 print(yellow('Malformed QR code, try again'))
 
+        if self.qr_custom_engraving == True:
+            answer = None
+
+            while answer not in ['y', 'n']:
+                tfutil.drop_stdin_buffer()
+                answer = input(green('Does front panel have custom engraving? [y/n] '))
+
+            if answer == 'n':
+                fatal_error('Front panel does not have custom engraving')
+
     def read_charger_code(self, code):
         # T:WARP2-CP-22KW-50;V:2.1;S:5000000001;B:2021-09;A:1;;;
         pattern_4 = r'^T:(WARP(4)-C(S|P|E)-(SS|PC)-((?:11|22)?(?:50|75)?|CC)-(W|C));V:(\d+\.\d+);S:(5\d{9});B:(\d{4}-\d{2})(?:;A:(0|1))?(?:;Z:(0|1))?(?:;O:(SO/(:?B\d{7}|\d{5})|))?;;;*$'
@@ -855,7 +865,7 @@ def led_wrap():
         if os.system(f'pdftops {report_path_pdf} - | lpr') != 0:
             fatal_error("Could not print report")
 
-        drilling_template_path = os.path.join(WARP_CHARGER_DIRECTORY, 'documents', f'WARP{scanner.qr_hw_version.replace(".0", "").replace(".", "")}_Bohrschablone.pdf')
+        drilling_template_path = os.path.join(WARP_CHARGER_DIRECTORY, 'documents', f'WARP{scanner.qr_hw_version.replace(".0", "").replace(".", "_")}_Bohrschablone.pdf')
 
         print(f"Printing drilling template {drilling_template_path}")
 
@@ -1087,6 +1097,48 @@ def flash_firmware(firmware_path, ssid, do_factory_reset=True):
     if do_factory_reset:
         factory_reset(ssid)
 
+def detect_meter(stage3, expected_variant):
+    meter_type, c = stage3.detect_meter()
+
+    if meter_type == 'unknown':
+        stage3.beep_notify()
+        while (i := my_input(
+            f'Meter detection inconclusive ({c=}). Press [p] if there is a meter, [s] otherwise.'
+        )) not in ('p', 's'):
+            pass
+        meter_type = {'p': 'meter', 's': 'no_meter'}
+
+    match meter_type:
+        case 'meter':
+            if expected_variant != 'P':
+                fatal_error(f'Detected meter ({c=}), but QR code indicates this is not a Pro!')
+            print(f"Meter detected ({c=})")
+        case 'no_meter':
+            if expected_variant == 'P':
+                fatal_error(f'Detected no meter ({c=}), but QR code indicates this is a Pro!')
+            print(f"No meter detected ({c=})")
+
+def detect_front_plate(stage3, expected_material):
+    front_plate_type, c = stage3.detect_front_plate_type()
+
+    if front_plate_type == 'unknown':
+        stage3.beep_notify()
+        while (i := my_input(
+            f'Front plate detection inconclusive ({c=}). Press [p] if the front plate is power-coated, [s] if it is stainless steel.'
+        )) not in ('p', 's'):
+            pass
+        front_plate_type = {'p': 'powder', 's': 'stainless'}
+
+    match front_plate_type:
+        case 'powder':
+            if expected_material != 'PC':
+                fatal_error(f'Detected power coated front plate ({c=}), but QR code indicates it should be stainless steel!')
+            print(f"Power coated front plate detected ({c=})")
+        case 'stainless':
+            if expected_material != 'SS':
+                fatal_error(f'Detected stainless steel front plate ({c=}), but QR code indicates it should be power coated!')
+            print(f"Stainless steel front plate detected ({c=})")
+
 def main(stage3, scanner, result):
     global host
 
@@ -1121,6 +1173,11 @@ def main(stage3, scanner, result):
         tag_infos = collect_nfc_tag_ids(stage3, stage3.get_nfc_tag_ids, False)
 
         dprint("post nfc tags")
+
+        if generation >= 4: # no WARP4 is tested on the stand anymore, but always in the tester, so we can assume a front panel in the tester
+            detect_meter(stage3, scanner.qr_variant)
+
+        detect_front_plate(stage3, scanner.qr_material)
 
         stage3.measure_front_panel_rlow(result["electrical_tests"])
 
@@ -1230,7 +1287,12 @@ def main(stage3, scanner, result):
             result["security_info_checked"] = True
 
         info_version = json.loads(connect_to_ethernet(ssid, "info/version").decode('utf-8'))
-        version_parts = info_version['firmware'].split('+')
+
+        if '+' in info_version['firmware']:
+            version_parts = info_version['firmware'].split('+')
+        else:
+            version_parts = info_version['firmware'].split('-')
+
         version = [int(x) for x in version_parts[0].split('.')] + [int(version_parts[1], base=16)]
 
         dprint("post version fetch")
@@ -1398,6 +1460,11 @@ def main(stage3, scanner, result):
 
         dprint("post nfc config")
     else:
+        if generation >= 4: # no WARP4 is tested on the stand anymore, but always in the tester, so we can assume a front panel in the tester
+            detect_meter(stage3, scanner.qr_variant)
+
+        detect_front_plate(stage3, scanner.qr_material)
+
         if (scanner.qr_stand != '0' and scanner.qr_stand_wiring != '0') or scanner.qr_supply_cable != 0 or scanner.qr_cee:
             stage3.power_on('CEE')
         else:

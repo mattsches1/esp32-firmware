@@ -45,7 +45,6 @@
 class Users final : public IModule
 {
 public:
-    Users(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -59,7 +58,7 @@ public:
     #define TRIGGER_CHARGE_ANY 0
     #define TRIGGER_CHARGE_START 1
     #define TRIGGER_CHARGE_STOP 2
-    bool trigger_charge_action(uint8_t user_id, CMAuthType auth_method, Config::ConfVariant auth_info, int action, micros_t deadtime_post_stop, micros_t deadtime_post_start);
+    bool trigger_charge_action(uint8_t user_id, CMAuthType auth_method, const Config::ConfVariant &auth_info, int action, micros_t deadtime_post_stop, micros_t deadtime_post_start);
 #endif
 
     void remove_username_file();
@@ -67,7 +66,7 @@ public:
     uint16_t get_user_current(uint8_t user_id);
 
 #if MODULE_EVSE_COMMON_AVAILABLE()
-    bool start_charging(uint8_t user_id, uint16_t current_limit, CMAuthType auth_method, Config::ConfVariant auth_info);
+    bool start_charging(uint8_t user_id, uint16_t current_limit, CMAuthType auth_method, const Config::ConfVariant &auth_info);
     bool stop_charging(uint8_t user_id, bool force, float meter_abs = 0);
 #endif
 

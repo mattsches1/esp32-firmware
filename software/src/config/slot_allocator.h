@@ -139,6 +139,40 @@ template<> struct SlotConfig<Config::ConfTuple> {
     static_assert((slots_per_block & (slots_per_block - 1)) == 0);
 };
 
+template<> struct SlotConfig<Config> {
+    static constexpr const size_t slots_per_superblock  = 4096;
+    static constexpr const size_t slots_per_block       =  256;
+    static constexpr const size_t blocks_per_superblock = slots_per_superblock / slots_per_block;
+
+    static_assert(slots_per_superblock % slots_per_block == 0);
+    static_assert((slots_per_block & (slots_per_block - 1)) == 0);
+};
+
+#ifdef DEBUG_FS_ENABLE
+struct SelfTest
+{
+    using Slot = SelfTest;
+
+    static bool slotEmpty(const Slot *slot, size_t slotIdx) {return !slot->inuse;}
+    static void slotDebugHook(const Slot *slot, size_t slotIdx) {}
+    static constexpr const char *variantName = "SelfTest";
+    static Slot *allocSlotBuf(size_t elements);
+    static uint16_t allocSlot(uint16_t batch_size);
+    static void freeSlot(uint16_t idx, uint16_t batch_size);
+
+    bool inuse = false;
+};
+
+template<> struct SlotConfig<SelfTest> {
+    static constexpr const size_t slots_per_superblock  = 8;
+    static constexpr const size_t slots_per_block       = 4;
+    static constexpr const size_t blocks_per_superblock = slots_per_superblock / slots_per_block;
+
+    static_assert(slots_per_superblock % slots_per_block == 0);
+    static_assert((slots_per_block & (slots_per_block - 1)) == 0);
+};
+#endif
+
 template<typename ConfigT>
 struct Superblock {
     typename ConfigT::Slot *blocks[SlotConfig<ConfigT>::blocks_per_superblock];
@@ -164,20 +198,41 @@ struct RootBlock {
 };
 
 template<typename ConfigT>
-uint16_t nextSlot();
+uint16_t nextSlots(uint16_t batch_size);
 
-extern template uint16_t nextSlot<Config::ConfUint>();
-extern template uint16_t nextSlot<Config::ConfInt>();
-extern template uint16_t nextSlot<Config::ConfUint32>();
-extern template uint16_t nextSlot<Config::ConfInt32>();
-extern template uint16_t nextSlot<Config::ConfFloat>();
-extern template uint16_t nextSlot<Config::ConfString>();
-extern template uint16_t nextSlot<Config::ConfArray>();
-extern template uint16_t nextSlot<Config::ConfObject>();
-extern template uint16_t nextSlot<Config::ConfUnion>();
-extern template uint16_t nextSlot<Config::ConfInt52>();
-extern template uint16_t nextSlot<Config::ConfUint53>();
-extern template uint16_t nextSlot<Config::ConfTuple>();
+extern template uint16_t nextSlots<Config::ConfUint  >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfInt   >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfUint32>(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfInt32 >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfFloat >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfString>(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfArray >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfObject>(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfUnion >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfInt52 >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfUint53>(uint16_t batch_size);
+extern template uint16_t nextSlots<Config::ConfTuple >(uint16_t batch_size);
+extern template uint16_t nextSlots<Config            >(uint16_t batch_size);
+
+template<typename ConfigT>
+inline uint16_t nextSlot() {return nextSlots<ConfigT>(1);}
+
+template<typename ConfigT>
+typename ConfigT::Slot *get_slot(uint16_t idx);
+
+extern template Config::ConfUint::Slot   *get_slot<Config::ConfUint>(uint16_t idx);
+extern template Config::ConfInt::Slot    *get_slot<Config::ConfInt>(uint16_t idx);
+extern template Config::ConfUint32::Slot *get_slot<Config::ConfUint32>(uint16_t idx);
+extern template Config::ConfInt32::Slot  *get_slot<Config::ConfInt32>(uint16_t idx);
+extern template Config::ConfFloat::Slot  *get_slot<Config::ConfFloat>(uint16_t idx);
+extern template Config::ConfString::Slot *get_slot<Config::ConfString>(uint16_t idx);
+extern template Config::ConfArray::Slot  *get_slot<Config::ConfArray>(uint16_t idx);
+extern template Config::ConfObject::Slot *get_slot<Config::ConfObject>(uint16_t idx);
+extern template Config::ConfUnion::Slot  *get_slot<Config::ConfUnion>(uint16_t idx);
+extern template Config::ConfUint53::Slot *get_slot<Config::ConfUint53>(uint16_t idx);
+extern template Config::ConfInt52::Slot  *get_slot<Config::ConfInt52>(uint16_t idx);
+extern template Config::ConfTuple::Slot  *get_slot<Config::ConfTuple>(uint16_t idx);
+extern template Config::Slot             *get_slot<Config>(uint16_t idx);
 
 #if MODULE_DEBUG_AVAILABLE()
 template<typename ConfigT>
@@ -223,48 +278,51 @@ size_t find_last_used_slot(Superblock<ConfigT> *superblock, size_t last_slot_to_
 }
 #endif
 
+#if MODULE_DEBUG_AVAILABLE() && defined(DEBUG_FS_ENABLE)
+void abort_on_notify_free_error(const char *variant_name, uint16_t index, uint16_t batch_size);
+#endif
+
 template<typename ConfigT>
-inline void notify_free_slot(uint16_t idx)
+inline void notify_free_slots(uint16_t idx, uint16_t batch_size)
 {
     ASSERT_MAIN_THREAD();
+    assert(batch_size > 0);
 
     if (idx < RootBlock<ConfigT>::first_free_slot) {
         RootBlock<ConfigT>::first_free_slot = idx;
     }
 
 #if MODULE_DEBUG_AVAILABLE()
-    RootBlock<ConfigT>::used_slots--;
+    RootBlock<ConfigT>::used_slots -= batch_size;
 #ifdef DEBUG_FS_ENABLE
-    RootBlock<ConfigT>::frees++;
+    RootBlock<ConfigT>::frees += batch_size;
+
+    typename ConfigT::Slot *slot_start = get_slot<ConfigT>(idx);
+    for (uint16_t i = 0; i < batch_size; i++) {
+        if (!ConfigT::slotEmpty(slot_start + i, idx + i)) {
+            abort_on_notify_free_error(ConfigT::variantName, idx + i, batch_size);
+        }
+    }
 #endif
 
-    if (idx == RootBlock<ConfigT>::last_used_slot && RootBlock<ConfigT>::last_used_slot > 0) {
-        const size_t last_used = find_last_used_slot(RootBlock<ConfigT>::first_superblock, RootBlock<ConfigT>::last_used_slot - 1u, 0);
-
-        if (last_used == std::numeric_limits<size_t>::max()) { // All unused
+    if (idx + batch_size - 1 >= RootBlock<ConfigT>::last_used_slot) {
+        if (RootBlock<ConfigT>::last_used_slot < batch_size) {
             RootBlock<ConfigT>::last_used_slot = 0;
         } else {
-            RootBlock<ConfigT>::last_used_slot = static_cast<uint16_t>(last_used);
+            const size_t last_used = find_last_used_slot(RootBlock<ConfigT>::first_superblock, RootBlock<ConfigT>::last_used_slot - batch_size, 0);
+
+            if (last_used == std::numeric_limits<size_t>::max()) { // All unused
+                RootBlock<ConfigT>::last_used_slot = 0;
+            } else {
+                RootBlock<ConfigT>::last_used_slot = static_cast<uint16_t>(last_used);
+            }
         }
     }
 #endif
 }
 
 template<typename ConfigT>
-typename ConfigT::Slot *get_slot(uint16_t idx);
-
-extern template Config::ConfUint::Slot   *get_slot<Config::ConfUint>(uint16_t idx);
-extern template Config::ConfInt::Slot    *get_slot<Config::ConfInt>(uint16_t idx);
-extern template Config::ConfUint32::Slot *get_slot<Config::ConfUint32>(uint16_t idx);
-extern template Config::ConfInt32::Slot  *get_slot<Config::ConfInt32>(uint16_t idx);
-extern template Config::ConfFloat::Slot  *get_slot<Config::ConfFloat>(uint16_t idx);
-extern template Config::ConfString::Slot *get_slot<Config::ConfString>(uint16_t idx);
-extern template Config::ConfArray::Slot  *get_slot<Config::ConfArray>(uint16_t idx);
-extern template Config::ConfObject::Slot *get_slot<Config::ConfObject>(uint16_t idx);
-extern template Config::ConfUnion::Slot  *get_slot<Config::ConfUnion>(uint16_t idx);
-extern template Config::ConfUint53::Slot *get_slot<Config::ConfUint53>(uint16_t idx);
-extern template Config::ConfInt52::Slot  *get_slot<Config::ConfInt52>(uint16_t idx);
-extern template Config::ConfTuple::Slot  *get_slot<Config::ConfTuple>(uint16_t idx);
+inline void notify_free_slot(uint16_t idx) {notify_free_slots<ConfigT>(idx, 1);}
 
 #if MODULE_DEBUG_AVAILABLE()
 template<typename ConfigT>

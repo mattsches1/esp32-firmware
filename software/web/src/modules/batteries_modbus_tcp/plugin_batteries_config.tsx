@@ -56,6 +56,7 @@ export type ModbusTCPBatteriesState = {
     effective_mode: number,
     discovering: boolean,
     checking: boolean,
+    waiting: boolean,
     testing: boolean,
 }
 
@@ -82,8 +83,8 @@ function get_total_values_count(table: RegisterTable) {
 }
 
 class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState> {
-    constructor(props: RegisterEditorProps) {
-        super(props);
+    constructor() {
+        super();
 
         this.state = {
             register_block: {
@@ -172,6 +173,38 @@ class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState>
             values_invalid = __("batteries_modbus_tcp.content.register_blocks_masks_invalid");
             values_filter = (v: string) => v.toLowerCase();
             break;
+
+        case ModbusFunctionCode.CopySingleCoil:
+        case ModbusFunctionCode.CopySingleDiscreteInput:
+        case ModbusFunctionCode.CopySingleHoldingRegister:
+        case ModbusFunctionCode.CopySingleInputRegister:
+            values_pattern = `^ *${util.UINT16_PATTERN} *, *1 *$`; // FIXME: allow to omit the data count
+            values_label = __("batteries_modbus_tcp.content.register_blocks_values");
+            values_label_muted = this.props.register_address_mode == ModbusRegisterAddressMode.Address
+                                 ? __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_address_and_data_count")
+                                 : __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_number_and_data_count");
+            values_invalid = __("batteries_modbus_tcp.content.register_blocks_values_invalid");
+            break;
+
+        case ModbusFunctionCode.CopyMultipleCoils:
+        case ModbusFunctionCode.CopyMultipleDiscreteInputs:
+            values_pattern = `^ *${util.UINT16_PATTERN} *, *(?:196[0-8]|19[0-5][0-9]|1[0-8][0-9]{2}|[1-9][0-9]{0,2}) *$`;
+            values_label = __("batteries_modbus_tcp.content.register_blocks_values");
+            values_label_muted = this.props.register_address_mode == ModbusRegisterAddressMode.Address
+                                 ? __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_address_and_data_count")
+                                 : __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_number_and_data_count");
+            values_invalid = __("batteries_modbus_tcp.content.register_blocks_values_invalid");
+            break;
+
+        case ModbusFunctionCode.CopyMultipleHoldingRegisters:
+        case ModbusFunctionCode.CopyMultipleInputRegisters:
+            values_pattern = `^ *${util.UINT16_PATTERN} *, *(?:12[0-3]|1[0-1][0-9]|[1-9][0-9]?) *$`;
+            values_label = __("batteries_modbus_tcp.content.register_blocks_values");
+            values_label_muted = this.props.register_address_mode == ModbusRegisterAddressMode.Address
+                                 ? __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_address_and_data_count")
+                                 : __("batteries_modbus_tcp.content.register_blocks_values_muted_source_start_number_and_data_count");
+            values_invalid = __("batteries_modbus_tcp.content.register_blocks_values_invalid");
+            break;
         }
 
         let children = [
@@ -204,7 +237,14 @@ class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState>
                         [ModbusFunctionCode.IfDifferentWriteMultipleRegisters.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_if_different_write_multiple_registers")],
                         [ModbusFunctionCode.IfDifferentMaskWriteRegister.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_if_different_mask_write_register")],
                         [ModbusFunctionCode.IfDifferentReadMaskWriteSingleRegister.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_if_different_read_mask_write_single_register")],
-                        [ModbusFunctionCode.IfDifferentReadMaskWriteMultipleRegisters.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_if_different_read_mask_write_multiple_registers")],
+                        [ModbusFunctionCode.CopySingleCoil.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_single_coil")],
+                        [ModbusFunctionCode.CopySingleDiscreteInput.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_single_discrete_input")],
+                        [ModbusFunctionCode.CopySingleHoldingRegister.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_single_holding_register")],
+                        [ModbusFunctionCode.CopySingleInputRegister.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_single_input_register")],
+                        [ModbusFunctionCode.CopyMultipleCoils.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_multiple_coil")],
+                        [ModbusFunctionCode.CopyMultipleDiscreteInputs.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_multiple_discrete_inputs")],
+                        [ModbusFunctionCode.CopyMultipleHoldingRegisters.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_multiple_holding_registers")],
+                        [ModbusFunctionCode.CopyMultipleInputRegisters.toString(), __("batteries_modbus_tcp.content.register_blocks_function_code_copy_multiple_input_registers")],
                     ]}
                     placeholder={__("select")}
                     value={util.hasValue(this.state.register_block.func) ? this.state.register_block.func.toString() : undefined}
@@ -265,7 +305,15 @@ class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState>
          || function_code == ModbusFunctionCode.IfDifferentWriteSingleCoil
          || function_code == ModbusFunctionCode.IfDifferentWriteSingleRegister
          || function_code == ModbusFunctionCode.IfDifferentWriteMultipleCoils
-         || function_code == ModbusFunctionCode.IfDifferentWriteMultipleRegisters) {
+         || function_code == ModbusFunctionCode.IfDifferentWriteMultipleRegisters
+         || function_code == ModbusFunctionCode.CopySingleCoil
+         || function_code == ModbusFunctionCode.CopySingleDiscreteInput
+         || function_code == ModbusFunctionCode.CopySingleHoldingRegister
+         || function_code == ModbusFunctionCode.CopySingleInputRegister
+         || function_code == ModbusFunctionCode.CopyMultipleCoils
+         || function_code == ModbusFunctionCode.CopyMultipleDiscreteInputs
+         || function_code == ModbusFunctionCode.CopyMultipleHoldingRegisters
+         || function_code == ModbusFunctionCode.CopyMultipleInputRegisters) {
             values = vals.join(", ");
         }
         else if (function_code == ModbusFunctionCode.MaskWriteRegister
@@ -440,6 +488,62 @@ class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState>
                 vals.push(or_mask);
             }
         }
+        else if (function_code == ModbusFunctionCode.CopySingleCoil
+              || function_code == ModbusFunctionCode.CopySingleDiscreteInput
+              || function_code == ModbusFunctionCode.CopySingleHoldingRegister
+              || function_code == ModbusFunctionCode.CopySingleInputRegister
+              || function_code == ModbusFunctionCode.CopyMultipleCoils
+              || function_code == ModbusFunctionCode.CopyMultipleDiscreteInputs
+              || function_code == ModbusFunctionCode.CopyMultipleHoldingRegisters
+              || function_code == ModbusFunctionCode.CopyMultipleInputRegisters) {
+            let max_data_count = 0;
+
+            if (function_code == ModbusFunctionCode.CopySingleCoil
+             || function_code == ModbusFunctionCode.CopySingleDiscreteInput
+             || function_code == ModbusFunctionCode.CopySingleHoldingRegister
+             || function_code == ModbusFunctionCode.CopySingleInputRegister) {
+                max_data_count = 1;
+            }
+            else if (function_code == ModbusFunctionCode.CopyMultipleCoils
+                  || function_code == ModbusFunctionCode.CopyMultipleDiscreteInputs) {
+                max_data_count = 1968;
+            }
+            else if (function_code == ModbusFunctionCode.CopyMultipleHoldingRegisters
+                  || function_code == ModbusFunctionCode.CopyMultipleInputRegisters) {
+                max_data_count = 123;
+            }
+
+            let values_dec = values_str.split(",");
+
+            if (values_dec.length > 2) {
+                return [];
+            }
+
+            let start_address_dec = values_dec[0].trim();
+            let data_count_dec = values_dec[1].trim();
+
+            let start_address = parseInt(start_address_dec, 10);
+            let data_count = parseInt(data_count_dec, 10);
+
+            if (start_address > 65535) {
+                return [];
+            }
+
+            if (data_count > max_data_count) {
+                return [];
+            }
+
+            if ("" + start_address !== start_address_dec) {
+                return [];
+            }
+
+            if ("" + data_count !== data_count_dec) {
+                return [];
+            }
+
+            vals.push(start_address);
+            vals.push(data_count);
+        }
         else {
             console.log('Unhandled Modbus function code', function_code);
         }
@@ -505,7 +609,7 @@ class RegisterEditor extends Component<RegisterEditorProps, RegisterEditorState>
     }
 }
 
-const TEST_CONTINUE_INTERVAL = 3000; // milliseconds
+const TEST_KEEP_ALIVE_INTERVAL = 3000; // milliseconds
 const TEST_LOG_INTERVAL = 250; // milliseconds
 
 interface TestRunnerProps {
@@ -532,7 +636,7 @@ interface TestRunnerState {
 }
 
 class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
-    continue_timer: number = undefined;
+    keep_alive_timer: number = undefined;
     log_timer: number = undefined;
     pending_log: string = '';
 
@@ -570,9 +674,9 @@ class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
                 return;
             }
 
-            if (this.continue_timer !== undefined) {
-                clearInterval(this.continue_timer);
-                this.continue_timer = undefined;
+            if (this.keep_alive_timer !== undefined) {
+                clearInterval(this.keep_alive_timer);
+                this.keep_alive_timer = undefined;
             }
 
             if (this.log_timer !== undefined) {
@@ -623,7 +727,7 @@ class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
         await this.stop_test();
     }
 
-    async test_continue() {
+    async test_keep_alive() {
         if (!this.state.running) {
             return;
         }
@@ -631,14 +735,14 @@ class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
         let result;
 
         try {
-            result = await (await util.put('/batteries_modbus_tcp/test_continue', {cookie: this.state.cookie}, true)).text();
+            result = await (await util.put('/batteries_modbus_tcp/test_keep_alive', {cookie: this.state.cookie}, true)).text();
         }
         catch (e) {
             result = e.message.replace('400(Bad Request) ', '');
         }
 
         if (result.length > 0) {
-            this.update_log(__("batteries_modbus_tcp.content.test_continue_error") + ": " + result + "\n");
+            this.update_log(__("batteries_modbus_tcp.content.test_keep_alive_error") + ": " + result + "\n");
         }
     }
 
@@ -679,7 +783,7 @@ class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
             let result;
 
             try {
-                result = await (await util.put('/batteries_modbus_tcp/test', {
+                result = await (await util.put('/batteries_modbus_tcp/test_start', {
                     slot: this.props.slot,
                     host: this.props.host,
                     port: this.props.port,
@@ -698,7 +802,7 @@ class TestRunner extends Component<TestRunnerProps, TestRunnerState> {
                 return;
             }
 
-            this.continue_timer = window.setInterval(async () => {await this.test_continue()}, TEST_CONTINUE_INTERVAL);
+            this.keep_alive_timer = window.setInterval(async () => {await this.test_keep_alive()}, TEST_KEEP_ALIVE_INTERVAL);
             this.log_timer = window.setInterval(() => this.update_log(), TEST_LOG_INTERVAL);
         });
     }
@@ -972,7 +1076,15 @@ export function pre_init() {
                     state_name += ', ' + __("batteries_modbus_tcp.content.checking");
 
                     if (config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticorePlusG2) {
-                        warning.push(__("batteries_modbus_tcp.content.kostal_plenticore_plus_g2_checking_warning"));
+                        warning.push(__("batteries_modbus_tcp.content.kostal_plenticore_watchdog_warning"));
+                    }
+                }
+
+                if (battery_state.waiting) {
+                    state_name += ', ' + __("batteries_modbus_tcp.content.waiting");
+
+                    if (config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticoreG3) {
+                        warning.push(__("batteries_modbus_tcp.content.kostal_plenticore_watchdog_warning"));
                     }
                 }
 
@@ -1474,8 +1586,111 @@ export function pre_init() {
                             force_discharge_rate: config[1].table[1].force_discharge_rate,
                         };
                     }
-                    else if (config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticorePlusG2
-                          || config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticoreG3) {
+                    else if (config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticorePlusG2) {
+                        edit_children.push(
+                            <FormRow label={__("batteries_modbus_tcp.content.force_charge_power")}>
+                                <InputNumber
+                                    required
+                                    min={0}
+                                    max={2147483647}
+                                    unit="W"
+                                    value={config[1].table[1].force_charge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_charge_power: v})}));
+                                    }} />
+                            </FormRow>,
+                            <FormRow label={__("batteries_modbus_tcp.content.force_discharge_power")}>
+                                <InputNumber
+                                    required
+                                    min={0}
+                                    max={2147483647}
+                                    unit="W"
+                                    value={config[1].table[1].force_discharge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_discharge_power: v})}));
+                                    }} />
+                            </FormRow>);
+
+                        extra_values = {
+                            force_charge_power: config[1].table[1].force_charge_power,
+                            force_discharge_power: config[1].table[1].force_discharge_power,
+                        };
+                    }
+                    else if (config[1].table[0] == BatteryModbusTCPTableID.KostalPlenticoreG3) {
+                        edit_children.push(
+                            <FormRow label={__("batteries_modbus_tcp.content.force_charge_power")}>
+                                <InputNumber
+                                    required
+                                    min={0}
+                                    max={2147483647}
+                                    unit="W"
+                                    value={config[1].table[1].force_charge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_charge_power: v})}));
+                                    }} />
+                            </FormRow>,
+                            <FormRow label={__("batteries_modbus_tcp.content.force_discharge_power")}>
+                                <InputNumber
+                                    required
+                                    min={0}
+                                    max={2147483647}
+                                    unit="W"
+                                    value={config[1].table[1].force_discharge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_discharge_power: v})}));
+                                    }} />
+                            </FormRow>,
+                            <FormRow label={__("batteries_modbus_tcp.content.kostal_plenticore_watchdog_timeout")} help={__("batteries_modbus_tcp.content.kostal_plenticore_watchdog_timeout_help")}>
+                                <InputNumber
+                                    required
+                                    min={30}
+                                    max={65535}
+                                    unit="s"
+                                    value={config[1].table[1].watchdog_timeout}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {watchdog_timeout: v})}));
+                                    }} />
+                            </FormRow>);
+
+                        extra_values = {
+                            force_charge_power: config[1].table[1].force_charge_power,
+                            force_discharge_power: config[1].table[1].force_discharge_power,
+                            watchdog_timeout: config[1].table[1].watchdog_timeout,
+                        };
+                    }
+                    else if (config[1].table[0] == BatteryModbusTCPTableID.ChintPowerHybridInverter) {
+                        edit_children.push(
+                            <FormRow label={__("batteries_modbus_tcp.content.force_charge_power")}>
+                                <InputFloat
+                                    required
+                                    digits={1}
+                                    min={0}
+                                    max={200}
+                                    unit="kW"
+                                    value={config[1].table[1].force_charge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_charge_power: v})}));
+                                    }} />
+                            </FormRow>,
+                            <FormRow label={__("batteries_modbus_tcp.content.force_discharge_power")}>
+                                <InputFloat
+                                    required
+                                    digits={1}
+                                    min={0}
+                                    max={1500}
+                                    unit="kW"
+                                    value={config[1].table[1].force_discharge_power}
+                                    onValue={(v) => {
+                                        on_config(util.get_updated_union(config, {table: util.get_updated_union(config[1].table, {force_discharge_power: v})}));
+                                    }} />
+                            </FormRow>);
+
+                        extra_values = {
+                            force_charge_power: config[1].table[1].force_charge_power,
+                            force_discharge_power: config[1].table[1].force_discharge_power,
+                        };
+                    }
+                    else if (config[1].table[0] == BatteryModbusTCPTableID.SolaredgeHybridInverter) {
                         edit_children.push(
                             <FormRow label={__("batteries_modbus_tcp.content.force_charge_power")}>
                                 <InputNumber

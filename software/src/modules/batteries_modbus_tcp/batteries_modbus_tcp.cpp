@@ -30,6 +30,7 @@
 #include "modules/modbus_tcp_client/generated/modbus_register_address_mode.enum.h"
 #include "tools/printf.h"
 
+#include "options.h"
 #include "gcc_warnings.h"
 
 #define trace(fmt, ...) \
@@ -44,6 +45,7 @@ void BatteriesModbusTCP::pre_setup()
 
     for (size_t i = 0; i < OPTIONS_BATTERIES_MAX_SLOTS(); ++i) {
         instances[i] = nullptr;
+        last_force_mode[i] = now_us().to<millis_t>();
     }
 
     table_prototypes.push_back({BatteryModbusTCPTableID::None, *Config::Null()});
@@ -140,6 +142,7 @@ void BatteriesModbusTCP::pre_setup()
         {"effective_mode", Config::Enum(BatteryMode::None)},
         {"discovering", Config::Bool(false)},
         {"checking", Config::Bool(false)},
+        {"waiting", Config::Bool(false)},
         {"testing", Config::Bool(false)},
     });
 
@@ -149,7 +152,7 @@ void BatteriesModbusTCP::pre_setup()
 
     batteries.register_battery_generator(get_class(), this);
 
-    test_table_prototypes.push_back({BatteryModbusTCPTableID::Custom, Config::Object({
+    test_start_table_prototypes.push_back({BatteryModbusTCPTableID::Custom, Config::Object({
         {"device_address", Config::Uint8(1)},
         {"repeat_interval", Config::Uint16(60)},
         {"mode", Config::Enum(BatteryMode::Block)},
@@ -162,36 +165,36 @@ void BatteriesModbusTCP::pre_setup()
         )},
     })});
 
-    get_battery_modbus_tcp_test_table_prototypes(&test_table_prototypes);
+    get_battery_modbus_tcp_test_start_table_prototypes(&test_start_table_prototypes);
 
-    test_config = ConfigRoot{Config::Object({
+    test_start_config = ConfigRoot{Config::Object({
         {"slot", Config::Uint(0, 0, OPTIONS_BATTERIES_MAX_SLOTS() - 1)},
         {"host", Config::Str("", 0, 64)},
         {"port", Config::Uint16(502)},
         {"table", Config::Union<BatteryModbusTCPTableID>(*Config::Null(),
             BatteryModbusTCPTableID::None,
-            test_table_prototypes.data(),
-            static_cast<uint8_t>(test_table_prototypes.size())
+            test_start_table_prototypes.data(),
+            static_cast<uint8_t>(test_start_table_prototypes.size())
         )},
         {"cookie", Config::Uint32(0)},
     })};
 
-    test_continue_config = ConfigRoot{Config::Object({
+    test_keep_alive_config = ConfigRoot{Config::Object({
         {"cookie", Config::Uint32(0)},
     })};
 
-    test_stop_config = test_continue_config;
+    test_stop_config = test_keep_alive_config;
 }
 
 void BatteriesModbusTCP::register_urls()
 {
-    api.addCommand("batteries_modbus_tcp/test", &test_config, {}, [this](Language language, String &errmsg) {
-        BatteryModbusTCPTableID table_id = test_config.get("table")->getTag<BatteryModbusTCPTableID>();
-        Config *table_config = static_cast<Config *>(test_config.get("table")->get());
+    api.addCommand("batteries_modbus_tcp/test_start", &test_start_config, {}, [this](Language language, String &errmsg) {
+        BatteryModbusTCPTableID table_id = test_start_config.get("table")->getTag<BatteryModbusTCPTableID>();
+        Config *table_config = static_cast<Config *>(test_start_config.get("table")->get());
 
         defer {
             // When done parsing the test command, drop Strings and Array items from config to free memory
-            test_config.get("host")->clearString();
+            test_start_config.get("host")->clearString();
 
             if (table_id == BatteryModbusTCPTableID::Custom) {
                 table_config->get("register_blocks")->removeAll();
@@ -208,10 +211,10 @@ void BatteriesModbusTCP::register_urls()
         test = new Test;
         test->language = language;
         test->last_keep_alive = now_us();
-        test->slot = test_config.get("slot")->asUint();
-        test->host = test_config.get("host")->asString();
-        test->port = static_cast<uint16_t>(test_config.get("port")->asUint());
-        test->cookie = test_config.get("cookie")->asUint();
+        test->slot = test_start_config.get("slot")->asUint();
+        test->host = test_start_config.get("host")->asString();
+        test->port = static_cast<uint16_t>(test_start_config.get("port")->asUint());
+        test->cookie = test_start_config.get("cookie")->asUint();
         test->state = TestState::Start;
         test->table_id = table_id;
 
@@ -226,7 +229,7 @@ void BatteriesModbusTCP::register_urls()
 
         case BatteryModbusTCPTableID::Custom:
             test->device_address = table_config->get("device_address")->asUint8();
-            test->repeat_interval = table_config->get("repeat_interval")->asUint16();
+            test->repeat_interval = seconds_t{table_config->get("repeat_interval")->asUint16()};
             test->mode = table_config->get("mode")->asEnum<BatteryMode>();
             break;
 
@@ -237,8 +240,11 @@ void BatteriesModbusTCP::register_urls()
             return;
         }
 
-        if (table_id == BatteryModbusTCPTableID::KostalPlenticorePlusG2
-         || table_id == BatteryModbusTCPTableID::KostalPlenticoreG3) {
+        if (table_id == BatteryModbusTCPTableID::KostalPlenticorePlusG2) {
+            test->discover_table_config = new Config(*table_config);
+        }
+        else if (table_id == BatteryModbusTCPTableID::KostalPlenticoreG3) {
+            test->kostal_plenticore_g3_watchdog_timeout = seconds_t{table_config->get("watchdog_timeout")->asUint16()} + 5_s; // +5s to compensate for clock drift
             test->discover_table_config = new Config(*table_config);
         }
         else {
@@ -251,15 +257,15 @@ void BatteriesModbusTCP::register_urls()
                       Batteries::get_battery_mode_display_name(test->mode, language));
     }, true);
 
-    api.addCommand("batteries_modbus_tcp/test_continue", &test_continue_config, {}, [this](Language language, String &errmsg) {
+    api.addCommand("batteries_modbus_tcp/test_keep_alive", &test_keep_alive_config, {}, [this](Language language, String &errmsg) {
         if (test == nullptr) {
             return;
         }
 
-        uint32_t cookie = test_continue_config.get("cookie")->asUint();
+        uint32_t cookie = test_keep_alive_config.get("cookie")->asUint();
 
         if (cookie != test->cookie) {
-            errmsg = language == Language::English ? "Cannot continue another test" : "Kann keinen anderen Test fortsetzen";
+            errmsg = language == Language::English ? "Cannot keep another test alive" : "Kann keinen anderen Test aufrechterhalten";
             return;
         }
 
@@ -296,8 +302,8 @@ void BatteriesModbusTCP::loop()
 
     if (!test->stop && deadline_elapsed(test->last_keep_alive + 10_s)) {
         const char *message = test->language == Language::English
-                              ? "Stopping test because no continue call was received for more than 10 seconds"
-                              : "Stoppe Test, da für mehr als 10 Sekunden kein Fortsetzen-Aufruf empfangen wurde";
+                              ? "Stopping test because no keep-alive call was received for more than 10 seconds"
+                              : "Stoppe Test, da für mehr als 10 Sekunden kein Aufrechterhalten-Aufruf empfangen wurde";
 
         logger.printfln("%s", message);
         test_printfln("%s", message);
@@ -504,10 +510,10 @@ void BatteriesModbusTCP::loop()
     #pragma GCC diagnostic push
     #pragma GCC diagnostic ignored "-Wsuggest-attribute=format"
 #endif
-        test->writer_ctx = BatteryModbusTCP::create_writer(instances[test->slot], test->slot, true,
+        test->writer_ctx = BatteryModbusTCP::create_writer(instances[test->slot], test->slot, true, &last_force_mode[test->slot],
                                                            static_cast<TFModbusTCPSharedClient *>(test->shared_client),
                                                            test->device_address, test->transaction_id_mask, test->repeat_interval,
-                                                           test->mode, test->table, "",
+                                                           test->mode, test->table, test->kostal_plenticore_g3_watchdog_timeout, "",
         [this](bool event_log, const char *fmt, va_list args) {
             test_vprintfln(fmt, args);
         },
@@ -562,7 +568,7 @@ void BatteriesModbusTCP::loop()
 
 IBattery *BatteriesModbusTCP::new_battery(uint32_t slot, Config *state, Config *errors)
 {
-    BatteryModbusTCP *battery = new BatteryModbusTCP(slot, state, errors, modbus_tcp_client.get_pool());
+    BatteryModbusTCP *battery = new BatteryModbusTCP(slot, state, errors, &last_force_mode[slot], modbus_tcp_client.get_pool());
 
     instances[slot] = battery;
 

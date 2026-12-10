@@ -26,11 +26,17 @@ firmware_basename = metadata['firmware_basename']
 split_esptool_ota = metadata['split_esptool_ota']
 secure_boot = metadata['secure_boot']
 
-if sys.platform == 'win32':
-    def symlink(src, dst):
+
+def symlink(src, dst):
+    try:
+        os.unlink(dst)
+    except FileNotFoundError:
+        pass
+
+    if sys.platform == 'win32':
         shutil.copy2(os.path.join('build', src), dst)
-else:
-    symlink = os.symlink
+    else:
+        os.symlink(src, dst)
 
 
 def add_post_action_elf(title, action):
@@ -181,7 +187,7 @@ def merge_firmware_esptool_secure():
     global otadata_offset
     global secure_boot
 
-    # Expected format of the custom_secure_boot setting: "<UID/name>,<efuses block3>,<factory MAC>"
+    # Expected format of the custom_secure_boot setting: "<UID/name>,<efuses block3>,<factory MAC>,<optional non-derived flash encryption key (efuses block1)>"
     # Example:
     # custom_secure_boot = "8555,0000123456789abcdef0123456789abcdef012345678ab00cdef012345678900,a8:03:2a:12:34:56"
 
@@ -258,7 +264,7 @@ add_post_action_elf(f'Symlinking build{os.sep}{firmware_basename}.elf -> build{o
                     lambda: symlink(f'{firmware_basename}.elf',
                                     f'build{os.sep}firmware_latest.elf'))
 
-add_post_action_bin(f'Writing firmware info', write_firmware_info)
+add_post_action_bin('Writing firmware info', write_firmware_info)
 
 if split_esptool_ota:
     add_post_action_bin(f'Merging {env.subst(f"$BUILD_DIR{os.sep}$PROGNAME")}.bin -> {env.subst(f"$BUILD_DIR{os.sep}$PROGNAME")}_esptool.bin', merge_firmware_esptool)
@@ -299,7 +305,7 @@ for suffix in signed_suffixes:
 for suffix in unsigned_suffixes:
     add_post_action_bin(f'Copying $BUILD_DIR{os.sep}${{PROGNAME}}_{suffix}.bin -> build{os.sep}{firmware_basename}_{suffix}.bin',
                         lambda suffix=suffix: shutil.copy2(env.subst(f'$BUILD_DIR{os.sep}${{PROGNAME}}_{suffix}.bin'),
-                                            f'build{os.sep}{firmware_basename}_{suffix}.bin'))
+                                                           f'build{os.sep}{firmware_basename}_{suffix}.bin'))
 
 for suffix in all_suffixes:
     add_post_action_bin(f'Symlinking build{os.sep}{firmware_basename}_{suffix}.bin -> build_latest{os.sep}{firmware_basename}_{suffix}.bin',

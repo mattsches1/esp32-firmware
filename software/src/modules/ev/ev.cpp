@@ -70,10 +70,45 @@ static bool parse_mac(const char *str, uint8_t *out_mac, uint8_t *out_mask = nul
     return true;
 }
 
+#if MODULE_EVSE_COMMON_AVAILABLE()
 static void format_mac_string(const uint8_t *mac, char *out, size_t out_size)
 {
     snprintf(out, out_size, "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+#endif
+
+uint16_t Ev::capacity_to_dkwh(float capacity_kwh)
+{
+    if (isnan(capacity_kwh) || (capacity_kwh <= 0.0f)) {
+        return 0;
+    }
+
+    const float dkwh = roundf(capacity_kwh * 10.0f);
+    return dkwh > 65535.0f ? 65535 : static_cast<uint16_t>(dkwh);
+}
+
+uint8_t Ev::efficiency_to_pct(float efficiency)
+{
+    if (isnan(efficiency) || (efficiency <= 0.0f)) {
+        return 0;
+    }
+
+    const float pct = roundf(efficiency * 100.0f);
+    return pct > 100.0f ? 100 : static_cast<uint8_t>(pct);
+}
+
+uint8_t Ev::soc_to_pct(float soc)
+{
+    if (isnan(soc)) {
+        return EV_SOC_UNKNOWN;
+    }
+
+    const float pct = roundf(soc);
+    if (pct < 0.0f) {
+        return 0;
+    }
+    return pct > 100.0f ? 100 : static_cast<uint8_t>(pct);
 }
 
 void Ev::pre_setup()
@@ -133,6 +168,7 @@ void Ev::pre_setup()
         return "";
     }};
 
+#if MODULE_EVSE_COMMON_AVAILABLE()
     state = Config::Object({
         {"active_ev_index",     Config::Int(-1, -1, EV_MAX_EVS - 1)},
         {"name",                Config::Str("", 0, 16)},
@@ -180,6 +216,7 @@ void Ev::pre_setup()
 
         return "";
     }};
+#endif
 }
 
 void Ev::setup()
@@ -191,6 +228,8 @@ void Ev::setup()
 void Ev::register_urls()
 {
     api.addPersistentConfig("ev/config", &config, {}, {"mac"});
+
+#if MODULE_EVSE_COMMON_AVAILABLE()
     api.addState("ev/state", &state, {}, {"mac"});
     api.addState("ev/seen_macs", &seen_macs, {}, {"mac"});
 
@@ -218,10 +257,12 @@ void Ev::register_urls()
         }
 #endif
     }, true);
+#endif
 }
 
 void Ev::register_events()
 {
+#if MODULE_EVSE_COMMON_AVAILABLE()
     event.registerEvent("evse/state", {"charger_state"}, [this](const Config *charger_state) {
         if (charger_state->asUint() != 0) {
             // EV connected: Start SoC estimation
@@ -241,15 +282,20 @@ void Ev::register_events()
         }
         return EventResult::OK;
     });
+#endif
 }
 
+#if MODULE_EVSE_COMMON_AVAILABLE()
 void Ev::on_ev_connected(const uint8_t mac[EV_MAC_ADDRESS_LENGTH], bool injected)
 {
     active_ev_index = -1;
     clear_session();
 
+    // just connected
+    millis_t seen_at = now_us().to<millis_t>();
+
     // Track this MAC in the seen_macs list
-    add_seen_mac_address(mac);
+    add_seen_mac_address(mac, seen_at);
 
     // Find matching profile from config
     Config *evs = static_cast<Config *>(config.get("evs"));
@@ -287,19 +333,22 @@ void Ev::on_ev_connected(const uint8_t mac[EV_MAC_ADDRESS_LENGTH], bool injected
     state.get("capacity")->updateFloat(session.capacity);
     state.get("charging_efficiency")->updateFloat(session.charging_efficiency);
 
-    // If autocharge is enabled, an EV that identified itself via SLAC (or was
+    // An EV that identified itself via SLAC (or was
     // injected) acts as an authentication source.
-#if MODULE_ISO15118_AVAILABLE() && MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
-    if (iso15118.is_autocharge()) {
-        auth_info.get("mac")->updateString(mac_fmt);
+#if MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
+    auth_info.get("mac")->updateString(mac_fmt);
 
-        charge_authorization.notify_auth(
-            get_user_id(mac), // matched profile's user, 0 (anonymous) if unassigned, or -1 if not a configured EV
-            0_ms, // just connected
-            injected ? CMAuthType::InjectedEV : CMAuthType::EV,
-            1, // TRIGGER_CHARGE_START
-            auth_info.value);
-    }
+    // Remove any injected EVs before announcing new EV.
+    // EVs that were not injected (but physically connected),
+    // are already removed in on_ev_disconnected.
+    charge_authorization.notify_deauth(CMAuthType::InjectedEV);
+
+    charge_authorization.notify_auth(
+        get_user_id(mac), // matched profile's user, 0 (anonymous) if unassigned, or -1 if not a configured EV
+        seen_at,
+        injected ? CMAuthType::InjectedEV : CMAuthType::EV,
+        1, // TRIGGER_CHARGE_START
+        auth_info.value);
 #else
     (void)injected;
 #endif
@@ -322,7 +371,13 @@ void Ev::on_ev_disconnected()
 #if MODULE_METERS_ISO15118_AVAILABLE()
     meters_iso15118.clear_values();
 #endif
+
+#if MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
+    charge_authorization.notify_deauth(CMAuthType::EV);
+    charge_authorization.notify_deauth(CMAuthType::InjectedEV);
+#endif
 }
+#endif
 
 int Ev::find_matching_ev_index(const uint8_t mac[EV_MAC_ADDRESS_LENGTH])
 {
@@ -386,6 +441,7 @@ void Ev::remove_user(uint8_t user_id)
     }
 }
 
+#if MODULE_EVSE_COMMON_AVAILABLE()
 void Ev::set_soc(float soc)
 {
     session.energy_at_soc_reading = get_session_energy_kwh();
@@ -441,9 +497,58 @@ void Ev::session_updated(EVDataSource source)
 #endif
 }
 
+void Ev::set_remote_charge_parameters(uint16_t capacity_dkwh, uint8_t efficiency_pct)
+{
+    bool changed = false;
+
+    if ((capacity_dkwh > 0) && !session.capacity_from_ev && (capacity_to_dkwh(session.capacity) != capacity_dkwh)) {
+        session.capacity = static_cast<float>(capacity_dkwh) / 10.0f;
+        changed = true;
+    }
+
+    if ((efficiency_pct > 0) && (efficiency_to_pct(session.charging_efficiency) != efficiency_pct)) {
+        session.charging_efficiency = static_cast<float>(efficiency_pct) / 100.0f;
+        changed = true;
+    }
+
+    if (changed) {
+        state.get("capacity")->updateFloat(session.capacity);
+        state.get("charging_efficiency")->updateFloat(session.charging_efficiency);
+    }
+}
+#endif
+
+void Ev::get_charge_parameters(const uint8_t mac[EV_MAC_ADDRESS_LENGTH], uint16_t *capacity_dkwh, uint8_t *efficiency_pct)
+{
+    *capacity_dkwh = capacity_to_dkwh(EV_DEFAULT_CAPACITY);
+    *efficiency_pct = efficiency_to_pct(EV_DEFAULT_CHARGING_EFFICIENCY);
+
+    int index = find_matching_ev_index(mac);
+    if (index < 0) {
+        return;
+    }
+
+    const Config *entry = static_cast<const Config *>(config.get("evs")->get(index));
+    uint16_t capacity = capacity_to_dkwh(entry->get("capacity")->asFloat());
+    if (capacity > 0) {
+        *capacity_dkwh = capacity;
+    }
+    uint8_t efficiency = efficiency_to_pct(entry->get("charging_efficiency")->asFloat());
+    if (efficiency > 0) {
+        *efficiency_pct = efficiency;
+    }
+}
+
+#if MODULE_EVSE_COMMON_AVAILABLE()
+bool Ev::is_ev_connected(const String &mac_str)
+{
+    const String &current_mac = state.get("mac")->asString();
+    return (current_mac.length() != 0) && current_mac.equalsIgnoreCase(mac_str);
+}
+
 float Ev::get_session_energy_kwh()
 {
-#if MODULE_CHARGE_TRACKER_AVAILABLE() && MODULE_EVSE_COMMON_AVAILABLE()
+#if MODULE_CHARGE_TRACKER_AVAILABLE()
     float energy_now;
     if (evse_common.get_charger_meter_energy(&energy_now) == MeterValueAvailability::Unavailable) {
         return 0.0f;
@@ -464,7 +569,7 @@ float Ev::get_session_energy_kwh()
     float session_energy = energy_now - meter_start;
     return std::max(0.0f, session_energy);
 #else
-    // TODO: Implement energy tracking for energy manager (without charge_tracker)
+    // TODO: Implement energy tracking for chargers without charge tracker
     return this->session.energy_at_soc_reading; // Returns 0 initially; uses 'this' to avoid -Wsuggest-attribute=const
 #endif
 }
@@ -474,18 +579,16 @@ void Ev::clear_session()
     session = EVSession();
 }
 
-void Ev::add_seen_mac_address(const uint8_t mac[EV_MAC_ADDRESS_LENGTH])
+void Ev::add_seen_mac_address(const uint8_t mac[EV_MAC_ADDRESS_LENGTH], millis_t seen_at)
 {
     char mac_str[EV_MAC_STRING_LENGTH+1];
     format_mac_string(mac, mac_str, sizeof(mac_str));
-
-    const micros_t now = now_us();
 
     // Check if MAC already exists
     for (size_t i = 0; i < seen_macs.count(); i++) {
         if (seen_macs.get(i)->get("mac")->asString() == mac_str) {
             // MAC exists, update timestamp
-            seen_macs.get(i)->get("seen_at")->updateUptime(now);
+            seen_macs.get(i)->get("seen_at")->updateUptime(seen_at);
             return;
         }
     }
@@ -511,5 +614,6 @@ void Ev::add_seen_mac_address(const uint8_t mac[EV_MAC_ADDRESS_LENGTH])
     }
 
     seen_macs.get(target_idx)->get("mac")->updateString(mac_str);
-    seen_macs.get(target_idx)->get("seen_at")->updateUptime(now);
+    seen_macs.get(target_idx)->get("seen_at")->updateUptime(seen_at);
 }
+#endif

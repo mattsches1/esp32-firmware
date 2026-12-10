@@ -21,12 +21,13 @@
 
 #include "module.h"
 #include "config.h"
-#include "options.h"
 #include "generated/module_available.h"
 
 #if MODULE_AUTOMATION_AVAILABLE()
 #include "modules/automation/automation_backend.h"
 #endif
+
+#include "options.h"
 
 class ChargeLimits final : public IModule
 #if MODULE_AUTOMATION_AVAILABLE()
@@ -34,7 +35,6 @@ class ChargeLimits final : public IModule
 #endif
 {
 public:
-    ChargeLimits(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -79,4 +79,5 @@ private:
 #endif
 };
 
+#include "options_end.h"
 #include "generated/module_available_end.h"

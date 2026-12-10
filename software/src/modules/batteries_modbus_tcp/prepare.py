@@ -10,6 +10,8 @@ import solis
 import sax_power
 import growatt
 import kostal
+import chint_power
+import solaredge
 
 tfutil.create_parent_module(__file__, 'software')
 
@@ -26,12 +28,14 @@ modules = [
     sax_power,
     growatt,
     kostal,
+    chint_power,
+    solaredge,
 ]
 
 display_names = {}
 table_ids = []
 table_prototypes = []
-test_table_prototypes = []
+test_start_table_prototypes = []
 standard_table_members = {}
 table_typedefs = []
 table_typenames = []
@@ -59,16 +63,26 @@ for module in modules:
 
         table_ids.append(table_id)
 
+        for member in table_prototype[1]:
+            if not isinstance(member, dict):
+                continue
+
+            if 'default_backend' not in member:
+                member['default_backend'] = member['default']
+
+            if 'default_frontend' not in member:
+                member['default_frontend'] = member['default']
+
         if table_prototype[1] == None:
             table_prototypes.append(f'\n    table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, *Config::Null()}});')
 
-            test_table_prototypes.append(f'\n    test_table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, Config::Object({{')
-            test_table_prototypes.append('        {"mode", Config::Enum(BatteryMode::Block)},')
-            test_table_prototypes.append('    })});')
+            test_start_table_prototypes.append(f'\n    test_start_table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, Config::Object({{')
+            test_start_table_prototypes.append('        {"mode", Config::Enum(BatteryMode::Block)},')
+            test_start_table_prototypes.append('    })});')
         else:
             table_prototypes.append(f'\n    table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, Config::Object({{')
-            test_table_prototypes.append(f'\n    test_table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, Config::Object({{')
-            test_table_prototypes.append('        {"mode", Config::Enum(BatteryMode::Block)},')
+            test_start_table_prototypes.append(f'\n    test_start_table_prototypes->push_back({{BatteryModbusTCPTableID::{table_id.camel}, Config::Object({{')
+            test_start_table_prototypes.append('        {"mode", Config::Enum(BatteryMode::Block)},')
 
             for member in table_prototype[1]:
                 if isinstance(member, dict):
@@ -80,16 +94,16 @@ for module in modules:
                     member_prototype = f'Config::Uint8(DefaultDeviceAddress::{table_id.camel})'
                     standard_table_members.setdefault(table_id.space, []).append(member_name)
                 elif isinstance(member, dict):
-                    member_prototype = f"Config::{member['type']}({member['default']})"
+                    member_prototype = f"Config::{member['type']}({member['default_backend']})"
                 else:
                     print(f'Error: Table prototype {table_id.space} has unknown member {member_name}')
                     sys.exit(1)
 
                 table_prototypes.append(f'        {{"{member_name}", {member_prototype}}},')
-                test_table_prototypes.append(f'        {{"{member_name}", {member_prototype}}},')
+                test_start_table_prototypes.append(f'        {{"{member_name}", {member_prototype}}},')
 
             table_prototypes.append('    })});')
-            test_table_prototypes.append('    })});')
+            test_start_table_prototypes.append('    })});')
 
         table_typedefs.append(f'type TableConfig{table_id.camel} = [\n'
                               f'    BatteryModbusTCPTableID.{table_id.camel},\n    {{')
@@ -112,7 +126,7 @@ for module in modules:
                 if member_name == 'device_address':
                     member_default = (f'DefaultDeviceAddress.{table_id.camel}')
                 elif isinstance(member, dict):
-                    member_default = member['default']
+                    member_default = member['default_frontend']
                 else:
                     print(f'Error: Table prototype {table_id.space} has unknown member {member_name}')
                     sys.exit(1)
@@ -266,6 +280,8 @@ for spec in specs:
 
             if function_code in ['ReadCoils', 'ReadDiscreteInputs', 'WriteSingleCoil', 'WriteMultipleCoils', 'IfDifferentWriteSingleCoil', 'IfDifferentWriteMultipleCoils']:
                 buffer_length = (values_count + 7) // 8
+            elif function_code.startswith('Copy'):
+                buffer_length = 2 * 2
             else:
                 buffer_length = values_count * 2
 
@@ -326,6 +342,23 @@ for spec in specs:
                     specs_cpp.append(f'        values[{k}] = {value};\r')
             elif function_code in ['ReadMaskWriteMultipleRegisters', 'IfDifferentReadMaskWriteMultipleRegisters']:
                 assert False  # FIXME
+            elif function_code.startswith('Copy'):
+                specs_cpp.append(f'        uint16_t *values = static_cast<uint16_t *>(register_blocks[{i}].buffer);')
+
+                if len(register_block['values']) != 2:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if not isinstance(value, str) and (register_block['values'][0] < 0 or register_block['values'][0] > 65535):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if not isinstance(value, str) and (register_block['values'][1] < 0 or register_block['values'][1] > (123 if 'Register' in function_code else 1968)):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                for k, value in enumerate(register_block['values']):
+                    specs_cpp.append(f'        values[{k}] = {value};\r')
             else:
                 print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block['description']} has invalid function code: {function_code}')
                 sys.exit(1)
@@ -418,6 +451,20 @@ for spec in specs:
                 values_count_scale = 2
             elif function_code in ['ReadMaskWriteMultipleRegisters', 'IfDifferentReadMaskWriteMultipleRegisters']:
                 assert False  # FIXME
+            elif function_code.startswith('Copy'):
+                if len(register_block['values']) != 2:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if register_block['values'][0] < 0 or register_block['values'][0] > 65535:
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                if register_block['values'][1] < 0 or register_block['values'][1] > (123 if 'Register' in function_code else 1968):
+                    print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block["description"]} has invalid value')
+                    sys.exit(1)
+
+                specs_cpp.append(f'static const uint16_t {group.under}{variant_name_under}_{mode.under}_register_block_{i}_values[] = {{\n{"\n".join([f"    {value}," for value in register_block["values"]])}\n}};')
             else:
                 print(f'Error: Register block {group.space}{variant_name_slash} / {mode.space} / {register_block['description']} has invalid function code: {function_code}')
                 sys.exit(1)
@@ -552,7 +599,7 @@ for group, modes in all_modes.items():
             print(f'Error: Table prototype {group.space} has unknown member {member_name}')
             sys.exit(1)
 
-    setup_inc.append(f'        repeat_interval = {repeat_intervals[group]};\n'
+    setup_inc.append(f'        repeat_interval = {repeat_intervals[group]}_s;\n'
                       '        break;\n\n')
 
     load_tables_inc.append(f'    case BatteryModbusTCPTableID::{group.camel}:\n'
@@ -569,7 +616,7 @@ for group, modes in all_modes.items():
             print(f'Error: Table prototype {group.space} has unknown member {member_name}')
             sys.exit(1)
 
-    test_setup_inc.append(f'        test->repeat_interval = {repeat_intervals[group]};\n'
+    test_setup_inc.append(f'        test->repeat_interval = {repeat_intervals[group]}_s;\n'
                            '        break;\n\n')
 
     test_load_table_inc.append(f'    case BatteryModbusTCPTableID::{group.camel}:\n'
@@ -655,7 +702,7 @@ h += '#include "config.h"\n'
 h += '#include "../battery_modbus_tcp.h"\n'
 h += '\n'.join([f'#include "{group.under}_variant.enum.h"' for group in variants.keys()]) + '\n\n'
 h += 'void get_battery_modbus_tcp_table_prototypes(std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> *table_prototypes);\n\n'
-h += 'void get_battery_modbus_tcp_test_table_prototypes(std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> *test_table_prototypes);\n\n'
+h += 'void get_battery_modbus_tcp_test_start_table_prototypes(std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> *test_start_table_prototypes);\n\n'
 h += '\n\n'.join(specs_h).replace('\r\n', '') + '\n'
 
 util.write_generated_file('generated/battery_modbus_tcp_specs.h', h)
@@ -670,9 +717,9 @@ cpp += 'void get_battery_modbus_tcp_table_prototypes(std::vector<ConfUnionProtot
 cpp += '{'
 cpp += '\n'.join(table_prototypes) + '\n'
 cpp += '}\n\n'
-cpp += 'void get_battery_modbus_tcp_test_table_prototypes(std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> *test_table_prototypes)\n'
+cpp += 'void get_battery_modbus_tcp_test_start_table_prototypes(std::vector<ConfUnionPrototype<BatteryModbusTCPTableID>> *test_start_table_prototypes)\n'
 cpp += '{'
-cpp += '\n'.join(test_table_prototypes) + '\n'
+cpp += '\n'.join(test_start_table_prototypes) + '\n'
 cpp += '}\n\n'
 cpp += '\n\n'.join(specs_cpp).replace('\r\n', '') + '\n'
 

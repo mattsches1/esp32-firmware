@@ -24,6 +24,8 @@
 #include "bindings/errors.h"
 #include "tools/hexdump.h"
 
+#include "gcc_warnings.h"
+
 #if defined(BOARD_HAS_PSRAM)
 #define MAX_AUTHORIZED_TAGS 32
 #else
@@ -32,40 +34,38 @@
 
 #define DETECTION_THRESHOLD_MS 2000
 
+static constexpr size_t TAG_LIST_LENGTH = 9;
+
 static bool operator==(const NFC::tag_t& a, const NFC::tag_t& b) {
     return a.type == b.type && a.id_length == b.id_length && memcmp(a.id_bytes, b.id_bytes, a.id_length) == 0;
 }
 
 static const char *lookup = "0123456789ABCDEF";
 
-static size_t id_to_string(char str[NFC_TAG_ID_STRING_LENGTH + 1], const NFC::tag_t *tag) {
+static void id_to_string(char str[NFC_TAG_ID_STRING_LENGTH + 1], const NFC::tag_t *tag) {
     if (tag->id_length == 0) {
         str[0] = '\0';
-        return 0;
+        return;
     }
 
-    auto chars = tag->id_length * 3; // last : will be overwritten with \0
-
-    for (size_t c = 0; c < chars ; c += 3) {
-        auto byte = tag->id_bytes[c / 3];
-        str[c]     = lookup[byte >> 4];
-        str[c + 1] = lookup[byte & 0x0F];
-        str[c + 2] = ':';
+    for (size_t i = 0; i < static_cast<size_t>(tag->id_length); i++) {
+        const uint8_t b = tag->id_bytes[i];
+        *str++ = lookup[b >> 4];
+        *str++ = lookup[b & 0xF];
+        *str++ = ':';
     }
-    str[chars - 1] = '\0';
-    return chars;
+
+    *--str = '\0'; // Overwrite trailing colon
 }
 
-static size_t id_to_string_without_separator(char str[NFC_TAG_ID_STRING_WITHOUT_SEPARATOR_LENGTH + 1], const NFC::tag_t *tag) {
-    auto chars = tag->id_length * 2;
-
-    for (size_t c = 0; c < chars; c += 2) {
-        auto byte = tag->id_bytes[c / 2];
-        str[c]     = lookup[byte >> 4];
-        str[c + 1] = lookup[byte & 0x0F];
+static void id_to_string_without_separator(char str[NFC_TAG_ID_STRING_WITHOUT_SEPARATOR_LENGTH + 1], const NFC::tag_t *tag) {
+    for (size_t i = 0; i < static_cast<size_t>(tag->id_length); i++) {
+        const uint8_t b = tag->id_bytes[i];
+        *str++ = lookup[b >> 4];
+        *str++ = lookup[b & 0xF];
     }
-    str[chars] = '\0';
-    return chars;
+
+    *str = '\0';
 }
 
 static uint8_t hex_digit_to_byte(char digit)
@@ -80,13 +80,13 @@ static uint8_t hex_digit_to_byte(char digit)
     return 0xFF;
 }
 
-static size_t string_to_id(uint8_t buf[NFC_TAG_ID_LENGTH], const char *str, size_t str_len = std::numeric_limits<size_t>::max()) {
+static uint8_t string_to_id(uint8_t buf[NFC_TAG_ID_LENGTH], const char *str, size_t str_len = std::numeric_limits<size_t>::max()) {
     if (str_len == std::numeric_limits<size_t>::max())
         str_len = strnlen(str, NFC_TAG_ID_STRING_LENGTH);
 
-    auto bytes = (str_len + 1) / 3;
+    const uint8_t bytes = static_cast<uint8_t>((str_len + 1) / 3);
 
-    for (size_t b = 0; b < bytes; ++b) {
+    for (uint8_t b = 0; b < bytes; ++b) {
         buf[b] = hex_digit_to_byte(str[b * 3]) << 4 | hex_digit_to_byte(str[b * 3 + 1]);
     }
     return bytes;
@@ -94,11 +94,21 @@ static size_t string_to_id(uint8_t buf[NFC_TAG_ID_LENGTH], const char *str, size
 
 void NFC::pre_setup()
 {
-    seen_tags = Config::Tuple({});
+    seen_tags_state = Config::Tuple(TAG_LIST_LENGTH, Config::Object({
+        {"tag_type",  Config::Uint8(0)},
+        {"tag_id",    Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)},
+        {"last_seen", Config::Uint32(0)}
+    }));
+
+    seen_tags_at_state = Config::Tuple(TAG_LIST_LENGTH, Config::Object({
+        {"tag_type",  Config::Uint8(0)},
+        {"tag_id",    Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)},
+        {"seen_at", Config::Uptime()}
+    }));
 
     config_authorized_tags_prototype = Config::Object({
         {"user_id", Config::Uint8(0)},
-        {"tag_type", Config::Uint(0, 0, 6)},
+        {"tag_type", Config::Uint8(0, 6)},
         {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)}
     });
 
@@ -111,7 +121,7 @@ void NFC::pre_setup()
         },
         {"deadtime_post_start", Config::Uint32(30)}
     }), [this](Config &cfg, ConfigSource source) -> String {
-        Config *tags = (Config *)cfg.get("authorized_tags");
+        Config *tags = static_cast<Config *>(cfg.get("authorized_tags"));
         auto tags_count = tags->count();
 
         // Check tag_id format
@@ -123,7 +133,7 @@ void NFC::pre_setup()
             if (id_copy.length() != 0 && id_copy.length() % 3 != 2)
                 return "Tag ID has unexpected length. Expected format is uppercase hex bytes separated by colons. For example \"01:23:AB:3D\".";
 
-            for(int i = 0; i < id_copy.length(); ++i) {
+            for (size_t i = 0; i < id_copy.length(); ++i) {
                 char c = id_copy.charAt(i);
                 if ((i % 3 != 2) && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')))
                     continue;
@@ -141,7 +151,7 @@ void NFC::pre_setup()
             // returning an error.
             bool update_file = false;
             for (size_t tag = 0; tag < tags_count; ++tag) {
-                uint8_t user_id = tags->get(tag)->get("user_id")->asUint();
+                uint8_t user_id = tags->get(tag)->get("user_id")->asUint8();
                 if (!users.is_user_configured(user_id)) {
                     logger.printfln("Fixing NFC tag %s referencing a deleted user.", tags->get(tag)->get("tag_id")->asEphemeralCStr());
                     tags->get(tag)->get("user_id")->updateUint(0);
@@ -154,18 +164,18 @@ void NFC::pre_setup()
         } else {
             // Check user_id_mappings
             for (size_t tag = 0; tag < tags_count; ++tag) {
-                uint8_t user_id = tags->get(tag)->get("user_id")->asUint();
+                uint8_t user_id = tags->get(tag)->get("user_id")->asUint8();
                 if (!users.is_user_configured(user_id))
-                    return String("Unknown user with ID ") + (int)user_id + ".";
+                    return String("Unknown user with ID ") + static_cast<int>(user_id) + ".";
             }
 
             // Check for duplicated tag_id+type entries
             for (size_t tag = 0; tag < tags_count; ++tag) {
                 const String &tag_id = tags->get(tag)->get("tag_id")->asString();
-                auto tag_type = tags->get(tag)->get("tag_type")->asUint();
+                auto tag_type = tags->get(tag)->get("tag_type")->asUint8();
                 for (size_t tag2 = tag + 1; tag2 < tags_count; ++tag2) {
                     const String &tag2_id = tags->get(tag2)->get("tag_id")->asString();
-                    auto tag2_type = tags->get(tag2)->get("tag_type")->asUint();
+                    auto tag2_type = tags->get(tag2)->get("tag_type")->asUint8();
 
                     if (tag_id == tag2_id && tag_type == tag2_type) {
                         return "Tag ID " + tags->get(tag)->get("tag_id")->asString() + " is used multiple times with same tag type.";
@@ -174,12 +184,14 @@ void NFC::pre_setup()
             }
         }
 
-        task_scheduler.scheduleOnce([this](){this->setup_auth_tags();});
+        // NFC::setup() calls setup_auth_tags after restoring the config.
+        if (source != ConfigSource::File)
+            task_scheduler.scheduleOnce([this](){this->setup_auth_tags();});
         return "";
     }};
 
     inject_tag = ConfigRoot{Config::Object({
-        {"tag_type", Config::Uint(0, 0, 6)},
+        {"tag_type", Config::Uint8(0, 6)},
         {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)}
     }), [this](Config &cfg, ConfigSource source) -> String {
         String id_copy = cfg.get("tag_id")->asString();
@@ -189,7 +201,7 @@ void NFC::pre_setup()
         if (id_copy.length() != 0 && id_copy.length() % 3 != 2)
             return "Tag ID has unexpected length. Expected format is uppercase hex bytes separated by colons. For example \"01:23:AB:3D\".";
 
-        for(int i = 0; i < id_copy.length(); ++i) {
+        for (size_t i = 0; i < id_copy.length(); ++i) {
             char c = id_copy.charAt(i);
             if ((i % 3 != 2) && ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')))
                 continue;
@@ -205,30 +217,25 @@ void NFC::pre_setup()
     automation.register_trigger(
         AutomationTriggerID::NFC,
         Config::Object({
-            {"tag_type", Config::Uint(0, 0, 6)},
+            {"tag_type", Config::Uint8(0, 6)},
             {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)},
             // Index into the charge manager's charger list, or -1 to match tags seen by any charger.
             {"charger", Config::Int8(-1)}
-        }),
-        nullptr,
-        false
+        })
     );
 
     automation.register_action(
         AutomationActionID::NFCInjectTag,
         Config::Object({
-            {"tag_type", Config::Uint(0, 0, 6)},
+            {"tag_type", Config::Uint8(0, 6)},
             {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)},
-            {"action", Config::Uint(0, 0, 2)}
+            {"action", Config::Uint8(0, 2)}
         }),
-        [this](const Config *config) {
-            inject_tag.get("tag_type")->updateUint(config->get("tag_type")->asUint());
-            inject_tag.get("tag_id")->updateString(config->get("tag_id")->asString());
-            last_tag_injection = now_us();
-            tag_injection_action = config->get("action")->asUint();
-        },
-        nullptr,
-        false
+        [this](const Config *cfg) {
+            inject_tag.get("tag_type")->updateUint(cfg->get("tag_type")->asUint8());
+            inject_tag.get("tag_id")->updateString(cfg->get("tag_id")->asString());
+            tag_injected(cfg->get("action")->asUint8());
+        }
     );
 #endif
 
@@ -236,26 +243,6 @@ void NFC::pre_setup()
         {"tag_type", Config::Uint8(0)},
         {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)}
     });
-}
-
-void NFC::register_backend(INfcBackend *_backend)
-{
-    if (_backend == nullptr)
-        return;
-
-    backend = _backend;
-
-#if MODULE_IO_SCHEDULER_AVAILABLE()
-    io_scheduler.driveUncancelable(
-        nullptr,
-        [this]() { this->backend->check_state(); },
-        nullptr,
-        5_min, 5_min);
-#else
-    task_scheduler.scheduleUncancelable([this]() {
-        this->backend->check_state();
-    }, 5_min, 5_min);
-#endif
 }
 
 int16_t NFC::get_user_id(const tag_t &tag)
@@ -274,11 +261,11 @@ int16_t NFC::get_user_id(const tag_t &tag)
 
 void NFC::remove_user(uint8_t user_id)
 {
-    Config *tags = (Config *)config.get("authorized_tags");
+    Config *tags = static_cast<Config *>(config.get("authorized_tags"));
 
     bool changed = false;
     for (size_t i = tags->count(); i-- > 0;) {
-        if (tags->get(i)->get("user_id")->asUint() == user_id) {
+        if (tags->get(i)->get("user_id")->asUint8() == user_id) {
             tags->remove(i);
             changed = true;
         }
@@ -289,48 +276,16 @@ void NFC::remove_user(uint8_t user_id)
     }
 }
 
-void NFC::tag_seen(tag_info_t *info, bool injected)
-{
-#if MODULE_AUTOMATION_AVAILABLE()
-    automation_trigger_data_t data;
-    data.tag = info->tag;
-#if MODULE_CHARGE_MANAGER_AVAILABLE()
-    data.charger_index = charge_manager.get_charger_state_index(charge_manager.find_charger_state(esp32_common.get_uid_num()));
-#else
-    data.charger_index = -1;
-#endif
-    automation.trigger(AutomationTriggerID::NFC, &data, this);
-#endif
-
-#if MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
-    int16_t user_id = get_user_id(info->tag);
-
-    auth_info.get("tag_type")->updateUint(info->tag.type);
-
-    char buf[NFC_TAG_ID_STRING_LENGTH + 1];
-    id_to_string(buf, &info->tag);
-    auth_info.get("tag_id")->updateString(buf);
-
-    charge_authorization.notify_auth(
-        user_id,
-        millis_t{info->last_seen},
-        injected ? CMAuthType::InjectedNFC : CMAuthType::NFC,
-#if MODULE_EVSE_COMMON_AVAILABLE()
-        injected ? tag_injection_action : TRIGGER_CHARGE_ANY,
-#else
-        0,
-#endif
-        auth_info.value);
-#endif
-}
-
 void NFC::remote_tag_seen(uint8_t tag_type, const uint8_t *tag_id, uint8_t tag_id_length, int8_t charger_index)
 {
 #if MODULE_AUTOMATION_AVAILABLE()
+    tag_t tag;
+    tag.type = tag_type;
+    tag.id_length = std::min(tag_id_length, static_cast<uint8_t>(NFC_TAG_ID_LENGTH));
+    memcpy(tag.id_bytes, tag_id, tag.id_length);
+
     automation_trigger_data_t data;
-    data.tag.type = tag_type;
-    data.tag.id_length = (tag_id_length <= NFC_TAG_ID_LENGTH) ? tag_id_length : NFC_TAG_ID_LENGTH;
-    memcpy(data.tag.id_bytes, tag_id, data.tag.id_length);
+    data.tag = &tag;
     data.charger_index = charger_index;
 
     automation.trigger(AutomationTriggerID::NFC, &data, this);
@@ -342,213 +297,294 @@ void NFC::remote_tag_seen(uint8_t tag_type, const uint8_t *tag_id, uint8_t tag_i
 #endif
 }
 
-void NFC::fetch_seen_tags()
-{
-    for (int i = 0; i < TAG_LIST_LENGTH - 1; ++i) {
-        if (!backend || !backend->get_tag_id(i, &new_tags[i].tag.type, new_tags[i].tag.id_bytes, &new_tags[i].tag.id_length, &new_tags[i].last_seen)) {
-            continue;
-        }
-    }
-}
-
-void NFC::update_seen_tags()
-{
-    // The NFC bricklet removes tags after 24h. Do the same with injected tags.
-    if (last_tag_injection == 0_us || deadline_elapsed(last_tag_injection + 24_h)) {
-        last_tag_injection = 0_us;
-        new_tags[TAG_LIST_LENGTH - 1].tag.type = 0;
-        new_tags[TAG_LIST_LENGTH - 1].tag.id_length = 0;
-        new_tags[TAG_LIST_LENGTH - 1].last_seen = 0;
-    } else {
-        const auto &str = inject_tag.get("tag_id")->asString();
-        new_tags[TAG_LIST_LENGTH - 1].tag.type = inject_tag.get("tag_type")->asUint();
-        new_tags[TAG_LIST_LENGTH - 1].tag.id_length = string_to_id(new_tags[TAG_LIST_LENGTH - 1].tag.id_bytes, str.c_str(), str.length());
-        new_tags[TAG_LIST_LENGTH - 1].last_seen = now_us().to<millis_t>().as<uint32_t>() - last_tag_injection.to<millis_t>().as<uint32_t>();
-    }
-
-    // update state
-    for (size_t i = 0; i < TAG_LIST_LENGTH; ++i) {
-        Config *seen_tag_state = static_cast<Config *>(seen_tags.get(i));
-        tag_info_t *new_tag = new_tags + i;
-
-        seen_tag_state->get("last_seen")->updateUint(new_tag->last_seen);
-        seen_tag_state->get("tag_type")->updateUint(new_tag->tag.type);
-        char buf[NFC_TAG_ID_STRING_LENGTH + 1];
-        id_to_string(buf, &new_tag->tag);
-        seen_tag_state->get("tag_id")->updateString(buf);
-    }
-
-    bool new_seen_tags[TAG_LIST_LENGTH];
-    memset(new_seen_tags, 0, sizeof(new_seen_tags));
-
-    // compare new list with old
-    for (int new_idx = 0; new_idx < TAG_LIST_LENGTH; ++new_idx) {
-        if (new_tags[new_idx].last_seen == 0)
-            continue;
-
-        // Don't stop searching after the first old tag with a matching ID.
-        // There could be another entry (typically the injected one) with a lower last_seen value.
-        int min_old_idx = -1;
-        for (int old_idx = 0; old_idx < TAG_LIST_LENGTH; ++old_idx) {
-            if (old_tags[old_idx].last_seen == 0)
-                continue;
-
-            if (old_tags[old_idx].tag != new_tags[new_idx].tag)
-                continue;
-
-            if (min_old_idx == -1 ||
-                old_tags[min_old_idx].last_seen > old_tags[old_idx].last_seen)
-                min_old_idx = old_idx;
-        }
-
-        if (min_old_idx == -1) {
-            // This tag is in the new list but not in the old.
-            // We don't care about the detection threshold here,
-            // because this will probably only happen if this
-            // task slowed down because something else blocked
-            // for more than one second.
-            new_seen_tags[new_idx] = true;
-            continue;
-        }
-
-        bool old_seen = old_tags[min_old_idx].last_seen < DETECTION_THRESHOLD_MS;
-        bool new_seen = new_tags[new_idx].last_seen < DETECTION_THRESHOLD_MS;
-
-        if (!old_seen && new_seen) {
-            // This tag was in the old list as well,
-            // but with a last_seen value over the detection threshold.
-            // -> The tag was seen, then removed and then seen again.
-            // If old_seen was also true, this would be a tag that
-            // is detected continously, which only counts as one detection.
-            new_seen_tags[new_idx] = true;
-            continue;
-        }
-    }
-
-    tag_info_t *tmp = old_tags;
-    old_tags = new_tags;
-    new_tags = tmp;
-
-    // Tag lists are already swapped. Read old_tags here.
-    for (size_t i = 0; i < TAG_LIST_LENGTH; ++i)
-        if (new_seen_tags[i])
-            tag_seen(&old_tags[i], i == TAG_LIST_LENGTH - 1);
-}
-
-
 void NFC::setup_auth_tags()
 {
-    const auto *auth_tags_cfg = (Config *)config.get("authorized_tags");
+    const Config *auth_tags_cfg = static_cast<Config *>(config.get("authorized_tags"));
 
     // Allways set deadtime, even if there are not tags configured, this is used for autocharge too (ev mac instead of nfc tag).
-    this->deadtime_post_start = seconds_t{config.get("deadtime_post_start")->asUint()};
+    this->deadtime_post_start = seconds_t{config.get("deadtime_post_start")->asUint32()};
 
-    auth_tag_count = auth_tags_cfg->count();
+    const size_t new_count = auth_tags_cfg->count();
+    const bool auth_tag_count_changed = auth_tag_count != new_count;
+
+    auth_tag_count = new_count;
     if (auth_tag_count == 0) {
         auth_tags = nullptr;
         return;
     }
 
-    auth_tags = heap_alloc_array<auth_tag_t>(auth_tag_count);
-    memset(auth_tags.get(), 0, sizeof(auth_tag_t) * auth_tag_count);
+    if (auth_tag_count_changed) {
+        auth_tags.reset(); // Avoid concurrent allocations
+        auth_tags = heap_alloc_array<auth_tag_t>(auth_tag_count);
+    }
 
     for (size_t i = 0; i < auth_tag_count; ++i) {
         const auto tag = auth_tags_cfg->get(i);
+        auth_tag_t *auth_tag = auth_tags.get() + i;
 
-        auth_tags[i].tag.type = tag->get("tag_type")->asUint();
-        auth_tags[i].user_id = tag->get("user_id")->asUint();
+        auth_tag->tag.type = tag->get("tag_type")->asUint8();
+        auth_tag->user_id  = tag->get("user_id" )->asUint8();
 
-        const auto &id = tag->get("tag_id")->asString();
-        auth_tags[i].tag.id_length = string_to_id(auth_tags[i].tag.id_bytes, id.c_str(), id.length());
+        const String &id = tag->get("tag_id")->asString();
+        auth_tag->tag.id_length = string_to_id(auth_tag->tag.id_bytes, id.c_str(), id.length());
     }
-
 }
 
 void NFC::setup()
 {
-    if (!api.restorePersistentConfig("nfc/config", &config))
-        setup_auth_tags(); // If restoring the config failed, setup_auth_tags was not called.
-
-    seen_tags.replace(TAG_LIST_LENGTH, Config::Object({
-        {"tag_type", Config::Uint8(0)},
-        {"tag_id", Config::Str("", 0, NFC_TAG_ID_STRING_LENGTH)},
-        {"last_seen", Config::Uint32(0)}
-    }));
-
-    old_tags = static_cast<decltype(old_tags)>(calloc_dram(TAG_LIST_LENGTH, sizeof(*old_tags)));
-    new_tags = static_cast<decltype(old_tags)>(calloc_dram(TAG_LIST_LENGTH, sizeof(*new_tags)));
-
-#if MODULE_AUTOMATION_AVAILABLE()
-    automation.set_enabled(AutomationTriggerID::NFC, true);
-    automation.set_enabled(AutomationActionID::NFCInjectTag, true);
-#endif
-
-#if MODULE_IO_SCHEDULER_AVAILABLE()
-    io_scheduler.driveUncancelable(
-        nullptr,
-        [this]() { this->fetch_seen_tags(); },
-        [this]() { this->update_seen_tags(); },
-        0_ms, 300_ms);
-#else
-    task_scheduler.scheduleUncancelable([this]() {
-        this->fetch_seen_tags();
-        this->update_seen_tags();
-    }, 300_ms);
-#endif
+    api.restorePersistentConfig("nfc/config", &config);
+    setup_auth_tags();
 
     initialized = true;
 }
 
 void NFC::register_urls()
 {
-    api.addState("nfc/seen_tags", &seen_tags, {}, {"tag_id", "tag_type"});
-    api.addPersistentConfig("nfc/config", &config, {}, {"tag_id", "tag_type"});
+    api.addState("nfc/seen_tags", &seen_tags_state, {}, {"tag_id"});
+    api.addState("nfc/seen_tags_at", &seen_tags_at_state, {}, {"tag_id"});
+
+    api.addPersistentConfig("nfc/config", &config, {}, {"tag_id"});
+
 #if MODULE_EVSE_COMMON_AVAILABLE()
-    api.addCommand("nfc/inject_tag", &inject_tag, {"tag_id", "tag_type"}, [this](Language /*language*/, String &/*errmsg*/) {
-        last_tag_injection = now_us();
-        tag_injection_action = TRIGGER_CHARGE_ANY;
+    api.addCommand("nfc/inject_tag", &inject_tag, {"tag_id"}, [this](Language /*language*/, String &/*errmsg*/) {
+        tag_injected(TRIGGER_CHARGE_ANY);
     }, true);
 
-    api.addCommand("nfc/inject_tag_start", &inject_tag, {"tag_id", "tag_type"}, [this](Language /*language*/, String &/*errmsg*/) {
-        last_tag_injection = now_us();
-        tag_injection_action = TRIGGER_CHARGE_START;
+    api.addCommand("nfc/inject_tag_start", &inject_tag, {"tag_id"}, [this](Language /*language*/, String &/*errmsg*/) {
+        tag_injected(TRIGGER_CHARGE_START);
     }, true);
 
-    api.addCommand("nfc/inject_tag_stop", &inject_tag, {"tag_id", "tag_type"}, [this](Language /*language*/, String &/*errmsg*/) {
-        last_tag_injection = now_us();
-        tag_injection_action = TRIGGER_CHARGE_STOP;
+    api.addCommand("nfc/inject_tag_stop", &inject_tag, {"tag_id"}, [this](Language /*language*/, String &/*errmsg*/) {
+        tag_injected(TRIGGER_CHARGE_STOP);
     }, true);
 #endif
 }
 
-bool NFC::get_last_tag_seen(tag_info_t *info, char id_with_separator[NFC_TAG_ID_STRING_LENGTH + 1], char id_without_separator[NFC_TAG_ID_STRING_WITHOUT_SEPARATOR_LENGTH + 1]) {
-    const auto &seen_tag = old_tags[0];
-    const auto &injected_tag = old_tags[TAG_LIST_LENGTH - 1];
-    const tag_info_t *tag = nullptr;
+bool NFC::setup_seen_tags()
+{
+    assert(seen_tags == nullptr);
 
-    // Injected tag wins if it was seen
-    // and either there is no "normal" seen tag
-    //     or it was seen before (i.e. a longer time ago than) the injected one.
-    if (injected_tag.last_seen > 0 && (seen_tag.last_seen == 0 || seen_tag.last_seen > injected_tag.last_seen))
-        tag = &injected_tag;
-    else if (seen_tag.last_seen > 0) // "normal" seen tag wins otherwise if there is one
-        tag = &seen_tag;
+    const size_t alloc_size = TAG_LIST_LENGTH * sizeof(tag_info_t);
+    seen_tags = static_cast<decltype(seen_tags)>(perm_aligned_alloc(alignof(tag_info_t), alloc_size, RAM::DRAM));
 
-    // No tag seen
-    if (tag == nullptr) {
+    if (seen_tags == nullptr) {
+        logger.printfln("No memory for tag list");
         return false;
     }
 
-    if (info != nullptr)
-        *info = *tag;
+    memset(seen_tags, 0, alloc_size);
 
-    if (id_with_separator != nullptr)
-        id_to_string(id_with_separator, &tag->tag);
+    // Task for updating relative timestamps in state
+    task_scheduler.scheduleUncancelable([this]() {
+        bool have_now = false;
+        millis_t now_ms;
 
-    if (id_without_separator != nullptr)
-        id_to_string_without_separator(id_without_separator, &tag->tag);
+        for (size_t i = 0; i < TAG_LIST_LENGTH; i++) {
+            tag_info_t *tag_info = seen_tags + i;
+
+            if (tag_info->last_seen == 0) {
+                break;
+            }
+
+            if (!have_now) {
+                now_ms = now_us().to<millis_t>();
+                have_now = true;
+            }
+
+            Config *tag_state = static_cast<Config *>(seen_tags_state.get(i));
+            const millis_t last_seen_ms = now_ms - tag_info->last_seen_at_ms;
+
+            if (static_cast<uint32_t>(last_seen_ms.as<int64_t>() >> 32) == 0) {
+                // last_seen_ms fits into uint32_t
+                tag_info->last_seen = last_seen_ms.as<uint32_t>();
+            } else {
+                // uint32_t overflow after 49 days, evict tag
+                memset(tag_info, 0, sizeof(*tag_info));
+                tag_state->get("tag_type")->updateUint(0);
+                tag_state->get("tag_id")->clearString();
+            }
+
+            tag_state->get("last_seen")->updateUint(tag_info->last_seen);
+        }
+    }, 1_s, 1_s);
 
     return true;
+}
+
+bool NFC::get_last_tag_seen(tag_info_t *info, char id_with_separator[NFC_TAG_ID_STRING_LENGTH + 1], char id_without_separator[NFC_TAG_ID_STRING_WITHOUT_SEPARATOR_LENGTH + 1]) {
+    if (seen_tags == nullptr) {
+        return false;
+    }
+
+    const tag_info_t *tag = seen_tags + 0; // First tag is most recently seen.
+
+    if (tag->last_seen == 0) {
+        return false;
+    }
+
+    if (info != nullptr) {
+        *info = *tag;
+    }
+
+    if (id_with_separator != nullptr) {
+        id_to_string(id_with_separator, &tag->tag);
+    }
+
+    if (id_without_separator != nullptr) {
+        id_to_string_without_separator(id_without_separator, &tag->tag);
+    }
+
+    return true;
+}
+
+void NFC::tag_injected(int action)
+{
+    tag_t tag;
+
+    tag.type = inject_tag.get("tag_type")->asUint8();
+
+    const String &tag_id_str = inject_tag.get("tag_id")->asString();
+    tag.id_length = string_to_id(tag.id_bytes, tag_id_str.c_str(), tag_id_str.length());
+
+    tag_seen(&tag, action);
+}
+
+void NFC::local_tag_seen(const tag_t *tag)
+{
+    if (tag->type == 4 && tag->id_length == 4) {
+        // NFC Forum Type 4 tags must have an ID length of 7.
+        // Smartphones without the WARP app present random type 4 tags with an ID length of 4 and can thus be filtered out.
+        logger.printfln("Ignoring Smartphone without WARP app");
+        return;
+    }
+
+    tag_seen(tag, -1);
+}
+
+void NFC::tag_seen(const tag_t *new_tag, int injection_action)
+{
+    if (seen_tags == nullptr && !setup_seen_tags()) {
+        return;
+    }
+
+    if (new_tag->id_length == 0 || new_tag->id_length > std::size(new_tag->id_bytes)) {
+        return;
+    }
+
+    size_t old_tag_count     = TAG_LIST_LENGTH;
+    size_t found_in_position = TAG_LIST_LENGTH;
+
+    for (size_t i = 0; i < TAG_LIST_LENGTH; i++) {
+        const tag_info_t *old_tag_info = seen_tags + i;
+
+        if (old_tag_info->last_seen == 0) {
+            old_tag_count = i;
+            break;
+        }
+
+        const tag_t *tag = &old_tag_info->tag;
+
+        if (memcmp(tag, new_tag, offsetof(tag_t, id_bytes) + new_tag->id_length) == 0) {
+            found_in_position = i;
+            break;
+        }
+    }
+
+    const millis_t seen_at = now_us().to<millis_t>();
+    const bool seen_new = (found_in_position >= TAG_LIST_LENGTH) || (seen_at - seen_tags[found_in_position].last_seen_at_ms > millis_t{DETECTION_THRESHOLD_MS});
+
+    size_t tags_to_move = 0;
+
+    if (found_in_position != 0) {
+        // Move the tags before this or all old ones, drop the last one if full.
+        tags_to_move = std::min(found_in_position, std::min(old_tag_count, TAG_LIST_LENGTH - 1));
+
+        if (tags_to_move > 0) {
+            memmove(seen_tags + 1, seen_tags + 0, tags_to_move * sizeof(seen_tags[0]));
+        }
+
+        seen_tags[0].tag = *new_tag;
+    }
+
+    tag_info_t *tag_info = seen_tags + 0; // Seen tag is now first in list
+    tag_info->last_seen_at_ms = seen_at;
+    tag_info->last_seen = 1; // Must be != 0
+
+    if (found_in_position == 0) {
+        seen_tags_state.get(0)->get("last_seen")->updateUint(1);
+        seen_tags_at_state.get(0)->get("seen_at")->updateUptime(seen_at);
+    } else {
+        const size_t tags_to_sync = tags_to_move + 1;
+        CoolString id_string;
+
+        for (size_t i = 0; i < tags_to_sync; i++) {
+            const tag_info_t *tag = seen_tags + i;
+
+            if (tag->tag.id_length == 0) {
+                id_string.setLength(0);
+            } else {
+                const size_t char_count = static_cast<size_t>(tag->tag.id_length) * 3 - 1;
+
+                id_string.reserve(char_count);
+                id_to_string(id_string.begin(), &tag->tag);
+                id_string.setLength(static_cast<int>(char_count));
+            }
+
+            Config *tag_state = static_cast<Config *>(seen_tags_state.get(i));
+            tag_state->get("tag_id"   )->updateString(id_string);
+            tag_state->get("tag_type" )->updateUint(tag->tag.type);
+            tag_state->get("last_seen")->updateUint(tag->last_seen);
+
+            tag_state = static_cast<Config *>(seen_tags_at_state.get(i));
+            tag_state->get("tag_id"   )->updateString(id_string);
+            tag_state->get("tag_type" )->updateUint(tag->tag.type);
+            tag_state->get("seen_at")->updateUptime(tag->last_seen_at_ms);
+        }
+    }
+
+    if (!seen_new) {
+        return;
+    }
+
+    logger.printfln("Seen NFC tag type %hhu", tag_info->tag.type);
+
+#if MODULE_AUTOMATION_AVAILABLE()
+    {
+        automation_trigger_data_t data;
+        data.tag = &tag_info->tag;
+#if MODULE_CHARGE_MANAGER_AVAILABLE()
+        data.charger_index = charge_manager.get_charger_state_index(charge_manager.find_charger_state(esp32_common.get_uid_num()));
+#else
+        data.charger_index = -1;
+#endif
+        automation.trigger(AutomationTriggerID::NFC, &data, this);
+    }
+#endif
+
+#if MODULE_CHARGE_AUTHORIZATION_AVAILABLE()
+    {
+        const int16_t user_id = get_user_id(tag_info->tag);
+
+        auth_info.get("tag_type")->updateUint(tag_info->tag.type);
+
+        char buf[NFC_TAG_ID_STRING_LENGTH + 1];
+        id_to_string(buf, &tag_info->tag);
+        auth_info.get("tag_id")->updateString(buf);
+
+        charge_authorization.notify_auth(
+            user_id,
+            seen_at,
+            injection_action >= 0 ? CMAuthType::InjectedNFC : CMAuthType::NFC,
+#if MODULE_EVSE_COMMON_AVAILABLE()
+            injection_action >= 0 ? injection_action : TRIGGER_CHARGE_ANY,
+#else
+            0,
+#endif
+            auth_info.value);
+    }
+#else
+    (void)injection_action;
+#endif
 }
 
 #if MODULE_AUTOMATION_AVAILABLE()
@@ -556,24 +592,29 @@ bool NFC::has_triggered(const Config *conf, void *data)
 {
     const Config *cfg = static_cast<const Config *>(conf->get());
     const automation_trigger_data_t *trigger_data = static_cast<automation_trigger_data_t *>(data);
-    switch (conf->getTag<AutomationTriggerID>()) {
-        case AutomationTriggerID::NFC: {
-            const int8_t rule_charger = cfg->get("charger")->asInt8();
-            if ((rule_charger != -1) && (rule_charger != trigger_data->charger_index)) {
-                return false;
-            }
 
-            char buf[NFC_TAG_ID_STRING_LENGTH + 1];
-            id_to_string(buf, &trigger_data->tag);
-            if ((cfg->get("tag_type")->asUint() == trigger_data->tag.type) && (cfg->get("tag_id")->asString() == buf)) {
-                return true;
-            }
-        }
-        break;
-
-    default:
-        break;
+    if (conf->getTag<AutomationTriggerID>() != AutomationTriggerID::NFC) {
+        return false;
     }
-    return false;
+
+    const int8_t rule_charger = cfg->get("charger")->asInt8();
+    if ((rule_charger != -1) && (rule_charger != trigger_data->charger_index)) {
+        return false;
+    }
+
+    if (cfg->get("tag_type")->asUint8() != trigger_data->tag->type) {
+        return false;
+    }
+
+    const String &rule_tag_id_str = cfg->get("tag_id")->asString();
+
+    if (rule_tag_id_str.length() != static_cast<size_t>(trigger_data->tag->id_length) * 3 - 1) {
+        return false;
+    }
+
+    char tag_id_str[NFC_TAG_ID_STRING_LENGTH + 1];
+    id_to_string(tag_id_str, trigger_data->tag);
+
+    return rule_tag_id_str == tag_id_str;
 }
 #endif

@@ -27,13 +27,11 @@
 class System final : public IModule
 {
 public:
-    System() {}
-
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
 
-    void factory_reset(bool restart_esp = true);
+    void factory_reset(bool restart_esp = true, bool write_back_cache = true);
 
 private:
     bool factory_reset_running = false;

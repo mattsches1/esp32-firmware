@@ -30,7 +30,6 @@
 class MetersISO15118 final : public IModule, public IMeterGenerator
 {
 public:
-    MetersISO15118(){}
     void pre_setup() override;
 
     [[gnu::const]] MeterClassID get_class() const override;
@@ -47,7 +46,6 @@ public:
 private:
     Config config_prototype;
     Config state_prototype;
-    Config errors_prototype;
 
     MeterISO15118 *meter_instance = nullptr;
 };

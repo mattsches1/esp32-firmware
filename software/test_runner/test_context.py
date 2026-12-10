@@ -1,5 +1,7 @@
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
+from functools import partial
 import hashlib
 import traceback
 import typing
@@ -10,26 +12,35 @@ import json
 import os
 import re
 import io
+import ssl
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+import random
 from urllib.error import URLError, HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request, urlopen, HTTPDigestAuthHandler, build_opener, install_opener
+from uuid import uuid4
 
 import esptool.cmds
 from esptool.targets import ESP32ROM
+
+from tinkerforge.ip_connection import IPConnection, Device
 
 from . import parttool
 from .https_server import TestHTTPSServer
 from .testbox.testbox import TestBox
 from .testbox.warp2 import WARP2TestBox
 from .testbox.warp3 import WARP3TestBox
+from .testbox.warp4 import WARP4TestBox
 from .testbox.wem import WEMTestBox
 from .device_type import DeviceType
 
 import tinkerforge_util as tfutil
 tfutil.create_parent_module(__file__, 'software')
+
+from tinkerforge_util.colored import red, green, blue, purple, gray
 
 try:
     from software.src.modules.meters.generated.meter_value_id import MeterValueID
@@ -53,10 +64,47 @@ class TestSuiteInfo:
     tests: list[TestCaseInfo]
     suite_setup:    TestFn | None = None
     suite_teardown: TestFn | None = None
-    test_setup:     TestFn | None = None
-    test_teardown:  TestFn | None = None
+    setup:     TestFn | None = None
+    teardown:  TestFn | None = None
 
 type JSON = typing.Mapping[str, JSON] | typing.Sequence[JSON] | str | int | float | bool | None
+
+
+class _IECStateMismatch(AssertionError):
+    pass
+
+
+def _missing_test_modules(modules: Mapping[str, bool], *names: str) -> list[str]:
+    return [name for name in names if not modules.get(name)]
+
+
+def minutes_since_epoch(ts: float | None = None) -> int:
+    return int(time.time() if ts is None else ts) // 60
+
+
+def midnight_today_minutes(ts: float | None = None) -> int:
+    """Return midnight UTC in minutes since the epoch."""
+    minutes_per_day = 24 * 60
+    return minutes_since_epoch(ts) // minutes_per_day * minutes_per_day
+
+
+def random_nfc_tag_id() -> str:
+    return uuid4().bytes[:7].hex(':').upper()
+
+
+AUTOMATION_HTTP_GET_POST_PUT = 4
+
+
+def make_automation_http_trigger(url_suffix: str, method: int = AUTOMATION_HTTP_GET_POST_PUT, payload: str = '') -> list[JSON]:
+    return [18, {'method': method, 'url_suffix': url_suffix, 'payload': payload}]
+
+
+def make_automation_print_action(message: str) -> list[JSON]:
+    return [1, {'message': message}]
+
+
+def make_automation_task(trigger: list[JSON], action: list[JSON], delay: int = 0) -> dict[str, JSON]:
+    return {'trigger': trigger, 'action': action, 'delay': delay}
 
 
 @dataclass
@@ -70,25 +118,41 @@ class TestContext:
 
     _testbox: TestBox | None = None
 
+    _to_restore_suite: dict[str, JSON] = field(default_factory=dict)
     _to_restore: dict[str, JSON] = field(default_factory=dict)
 
     _debug_fs_enabled: bool | None = None
+
+    _args: typing.Any = None
+
+    _test_start: float = None
+
+    _http_digest_credentials: tuple[str, str] = None
+
+    api_schema_port_list: list[tuple[str, int]] = field(default_factory=lambda: [('http', 80), ('https', 443)])
 
     def init_testbox(self):
         if self._brickd_host is None:
             return False
 
-        if self._brickd_host.startswith('warp3'):
-            self._testbox = WARP3TestBox()
-        elif self._brickd_host.startswith('warp2'):
-            self._testbox = WARP2TestBox()
-        elif self._brickd_host.startswith('wem'):
-            self._testbox = WEMTestBox()
+        testbox_host = self._brickd_host
+        if testbox_host in ('localhost', '127.0.0.1', '::1'):
+            testbox_host = socket.gethostname()
+
+        if testbox_host.startswith('warp4'):
+            testbox = WARP4TestBox()
+        elif testbox_host.startswith('warp3'):
+            testbox = WARP3TestBox()
+        elif testbox_host.startswith('warp2'):
+            testbox = WARP2TestBox()
+        elif testbox_host.startswith('wem'):
+            testbox = WEMTestBox()
         else:
             return False
 
-        self._testbox.tc = self
-        self._testbox.start(self._brickd_host, 4223)
+        testbox.tc = self
+        testbox.start(self._brickd_host, 4223)
+        self._testbox = testbox
         return True
 
     def get_testbox(self) -> TestBox:
@@ -109,13 +173,45 @@ class TestContext:
     def skip(self, reason=""):
         raise TestContext.SkipTestError(reason)
 
+    def require_modules(self, *names: str) -> Mapping[str, bool]:
+        """Skip if any requested module is disabled or absent on the device."""
+        modules = self.api('info/modules')
+        missing = _missing_test_modules(modules, *names)
+        if missing:
+            self.skip(f"Required modules not available: {', '.join(missing)}")
+        return modules
+
     def _to_runner(self, cmd, **kwargs):
-        payload = json.dumps([cmd, dict({"testname": self.testname}, **kwargs)], separators=(',', ':')) + "\n"
+        kwargs = dict({"testname": self.testname}, **kwargs)
+        payload = json.dumps([cmd, kwargs], separators=(',', ':')) + "\n"
         if self._fifo_out is not None:
             self._fifo_out.write(payload)
         else:
-            # TODO do we want to print this or just drop it?
-            print(payload, end="") # payload already contains \n
+            match cmd:
+                case 'notify_test_start':
+                    self._test_start = time.monotonic()
+                    print(f"Started {kwargs["testname"]}", end=" ")
+                    sys.stdout.flush()
+
+                case 'notify_test_success':
+                    print(green("Success"), f"({time.monotonic() - self._test_start:.3f}s)")
+
+                case 'notify_test_failure':
+                    print(red("Failure"), f"({time.monotonic() - self._test_start:.3f}s)")
+                    print("    " + "\n    ".join(x.removeprefix('  ') for x in kwargs["error"].split("\n")))
+
+                case 'notify_test_error':
+                    print(purple("Error"), f"({time.monotonic() - self._test_start:.3f}s)")
+                    print("    " + "\n    ".join(kwargs["tb"].split("\n")))
+
+                case 'notify_test_skipped':
+                    print(blue("Skipped"), kwargs["reason"])
+
+                case 'set_test_timeout':
+                    print(gray("Set test timeout to"), kwargs["timeout"])
+
+                case 'dbg':
+                    print(kwargs["message"], end="")
 
     def set_test_timeout(self, timeout: float):
         self._to_runner("set_test_timeout", timeout=timeout)
@@ -170,63 +266,116 @@ class TestContext:
             esptool.cmds.erase_region(esp, partition_offset, 8192)
         return True
 
-    def http_request(self, method: typing.Literal['GET', 'PUT', 'POST', 'DELETE'], path: str, payload: str | bytes = "", headers: typing.MutableMapping[str, str] = {}, timeout: float = 1, parse: bool = False):
+    def enable_digest_auth(self, user, password):
+        self._http_digest_credentials = (user, password)
+
+    def disable_digest_auth(self):
+        self._http_digest_credentials = None
+
+    def http_request(self,
+                     method: typing.Literal['GET', 'PUT', 'POST', 'DELETE'],
+                     path: str, payload: str | bytes = "",
+                     headers: typing.MutableMapping[str, str] = {},
+                     timeout: float = 120,
+                     parse: bool = False,
+                     schema_port: tuple[str, int] = None,
+                     verify_cert: bool = False,
+                     credentials: tuple[str, str] = None):
         if self._esp_host is None:
             self.skip("ESP Host not passed. Can't send HTTP requests")
 
         if isinstance(payload, str):
             payload = payload.encode('utf-8')
 
-        req = Request(f'http://{self._esp_host}{path}', data=payload, method=method, headers=headers)
+        if not verify_cert:
+            old_default_context = ssl._create_default_https_context
+            ssl._create_default_https_context = ssl._create_unverified_context
+
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                result = resp.read()
-                if parse:
-                    return json.loads(result)
+            if schema_port is not None:
+                schema_list = [schema_port]
+            else:
+                schema_list = self.api_schema_port_list
+
+            exc = None
+            for schema, port in schema_list:
+                uri = f'{schema}://{self._esp_host}:{port}{path}'
+
+                req = Request(uri, data=payload, method=method, headers=headers)
+
+                if credentials is None and self._http_digest_credentials is None:
+                    open_fn = urlopen
                 else:
-                    return result
-        except HTTPError as e:
-            e.msg += ":" + e.read().decode('utf-8')
-            raise
+                    creds = credentials if credentials else self._http_digest_credentials
+
+                    auth_handler = HTTPDigestAuthHandler()
+                    auth_handler.add_password(realm='esp32-lib',
+                                              uri=uri,
+                                              user=creds[0],
+                                              passwd=creds[1])
+                    opener = build_opener(auth_handler)
+                    open_fn = opener.open
+
+                try:
+                    with open_fn(req, timeout=timeout) as resp:
+                        result = resp.read()
+                        if parse:
+                            return json.loads(result)
+                        else:
+                            return result
+                except HTTPError as e:
+                    e.msg += ":" + e.read().decode('utf-8')
+                    exc = e
+                except URLError as e:
+                    if exc is None or not isinstance(e.reason, ConnectionRefusedError):
+                        exc = e
+                except Exception as e:
+                    exc = e
+
+            raise exc
+        finally:
+            if not verify_cert:
+                ssl._create_default_https_context = old_default_context
 
     def factory_reset(self):
+        self.check_device_health()
+
         if self._serial_port:
             self._erase_littlefs_header()
         else:
             self.api('factory_reset', {"do_i_know_what_i_am_doing": True})
 
-    def reboot(self):
-        rebooted = False
-
-        # Fast reboot via esptool, if serial port available
-        if (self._serial_port):
-            with ESP32ROM(self._serial_port) as esp:
-                esp.connect()
-                esptool.cmds.reset_chip(esp)
-                time.sleep(6.5)
-                rebooted = True
-
-        # No serial port, use slow reboot via API
-        if not rebooted:
-            self.api('reboot', '')
-            time.sleep(9)
+    def wait_for_reboot(self, pre_reboot_delay=10):
+        time.sleep(pre_reboot_delay)
 
         # Wait for the host to be responsive
-        for i in range(10, 0, -1):
+
+        BOOTUP_TIMEOUT = 30
+
+        for retry in range(BOOTUP_TIMEOUT):
             try:
                 self.api('info/version', timeout=1)
                 break
-            except URLError as e:
-                errtype = type(e.reason)
-                if errtype is TimeoutError:
-                    # ESP's interface not up yet
-                    pass
-                elif errtype is ConnectionRefusedError:
-                    # ESP's interface up but web server not running yet
-                    if i > 1:
-                        time.sleep(1)
-                else:
-                    raise e
+            except Exception as e:
+                if retry < BOOTUP_TIMEOUT - 1:
+                    time.sleep(1)
+                    continue
+                raise
+
+    def reboot(self, wait_for_host_responsive=True):
+        self.check_device_health()
+
+        # Fast reboot via esptool, if serial port available
+        if self._serial_port:
+            with ESP32ROM(self._serial_port) as esp:
+                esp.connect()
+                esptool.cmds.reset_chip(esp)
+        else:
+            # No serial port, use slow reboot via API
+            self.api('reboot', '')
+
+        if wait_for_host_responsive:
+            self.wait_for_reboot(6.5 if self._serial_port else 9)
 
     def assert_(self, actual):
         if not actual:
@@ -260,7 +409,7 @@ class TestContext:
 
     def assert_ne(self, expected, actual):
         if not (actual != expected):
-            raise AssertionError(f"Expected{actual=} to not be equal to {expected=}\n" + self._get_callee())
+            raise AssertionError(f"Expected {actual=} to not be equal to {expected=}\n" + self._get_callee())
 
         return actual
 
@@ -299,9 +448,15 @@ class TestContext:
 
         return match
 
+    def assert_contains(self, expected, actual):
+        if not (expected in actual):
+            raise AssertionError(f"Expected {actual=} to contain {expected=}\n" + self._get_callee())
+
+        return actual
+
     def assert_in(self, expected, actual):
         if not (actual in expected):
-            raise AssertionError(f"Expected {actual=} to contain {expected=}\n" + self._get_callee())
+            raise AssertionError(f"Expected {actual=} to be in {expected=}\n" + self._get_callee())
 
         return actual
 
@@ -311,10 +466,40 @@ class TestContext:
 
         return actual
 
+    def assert_list_eq(self, expected, actual):
+        if len(expected) != len(actual):
+            missing = set(expected).difference(set(actual))
+            unexpected = set(actual).difference(set(expected))
+            msg = f"Expected list of length {len(actual)} but got list of length {len(expected)}."
+            if missing:
+                msg += f"\n\tMissing {", ".join(missing)}"
+            if unexpected:
+                msg += f"\n\tUnexpected {", ".join(unexpected)}"
+            raise AssertionError(msg)
+
+        errors = []
+
+        for i, tup in enumerate(zip(expected, actual)):
+            e, a = tup
+            if e != a:
+                errors.append(f"At index {i}: Expected {e} but got {a}")
+
+        if len(errors) > 0:
+            raise AssertionError(f"Expected lists to be equal but they are not.\n\t{'\n\t'.join(errors)}")
+
+    def assert_not_raising(self, expected: type, actual: Callable[[], typing.Any]):
+        try:
+            actual()
+        except Exception as e:
+            if isinstance(e, expected):
+                traceback.print_exc(e)
+                raise AssertionError(f"Expected to not raise {expected} but an exception of this type was raised!")
+            raise e
+
     class NoPayload:
         pass
 
-    def api(self, api: str, payload: JSON | NoPayload = NoPayload(), *, timeout: float = 1, auth: tuple[str, str] | None = None) -> typing.Any:
+    def api(self, api: str, payload: JSON | NoPayload = NoPayload(), *, timeout: float = 120, auth: tuple[str, str] | None = None) -> typing.Any:
         if isinstance(payload, TestContext.NoPayload):
             method, body, extra_headers = 'GET', '', {}
         else:
@@ -394,12 +579,15 @@ class TestContext:
     def fail(self, message: str):
         raise AssertionError(f"Test failure: {message}")
 
-    def wait_for(self, assert_fn: typing.Callable[[], typing.Any], *, timeout: float = 5.0, poll_delay: float = 0.1) -> typing.Any:
+    def wait_for(
+        self, assert_fn: typing.Callable[[], typing.Any], *, timeout: float = 5.0, poll_delay: float = 0.1,
+        format_last_failure: Callable[[AssertionError | None], str] = str,
+    ) -> typing.Any:
         start = time.monotonic()
         end = start + timeout
 
         act = '___assert_fn did not succeed yet___'
-        e: AssertionError = None
+        e: AssertionError | None = None
         while time.monotonic() <= end:
             try:
                 act = assert_fn()
@@ -408,20 +596,69 @@ class TestContext:
                 e = ae
                 time.sleep(poll_delay)
         else:
-            raise AssertionError(f"Timed out while waiting for assert to not fail. Last failure:\n    {"\n    ".join(str(e).splitlines())}")
+            failure = "\n    ".join(format_last_failure(e).splitlines())
+            raise AssertionError(f"Timed out while waiting for assert to not fail. Last failure:\n    {failure}")
 
         return act
+
+    def wait_for_iec_state(
+        self, state: int, *, timeout: float = 10, error_message: str | Callable[[], str] | None = None,
+    ) -> None:
+        """Wait for an IEC 61851 state, appending an optional message on timeout.
+
+        A callable message is evaluated only when the wait times out.
+        """
+        self.require_modules('evse_common')
+        self._wait_for_iec_state(state, timeout, error_message=error_message)
+
+    def _wait_for_iec_state(
+        self, state: int, timeout: float, *, error_message: str | Callable[[], str] | None = None,
+    ) -> None:
+        self.wait_for(
+            partial(self._assert_iec_state, state, detailed_failure=error_message is not None),
+            timeout=timeout,
+            poll_delay=0.25,
+            format_last_failure=str if error_message is None else partial(self._format_iec_state_failure, error_message),
+        )
+
+    def _assert_iec_state(self, state: int, *, detailed_failure: bool) -> None:
+        actual = self.api('evse/state/iec61851_state', timeout=3)
+        if detailed_failure and actual is not None and actual != state:
+            raise _IECStateMismatch(f"Expected IEC 61851 state {state}, got {actual}.")
+        self.assert_eq(state, actual)
+
+    @staticmethod
+    def _format_iec_state_failure(error_message: str | Callable[[], str], error: AssertionError | None) -> str:
+        message = error_message() if callable(error_message) else error_message
+        separator = ' ' if isinstance(error, _IECStateMismatch) else '\n'
+        return f"{error}{separator}{message}"
+
+    def unplug_test_vehicle(self, testbox: TestBox, *, disconnect_timeout: float = 10) -> None:
+        self.require_modules('evse_common', 'charge_tracker')
+        testbox.set_cp('A')
+        self._wait_for_iec_state(0, disconnect_timeout)
+        self.wait_for(
+            lambda: self.assert_eq(-1, self.api('charge_tracker/current_charge/user_id', timeout=3)),
+            timeout=10,
+        )
+
+    def wait_for_clock_synced(self, timeout: float = 30) -> dict:
+        """Waits until the device clock is synced (e.g. via NTP after a reboot) and returns rtc/time."""
+        def check() -> dict:
+            t = self.api('rtc/time')
+            self.assert_ne(0, t['year'])
+            return t
+
+        return self.wait_for(check, timeout=timeout, poll_delay=0.5)
 
     def assert_fail(self, assert_fn: typing.Callable[[], typing.Any]):
         """Assert that the passed function raises an AssertionError"""
         error = None
-        self.dbg("Assert fail {")
+
         try:
             assert_fn()
         except AssertionError as e:
             error = e
-            self.dbg(" Failed")
-        self.dbg("}")
 
         if error is None:
             raise AssertionError(f"Assertion failed: expected inner asserts to fail but all succeeded. ({self._get_callee()})")
@@ -431,24 +668,15 @@ class TestContext:
         left_error = None
         right_error = None
 
-        self.dbg("Assert XOR {")
-        self.dbg("left:")
-
         try:
             assert_fn_left()
         except AssertionError as e:
             left_error = e
-            self.dbg(" Failed")
-
-        self.dbg("right:")
 
         try:
             assert_fn_right()
         except AssertionError as e:
             right_error = e
-            self.dbg(" Failed")
-
-        self.dbg("}")
 
         if left_error is None and right_error is None:
             raise AssertionError(f"Assertion failed: expected one failed assertion but both succeeded\n" + self._get_callee())
@@ -500,27 +728,56 @@ class TestContext:
 
         return cert_pem, key_pem
 
-    def create_test_https_server(self, cert_id: int, cert_name: str) -> TestHTTPSServer:
+    def create_test_user(self, *, username: str, display_name: str, current_ma: int = 6000) -> int:
+        """Create a test user and return its ID. The caller handles removal."""
+        if not self.api('info/modules').get('users'):
+            self.skip('The users module is not available')
+
+        user_id = self.api('users/config/next_user_id')
+        if user_id == 0:
+            self.skip('No free user ID to create a test user')
+
+        self.api('users/add', {
+            'id': user_id,
+            'roles': 0,
+            'current': current_ma,
+            'display_name': display_name,
+            'username': username,
+            'digest_hash': '',
+        })
+        return user_id
+
+    def create_test_https_server(
+        self, cert_id: int, cert_name: str, *, cleanup: ExitStack | None = None,
+    ) -> TestHTTPSServer:
         """Create an HTTPS test server with auto-generated self-signed cert.
 
         - Generates a self-signed cert for the local IP
         - Starts the HTTPS server
         - Uploads the CA cert to the device
 
-        Call server.stop() and tc.api('certs/remove', {'id': cert_id})
-        in suite_teardown to clean up.
+        Pass a cleanup stack to stop the server and remove the certificate
+        automatically. Otherwise the caller is responsible for both.
         """
+        self.require_modules('certs')
         local_ip = self.get_local_ip()
         ca_pem, key_pem = self.generate_self_signed_cert(local_ip)
 
         server = TestHTTPSServer(ca_pem, key_pem, local_ip)
         server.start()
 
-        self.api('certs/add', {
-            'id': cert_id,
-            'name': cert_name,
-            'cert': ca_pem,
-        })
+        with ExitStack() as startup:
+            startup.callback(server.stop)
+            self.api('certs/add', {
+                'id': cert_id,
+                'name': cert_name,
+                'cert': ca_pem,
+            })
+            startup.pop_all()
+
+        if cleanup is not None:
+            cleanup.callback(self.api, 'certs/remove', {'id': cert_id})
+            cleanup.callback(server.stop)
 
         return server
 
@@ -536,11 +793,27 @@ class TestContext:
         return DeviceType(self.api('info/name/type'))
 
     def restore_before_suite_teardown(self, api: str):
+        self._to_restore_suite[api] = self.api(api)
+
+    def _restore_suite(self):
+        for api, payload in self._to_restore_suite.items():
+            self.api(api, payload)
+
+    def restore_before_teardown(self, api: str):
         self._to_restore[api] = self.api(api)
 
     def _restore(self):
         for api, payload in self._to_restore.items():
             self.api(api, payload)
+
+    def override_config(
+        self, cleanup: ExitStack, path: str, changes: Mapping[str, JSON], *, timeout: float = 120,
+    ) -> None:
+        """Apply changes and restore the original config when the cleanup stack exits."""
+        original = self.api(path, timeout=timeout)
+        update_path = f'{path}_update'
+        cleanup.callback(self.api, update_path, original, timeout=timeout)
+        self.api(update_path, {**original, **changes}, timeout=timeout)
 
     def find_free_port(self, start: int) -> int:
         """Return *start* if it is available, otherwise increment until a free port is found."""
@@ -552,6 +825,22 @@ class TestContext:
             except OSError:
                 continue
         raise RuntimeError(f"No free TCP port found in range {start}..{start + 99}")
+
+    def find_free_meter_slot(self) -> int:
+        """Return the first unused meter slot, or -1 if all slots are occupied."""
+        self.require_modules('meters')
+        meter_class_none = 0
+        slot = 0
+        while True:
+            try:
+                config = self.api(f'meters/{slot}/config')
+            except HTTPError as error:
+                if error.code == 404:
+                    return -1
+                raise
+            if config[0] == meter_class_none:
+                return slot
+            slot += 1
 
     def debug_fs_enabled(self):
         if self._debug_fs_enabled is None:
@@ -582,6 +871,102 @@ class TestContext:
             self.skip("Firmware was built without DEBUG_FS_ENABLE")
 
         return self.http_request('GET', f"/debug/fs{path}")
+
+    def remove_file(self, path: str, missing_ok: bool = False):
+        if not self.debug_fs_enabled():
+            self.skip("Firmware was built without DEBUG_FS_ENABLE")
+
+        try:
+            self.http_request('DELETE', f"/debug/fs{path}")
+        except HTTPError as e:
+            if missing_ok and e.code == 404:
+                return
+            raise
+
+    def list_dir(self, path: str, recursive: bool = False):
+        if not path.endswith('/'):
+            path = path + '/'
+
+        if not self.debug_fs_enabled():
+            self.skip("Firmware was built without DEBUG_FS_ENABLE")
+
+        html = self.http_request('GET', f"/debug/fs{path}").decode('utf-8')
+
+        if listed_path := re.search('<h1>([^<]+)</h1>', html).group(1) != (path.removesuffix('/') if path != '/' else path):
+            raise Exception(f"Attempted to list directory {path}, but received listing of directory {listed_path}!")
+
+        entries = [path + e for e in re.findall('<a href="([^"]+)"', html)]
+
+        if not recursive:
+            return entries
+
+        files = []
+
+        for f in entries:
+            if not f.endswith("/"):
+                files.append(f)
+            else:
+                files += self.list_dir(f, True)
+
+        return files
+
+    @dataclass
+    class Bricklet[T]:
+        tc: 'TestContext'
+        device_class: type[Device]
+        enumeration_timeout: float = 1
+
+        active_counter: typing.ClassVar[int] = 0
+
+        def __enter__(self) -> T:
+            self.ipcon = IPConnection()
+
+            dev = None
+
+            def cb_enumerate(uid, connected_uid, position, hardware_version, firmware_version, device_identifier, enumeration_type):
+                nonlocal dev
+
+                if enumeration_type == IPConnection.ENUMERATION_TYPE_DISCONNECTED:
+                    return
+
+                if device_identifier == self.device_class.DEVICE_IDENTIFIER:
+                    dev = self.device_class(uid, self.ipcon)
+
+            self.ipcon.register_callback(IPConnection.CALLBACK_ENUMERATE, cb_enumerate)
+
+            if TestContext.Bricklet.active_counter == 0:
+                self.tc.http_request('GET', '/hidden_proxy/enable')
+
+            TestContext.Bricklet.active_counter += 1
+
+            self.ipcon.connect(self.tc._esp_host, 4223)
+            self.ipcon.enumerate()
+
+            start = time.monotonic()
+            while dev is None and time.monotonic() - start < self.enumeration_timeout:
+                time.sleep(0.01)
+
+            if dev is None:
+                self.tc.skip(f"No {self.device_class.DEVICE_DISPLAY_NAME} enumerated.")
+
+            return dev
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            self.ipcon.disconnect()
+
+            TestContext.Bricklet.active_counter -= 1
+            if TestContext.Bricklet.active_counter == 0:
+                self.tc.http_request('GET', '/hidden_proxy/disable')
+
+            return False
+
+    def check_device_health(self):
+        self.assert_false(self.api('coredump/state/coredump_available'))
+
+        if self.debug_fs_enabled():
+            self.assert_(self.api('debug/state_slow/heap_integrity_ok'))
+            self.assert_(self.api('debug/state_slow/slot_accounting_ok'))
+
 
     # @dataclass
     # class Cap:
@@ -636,27 +1021,63 @@ class TestContext:
     #         raise
 
 
-def _run_test(tc: TestContext, name: str, fn: TestFn | None) -> bool:
-    tc._wait_for_start()
+def _run_test(tc: TestContext, name: str, fn: TestFn | None, force_skip: bool) -> typing.Literal['skipped', 'skip_called', 'failed', 'errored', 'finished']:
+    if tc._args.list_tests:
+        if fn is not None:
+            tc._wait_for_start()
+            tc._notify_test_start(name)
+            tc._notify_test_skipped(reason="Listing tests")
+        return True
 
+
+    tc._wait_for_start()
     tc._notify_test_start(name)
 
     try:
-        if name.endswith("/suite_teardown"):
+        if name.endswith("/teardown"):
             tc._restore()
+        if name.endswith("/suite_teardown"):
+            tc._restore_suite()
+
+        if force_skip:
+            tc._notify_test_skipped(reason=f"Preceding setup or teardown not finished")
+            return 'skipped'
 
         if fn is not None:
+            tc.check_device_health()
             fn(tc)
+            tc.check_device_health()
         tc._notify_test_success()
-        return True
+        return 'finished'
     except TestContext.SkipTestError as e:
         tc._notify_test_skipped(reason=str(e.args[0]))
+        return 'skip_called'
     except AssertionError as e:
         tc._notify_test_failure(error=str(e), tb=traceback.format_exc())
+        return 'failed'
     except Exception as e:
         tc._notify_test_error(error=str(e), tb=traceback.format_exc())
+        return 'errored'
 
-    return False
+    raise Exception("unreachable")
+
+
+# Splits abc{1,2,3,}ghi{,4}
+# into ['abc1ghi', 'abc2ghi', 'abc3ghi', 'abcghi', 'abc1ghi4', 'abc2ghi4', 'abc3ghi4', 'abcghi4']
+def brace_expand(test_filter):
+    prefix = [""]
+    for l in re.split(r"(\{[^\}]+\})", test_filter):
+        if not l.startswith('{'):
+            prefix = [x + l for x in prefix]
+        else:
+            l = l.removeprefix('{').removesuffix('}')
+            old_prefix = prefix
+            prefix = []
+            for entry in l.split(","):
+                prefix += [x + entry for x in old_prefix]
+
+    return prefix
+
 
 def run_testsuite(l: dict[str, typing.Any]):
     suite = TestSuiteInfo(Path(l['__file__']).parts[-3], Path(l['__file__']).stem, [])
@@ -668,40 +1089,71 @@ def run_testsuite(l: dict[str, typing.Any]):
     parser.add_argument("--host")
     parser.add_argument("--tty")
     parser.add_argument("--brickd")
+    parser.add_argument("--list-tests", action='store_true')
+    parser.add_argument("--no-shuffle", action='store_true')
     args = parser.parse_args()
+
+    test_filter = brace_expand(args.test_filter)
 
     # l is locals() of the calling test suite script, containing test, setup and teardown functions.
     for k, v in l.items():
         if not callable(v):
             continue
 
-        if k.startswith("test_") and fnmatch.fnmatch(k, args.test_filter):
+        if k.startswith("test_") and any(fnmatch.fnmatch(k, f) for f in test_filter):
             suite.tests.append(TestCaseInfo(f"{suite.module}/{suite.suite}/{k}", v))
 
         if k == "suite_setup": suite.suite_setup = v
         if k == "suite_teardown": suite.suite_teardown = v
-        if k == "setup": suite.test_setup = v
-        if k == "teardown": suite.test_teardown = v
+        if k == "setup": suite.setup = v
+        if k == "teardown": suite.teardown = v
 
     tc = TestContext(
             open(args.fifo_in_path, 'r', buffering=1) if args.fifo_in_path else None,
             open(args.fifo_out_path, 'w', buffering=1) if args.fifo_in_path else None,
             args.tty,
             args.host,
-            args.brickd
+            args.brickd,
+            _args=args
         )
 
-    if not _run_test(tc, f"{suite.module}/{suite.suite}/suite_setup", suite.suite_setup):
-        _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown)
+    if len(suite.tests) == 0:
         return
 
+    if not args.no_shuffle:
+        random.shuffle(suite.tests)
+
+    run = [
+        'suite_setup',
+        'setup',
+        'test',
+        'teardown',
+        'suite_teardown'
+    ]
+
+    match _run_test(tc, f"{suite.module}/{suite.suite}/suite_setup", suite.suite_setup, 'suite_setup' not in run):
+        case 'skipped':
+            run = []
+        case 'skip_called' | 'failed' | 'errored':
+            run = ['suite_teardown']
+
+
     for t in suite.tests:
-        if not _run_test(tc, f"{suite.module}/{suite.suite}/setup", suite.test_setup):
-            _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.test_teardown)
-            break
+        run_test = run[:]
 
-        _run_test(tc, t.name, t.fn)
-        if not _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.test_teardown):
-            break
 
-    _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown)
+        match _run_test(tc, f"{suite.module}/{suite.suite}/setup", suite.setup, 'setup' not in run_test):
+            case 'skipped':
+                run_test = []
+            case 'skip_called' | 'failed' | 'errored':
+                run_test = ['teardown']
+                run = ['suite_teardown']
+
+
+        _run_test(tc, t.name, t.fn, 'test' not in run_test)
+
+        if _run_test(tc, f"{suite.module}/{suite.suite}/teardown", suite.teardown, 'teardown' not in run_test) in ('failed', 'errored'):
+            run = ['suite_teardown']
+
+
+    _run_test(tc, f"{suite.module}/{suite.suite}/suite_teardown", suite.suite_teardown, 'suite_teardown' not in run)

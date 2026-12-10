@@ -23,6 +23,7 @@
 
 #include "module.h"
 #include "config.h"
+
 #include "options.h"
 
 #define MAX_CERT_ID (OPTIONS_CERTS_MAX_CERTS() - 1)
@@ -33,7 +34,6 @@
 class Certs final : public IModule
 {
 public:
-    Certs() = default;
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -48,3 +48,5 @@ private:
     ConfigRoot add;
     ConfigRoot remove;
 };
+
+#include "options_end.h"

@@ -19,8 +19,6 @@
 
 #include "modbus_tcp_tools.h"
 
-#include <Arduino.h>
-
 #include "tools.h"
 
 #include "gcc_warnings.h"
@@ -72,6 +70,22 @@ ModbusDataType modbus_get_data_type(ModbusFunctionCode function_code)
     case ModbusFunctionCode::IfDifferentMaskWriteRegister:
     case ModbusFunctionCode::IfDifferentReadMaskWriteSingleRegister:
     case ModbusFunctionCode::IfDifferentReadMaskWriteMultipleRegisters:
+        return ModbusDataType::Register;
+
+    case ModbusFunctionCode::CopySingleCoil:
+    case ModbusFunctionCode::CopySingleDiscreteInput:
+        return ModbusDataType::Coil;
+
+    case ModbusFunctionCode::CopySingleHoldingRegister:
+    case ModbusFunctionCode::CopySingleInputRegister:
+        return ModbusDataType::Register;
+
+    case ModbusFunctionCode::CopyMultipleCoils:
+    case ModbusFunctionCode::CopyMultipleDiscreteInputs:
+        return ModbusDataType::Coil;
+
+    case ModbusFunctionCode::CopyMultipleHoldingRegisters:
+    case ModbusFunctionCode::CopyMultipleInputRegisters:
         return ModbusDataType::Register;
 
     default:

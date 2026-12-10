@@ -16,7 +16,9 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Victron Energy GX Grid',
-        'virtual_meter': ('Victron Energy GX', 'Grid'),
+        'table_id': 'Victron Energy GX',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'InputRegister',
         'values': [
@@ -42,7 +44,9 @@ specs = [
     },
     {
         'name': 'Victron Energy GX Battery',
-        'virtual_meter': ('Victron Energy GX', 'Battery'),
+        'table_id': 'Victron Energy GX',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'InputRegister',
         'values': [
@@ -76,7 +80,9 @@ specs = [
     },
     {
         'name': 'Victron Energy GX Load',
-        'virtual_meter': ('Victron Energy GX', 'Load'),
+        'table_id': 'Victron Energy GX',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'InputRegister',
         'values': [
@@ -99,12 +105,12 @@ specs = [
                 'value_type': 'U16',
             },
             {
-                'name': 'AC Consumption L1+L2+L3 [W]',
+                'name': 'AC Consumption L1 plus L2 plus L3 [W]',
                 'value_id': 'PowerActiveLSumImport',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
-                'name': 'AC Consumption L1+L2+L3 Signed [W]',
+                'name': 'AC Consumption L1 plus L2 plus L3 Signed [W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
@@ -112,7 +118,9 @@ specs = [
     },
     {
         'name': 'Victron Energy GX PV',
-        'virtual_meter': ('Victron Energy GX', 'PV'),
+        'table_id': 'Victron Energy GX',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'InputRegister',
         'values': [

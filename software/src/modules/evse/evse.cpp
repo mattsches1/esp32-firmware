@@ -281,13 +281,9 @@ size_t EVSE::get_debug_line_length() const
 
 void EVSE::get_debug_line(StringBuilder *sb)
 {
-    if (!io_scheduler.await([this, sb]() { this->get_debug_line_impl(sb); })) {
-        sb->puts("io await failed");
-    }
-}
-
-void EVSE::get_debug_line_impl(StringBuilder *sb)
-{
+    // Only the Bricklet getters run on the IO task.
+    // The results stay on this (main) task's stack and are formatted here.
+    // The printf doesn't always fit on the IO task's small stack.
     uint8_t iec61851_state;
     uint8_t charger_state;
     uint8_t contactor_state;
@@ -313,7 +309,11 @@ void EVSE::get_debug_line_impl(StringBuilder *sb)
     uint16_t max_current[20];
     uint8_t active_and_clear_on_disconnect[20];
 
-    int rc = tf_evse_get_all_data_1(&device,
+    int rc = TF_E_OK;
+    const char *failed_getter = nullptr;
+
+    const bool executed = io_scheduler.await([&]() {
+        rc = tf_evse_get_all_data_1(&device,
                                     &iec61851_state,
                                     &charger_state,
                                     &contactor_state,
@@ -341,19 +341,28 @@ void EVSE::get_debug_line_impl(StringBuilder *sb)
                                     nullptr,
                                     nullptr);
 
-    if (rc != TF_E_OK) {
-        logger.printfln("get_all_data_1 %d", rc);
-        is_in_bootloader(rc);
-        sb->puts("get_all_data_1 failed");
+        if (rc != TF_E_OK) {
+            failed_getter = "get_all_data_1";
+            return;
+        }
+
+        rc = tf_evse_get_all_charging_slots(&device, max_current, active_and_clear_on_disconnect);
+
+        if (rc != TF_E_OK) {
+            failed_getter = "get_all_charging_slots";
+            return;
+        }
+    });
+
+    if (!executed) {
+        sb->puts("io await failed");
         return;
     }
 
-    rc = tf_evse_get_all_charging_slots(&device, max_current, active_and_clear_on_disconnect);
-
     if (rc != TF_E_OK) {
-        logger.printfln("get_all_charging_slots %d", rc);
+        logger.printfln("%s %d", failed_getter, rc);
         is_in_bootloader(rc);
-        sb->puts("get_all_charging_slots failed");
+        sb->printf("%s failed", failed_getter);
         return;
     }
 
@@ -624,9 +633,6 @@ void EVSE::publish_all_data()
         evse_common.slots.get(i)->get("clear_on_disconnect")->updateBool(SLOT_CLEAR_ON_DISCONNECT(active_and_clear_on_disconnect[i]));
     }
 
-    evse_common.auto_start_charging.get("auto_start_charging")->updateBool(
-        !evse_common.slots.get(CHARGING_SLOT_AUTOSTART_BUTTON)->get("clear_on_disconnect")->asBool());
-
     // get_button_state
     evse_common.button_state.get("button_press_time")->updateUint(button_press_time);
     evse_common.button_state.get("button_release_time")->updateUint(button_release_time);
@@ -685,4 +691,20 @@ void EVSE::publish_all_data()
     static size_t watchdog_handle = watchdog.add("evse_all_data", "EVSE not reachable");
     watchdog.reset(watchdog_handle);
 #endif
+
+    if (!evse_common.evse_configs_in_esp_flash) {
+        API::writeConfig("evse/boost_mode", &evse_common.boost_mode);
+        API::writeConfig("evse/auto_start_charging", &evse_common.auto_start_charging);
+        API::writeConfig("evse/global_current", &evse_common.global_current);
+        API::writeConfig("evse/management_enabled", &evse_common.management_enabled);
+        API::writeConfig("evse/user_enabled", &evse_common.user_enabled);
+        API::writeConfig("evse/external_enabled", &evse_common.external_enabled);
+        API::writeConfig("evse/external_defaults", &evse_common.external_defaults);
+        API::writeConfig("evse/modbus_tcp_enabled", &evse_common.modbus_enabled);
+        API::writeConfig("evse/ocpp_enabled", &evse_common.ocpp_enabled);
+        API::writeConfig("evse/eebus_enabled", &evse_common.eebus_enabled);
+        API::writeConfig("evse/p14a_enwg_enabled", &evse_common.p14a_enwg_enabled);
+
+        evse_common.evse_configs_in_esp_flash = true;
+    }
 }

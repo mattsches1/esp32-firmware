@@ -92,13 +92,13 @@ MeterClassID MetersSonnenbatterie::get_class() const
 IMeter *MetersSonnenbatterie::new_meter(uint32_t slot, Config *state, Config * /*errors*/)
 {
     if (runtime_data == nullptr) {
-        void *data_ptr = heap_caps_malloc(sizeof(sonnen_runtime_data), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        void *data_ptr = malloc_to(sizeof(sonnen_runtime_data), DRAM);
         if (data_ptr == nullptr) {
             logger.printfln("Failed to allocate runtime data");
             return nullptr;
         }
 
-        void *api_buf = heap_caps_malloc_prefer(API_RESPONSE_BUFFER_SIZE, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        void *api_buf = malloc_prefer(API_RESPONSE_BUFFER_SIZE, PSRAM, DRAM);
         if (api_buf == nullptr) {
             free(data_ptr);
             logger.printfln("Failed to allocate API buffer");
@@ -441,6 +441,8 @@ retry_fetch_headers:
                     }
 
                     last_status_code = status_code;
+                } else {
+                    logger.tracefln(runtime_data->trace_buffer_index, "Request returned status code %i again", status_code);
                 }
 
                 needs_flush = true;
@@ -503,9 +505,6 @@ retry_fetch_headers:
         } while (0);
 
         if (needs_flush) {
-            int flush_len = -1;
-            int flush_ret = esp_http_client_flush_response(http_client, &flush_len);
-
             int read_len = 0;
             int reads = 0;
             for (;;) {
@@ -517,7 +516,7 @@ retry_fetch_headers:
                 reads++;
             }
 
-            logger.tracefln(runtime_data->trace_buffer_index, "Flushed %i, returned %i. Discarded %i with %i call(s).", flush_len, flush_ret, read_len, reads);
+            logger.tracefln(runtime_data->trace_buffer_index, "Discarded %i with %i call(s).", read_len, reads);
         }
 
         if (needs_long_delay) {

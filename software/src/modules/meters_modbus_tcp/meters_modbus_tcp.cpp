@@ -23,12 +23,12 @@
 
 #include "event_log_prefix.h"
 #include "generated/module_dependencies.h"
-#include "options.h"
 #include "meter_modbus_tcp.h"
 #include "generated/meter_modbus_tcp_specs.h"
 #include "modules/meters/generated/meter_value_id.h"
 #include "modules/modbus_tcp_client/generated/modbus_register_address_mode.enum.h"
 
+#include "options.h"
 #include "gcc_warnings.h"
 
 void MetersModbusTCP::pre_setup()
@@ -40,7 +40,7 @@ void MetersModbusTCP::pre_setup()
     table_custom_registers_prototype = Config::Object({
         {"rtype", Config::Enum(ModbusRegisterType::HoldingRegister)},
         {"addr", Config::Uint16(0)},
-        {"vtype", Config::Enum(ModbusValueType::U16)},
+        {"vtype", Config::Enum(ModbusValueType::U16, ModbusValueType::U16, ModbusValueType::_max)},
         {"off", Config::Float(0.0f)},
         {"scale", Config::Float(1.0f)},
         {"id", Config::Uint16(static_cast<uint16_t>(MeterValueID::NotSupported))},

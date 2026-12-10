@@ -39,7 +39,7 @@ let x = {
             "enable_watchdog_muted": "nur bei API-Benutzung aktivieren (für den normalen Lastmanagement-Betrieb nicht notwendig!)",
             "enable_watchdog_desc": "Setzt den verfügbaren Strom auf die Voreinstellung, wenn er nicht spätestens alle 30 Sekunden aktualisiert wurde",
             "enable_central_management": "Zentrale Verwaltung",
-            "enable_central_management_desc": "Zeichnet Ladevorgänge aller kontrollierten Wallboxen im Ladetracker dieses Geräts (des Lastmanagers) auf. Ladevorgänge müssen durch einen Benutzer freigegeben werden (z.B. per NFC-Tag), Benutzer und NFC-Tags müssen auf diesem Gerät konfiguriert sein.",
+            "enable_central_management_desc": "Zeichnet Ladevorgänge aller kontrollierten Wallboxen im Ladetracker dieses Geräts (des Lastmanagers) auf. Ladevorgänge müssen durch einen Benutzer freigegeben werden (z.B. per NFC-Tag oder Autocharge), Benutzer, NFC-Tags und Fahrzeuge müssen auf diesem Gerät konfiguriert sein.",
 
             "verbose": "Stromverteilungsprotokoll aktiviert",
             "verbose_desc": "Erzeugt Einträge im Ereignis-Log, wenn Strom umverteilt wird",
@@ -206,6 +206,8 @@ let x = {
             "ampere_allocated": "zugeteilt",
             "ampere_supported": "unterstützt",
 
+            "soc": "Ladestand",
+
             "last_update_prefix": "Gestört seit ",
             "last_update_suffix": "",
             "save_failed": "Speichern der Lastmanager-Einstellungen fehlgeschlagen.",
@@ -273,7 +275,6 @@ let x = {
             "cd_supported_by_charger": "Wallboxlimit",
             "cd_left_over": "Reststrom",
             "cd_user_limit": "Nutzerlimit",
-            "currently_charging_user": "Ladender Benutzer",
             "authorize_charger": "Freigeben",
             "authorize_charger_for_user": "Ladevorgang für Benutzer freigeben",
             "authorize_charger_no_users": "Keine Benutzer konfiguriert",

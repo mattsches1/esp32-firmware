@@ -21,12 +21,12 @@
 
 #include "module.h"
 #include "config.h"
+
 #include "options.h"
 
 class DeviceName final : public IModule
 {
 public:
-    DeviceName(){}
     void pre_setup() override;
     void setup() override;
     void register_urls() override;
@@ -40,3 +40,5 @@ public:
     ConfigRoot name;
     ConfigRoot display_name;
 };
+
+#include "options_end.h"

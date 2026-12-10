@@ -57,18 +57,24 @@ struct EVCCVendorOUI {
 
 static constexpr EVCCVendorOUI evcc_vendor_ouis[] = {
     {{0x44, 0x1D, 0xB1}, EVCCVendor::AptivService}, // OBC seen in CUPRA e-HYBRID
+    {{0x64, 0x69, 0x11}, EVCCVendor::AptivService}, // OBC seen in Audi
     {{0x70, 0xB3, 0xD6}, EVCCVendor::Audi},
     {{0x18, 0x4C, 0xAE}, EVCCVendor::Aumovio},      // OBC seen in Renault Megane E-Tech
     {{0x00, 0x01, 0xA9}, EVCCVendor::BMW},
     {{0x10, 0xBD, 0x43}, EVCCVendor::Bosch},        // OBC seen in VW ID.7
+    {{0x2C, 0xCA, 0x75}, EVCCVendor::Bosch},        // OBC seen in BMW iX3
     {{0x38, 0x1F, 0x26}, EVCCVendor::Bosch},        // OBC seen in Citroën e-C3
     {{0x48, 0x31, 0x33}, EVCCVendor::Bosch},
     {{0x00, 0x18, 0x23}, EVCCVendor::DeltaElectronics}, // OBC seen in BMW iX2
+    {{0xC4, 0x08, 0x98}, EVCCVendor::DropbeatsTechnology}, // OBC seen in BYD Seal U DM-i and BYD Atto 3 Evo
     {{0xEC, 0xFA, 0x03}, EVCCVendor::FCA},
     {{0x00, 0x26, 0xB4}, EVCCVendor::Ford},
     {{0x00, 0x76, 0xB6}, EVCCVendor::Ford},
     {{0x9C, 0x36, 0xF8}, EVCCVendor::Hyundai},
+    {{0xF0, 0x7F, 0x0C}, EVCCVendor::Kostal},       // OBC seen in BMW i3s
+    {{0xC0, 0xDC, 0xAB}, EVCCVendor::LGInnotek},    // OBC seen in Dacia Spring
     {{0xAC, 0x96, 0x5B}, EVCCVendor::LucidMotors},
+    {{0xA4, 0x53, 0xEE}, EVCCVendor::MAHLE},
     {{0x3C, 0xCE, 0x15}, EVCCVendor::MercedesBenz},
     {{0x8C, 0x14, 0x7D}, EVCCVendor::Nio},
     {{0xF0, 0xF6, 0x9C}, EVCCVendor::Nio},
@@ -80,8 +86,12 @@ static constexpr EVCCVendorOUI evcc_vendor_ouis[] = {
     {{0x98, 0xED, 0x5C}, EVCCVendor::Tesla},
     {{0xD4, 0x4F, 0x14}, EVCCVendor::Tesla},
     {{0xDC, 0x44, 0x27}, EVCCVendor::Tesla},
+    {{0xC0, 0xD9, 0x41}, EVCCVendor::VMAX},
+    {{0xFC, 0xA4, 0x7A}, EVCCVendor::VMAX},
     {{0x00, 0x7D, 0xFA}, EVCCVendor::VolkswagenGroup},
     {{0x00, 0x50, 0xC2}, EVCCVendor::Volvo},
+    {{0x90, 0x12, 0xA1}, EVCCVendor::WeCorporation}, // OBC seen in Hyundai Ioniq 5
+    {{0xE0, 0x0E, 0xE1}, EVCCVendor::WeCorporation}, // OBC seen in Hyundai Kona
 };
 
 void Common::set_evcc_vendor(EVCCVendor vendor)
@@ -527,9 +537,10 @@ void Common::handle_supported_app_protocol_req()
         iso15118.begin_iec_transition(ISO15118::ModemOff::Delayed);
     } else {
         // Priority: ISO2 > DIN > ISO20. ISO20 is currently testing-only.
+        const bool prefer_din = iso15118.use_prefer_din() && iso15118.is_read_soc_only() && (din70121_schema_id != UINT8_MAX);
         uint8_t schema_id = 0;
         uint8_t index     = 0;
-        if (iso2_schema_id != UINT8_MAX) {
+        if (iso2_schema_id != UINT8_MAX && !prefer_din) {
             schema_id  = iso2_schema_id;
             index      = iso2_index;
             exi_in_use = ExiType::Iso2;
@@ -538,7 +549,7 @@ void Common::handle_supported_app_protocol_req()
             schema_id  = din70121_schema_id;
             index      = din70121_index;
             exi_in_use = ExiType::Din;
-            iso15118.trace("Using DIN 70121");
+            iso15118.trace("Using DIN 70121%s", prefer_din && iso2_schema_id != UINT8_MAX ? " (preferred over ISO 15118-2)" : "");
         } else {
             schema_id  = iso20_schema_id;
             index      = iso20_index;

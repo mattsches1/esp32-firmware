@@ -222,6 +222,9 @@ void Coredump::register_urls()
             if (ret == ESP_ERR_INVALID_SIZE) {
                 return request.send_plain(404, "No core dump stored");
             }
+            if (ret == ESP_ERR_NOT_FOUND) {
+                return request.send_plain(404, "No core dump partition");
+            }
             StringWriter sw(buffer, BUFFER_SIZE);
             sw.printf("No core dump image available: %s (0x%lX)", esp_err_to_name(ret), static_cast<uint32_t>(ret));
             return request.send_plain(503, sw);
@@ -274,4 +277,27 @@ void Coredump::register_urls()
 
         return request.endChunkedResponse();
     });
+}
+
+void Coredump::erase_coredump()
+{
+    esp_err_t err = esp_core_dump_image_erase();
+
+    if (err == ESP_OK) {
+        err = esp_core_dump_image_check();
+
+        if (err == ESP_OK) {
+            logger.printfln("Core dump still readable after erase :-?");
+            return;
+        }
+    } else {
+        logger.printfln("Core dump erase failed: %s (0x%x)", esp_err_to_name(err), static_cast<unsigned>(err));
+    }
+
+    // An erase part of a button-triggered factory reset runs during pre-init, when the state doesn't exist yet.
+    if (!this->state.is_null()) {
+        this->state.get("coredump_available")->updateBool(false);
+    }
+
+    logger.printfln("Core dump erased");
 }

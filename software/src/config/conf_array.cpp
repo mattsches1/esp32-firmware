@@ -120,13 +120,16 @@ Config::ConfArray::~ConfArray()
         return;
 
     auto *slot = this->getSlot();
-    // Mark slot as not in use
-    slot->minElements = 1;
-    slot->maxElements = 0;
 
+    // Destroy nested configs.
     slot->val.clear();
     slot->prototype = nullptr;
 
+    // Mark slot as not in use.
+    slot->minElements = 1;
+    slot->maxElements = 0;
+
+    // Notify immediately after slot was marked as not in use; nested Configs destroyed earlier.
     notify_free_slot<Config::ConfArray>(idx);
 }
 

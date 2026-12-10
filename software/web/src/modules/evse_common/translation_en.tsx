@@ -1,9 +1,7 @@
 /** @jsxImportSource preact */
 import { h } from "preact";
 import * as options from "../../options";
-import { __ } from "../../ts/translation";
 import { toLocaleFixed } from "../../ts/util";
-import { ConfigChargeMode } from "modules/cm_networking/generated/config_charge_mode.enum";
 let x = {
     "evse": {
         "status": {
@@ -96,8 +94,8 @@ let x = {
             "gpios": "GPIOs",
             "gpio_low": "Low",
             "gpio_high": "High",
-            "debug": "Charge log",
-            "debug_description": "Create charge log",
+            "debug": "EVSE protocol",
+            "debug_description": "Create protocol",
             "debug_description_muted": "to diagnose charging problems",
             "gpio_out_high": "High impedance",
             "gpio_out_low": "Connected to ground",
@@ -121,7 +119,7 @@ let x = {
             "auto_start_description_help": <><p>If manual charge release is enabled, a charging process will never begin automatically. Every charging process must be initiated via the web interface, the API, or (depending on the button configuration) the physical button. Manual charge release also prevents any other active charge current limits from taking effect. This means it does not need to be enabled if charging is controlled via NFC tag user release or through OCPP.</p></>,
             "auto_start_enable": "Requires that charges are always manually released via the web interface, the API or (depending on the button configuration) the button.",
 
-            "boost_mode_desc": "Boost Mode",
+            "boost_mode_desc": "Boost mode",
             "boost_mode_desc_help": <><p>Some vehicles' charging electronics may interpret the prescribed current __("from_the_device") as too low. Boost mode compensates for this by communicating a slightly higher charging current.</p></>,
             "boost_mode": "Allows the vehicle's charge controller a slightly higher charge current (+ 0.24 A) to compensate measurement errors of the vehicle. Use only if your vehicle charges with less than the allowed charge current!",
 
@@ -214,24 +212,24 @@ let x = {
             "button_configuration_stop_charging": "Stop charging",
             "button_configuration_start_and_stop_charging": "Start or stop charging",
             "button_configuration_charge_mode": "Request charge mode",
-            "charge_mode_explainer": /*FFN*/ (has_rgb_led: boolean, supported_charge_modes: readonly ConfigChargeMode[]) => {
+            "charge_mode_explainer": /*FFN*/ (has_rgb_led: boolean, mode_names: readonly string[]) => {
                 let colors = {2: ["red", "cyan"], 4: ["red", "green", "yellow", "cyan"]};
                 let c: string[] = [];
                 let header = "At the first push of the button, the current charge mode is shown. Further pushes in the next 10 seconds change the charge mode for the next or current charge.";
 
-                if (supported_charge_modes.length == 2 || supported_charge_modes.length == 4)
-                        c = colors[supported_charge_modes.length];
+                if (mode_names.length == 2 || mode_names.length == 4)
+                        c = colors[mode_names.length];
                     else
                         return <>{header}</>;
 
                     return <>
                         {header}
                         <ul>
-                            {supported_charge_modes.map((m, i) => <li>{has_rgb_led ? c[i] : `${i + 1}x blinken`}: {__("cm_networking.status.mode_by_index")(m)}</li>)}
+                            {mode_names.map((name, i) => <li>{has_rgb_led ? c[i] : `${i + 1}x blinken`}: {name}</li>)}
                         </ul>
                     </>}/*NF*/,
 
-            "ev_wakeup_desc": "EV Wakeup",
+            "ev_wakeup_desc": "Vehicle wakeup",
             "ev_wakeup_desc_help": <><p>Some vehicles' charging electronics enter a power-saving mode if a charging process is not initiated within a certain time. The vehicle wakeup function attempts to automatically wake up such electronics if the vehicle does not respond within 30 seconds when power is available. This is implemented by temporarily disconnecting the Control Pilot (CP) signal.</p></>,
             "ev_wakeup": "Attempts to wake up the charge controller of the connected vehicle by fake-un and -re-plugging the charge cable.",
 
@@ -317,8 +315,7 @@ let x = {
             }/*NF*/,
             "charge_mode_switch": "Request charge mode",
             "charge_mode": "Charge mode",
-            "charge_mode_switch_action_text": /*FFN*/(mode: number) => {
-                let mode_str = __("cm_networking.status.mode_by_index")(mode);
+            "charge_mode_switch_action_text": /*FFN*/(mode_str: string) => {
                 return <>request charge mode <b>{mode_str}</b>.</>
             }/*NF*/
         },
@@ -327,7 +324,7 @@ let x = {
             "start_charging_failed": "Failed to start charging",
             "stop_charging_failed": "Failed to stop charging",
             "debug_name": "EVSE",
-            "debug_filename": "EVSE-charge-protocol",
+            "debug_filename": "EVSE-protocol",
 
             "acc_blocked": "Blocked",
             "by": "by",

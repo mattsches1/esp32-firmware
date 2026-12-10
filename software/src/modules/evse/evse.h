@@ -133,6 +133,7 @@ protected:
     void update_all_data() override;
     void fetch_all_data() override;
     void publish_all_data() override;
+    void write_persistent_config_to_evse() override {};
     //End IEvseBackend implementation
 
     // PhaseSwitcherBackend implementation
@@ -147,8 +148,6 @@ protected:
     ConfigRoot user_calibration;
 
 private:
-    void get_debug_line_impl(StringBuilder *sb);
-
     EVSEAllData all_data;
 };
 

@@ -53,7 +53,6 @@ function get_nfc_inject_tag_edit_children(
     on_action: (action: AutomationAction) => void,
 ) {
     const known_tags = API.get("nfc/config").authorized_tags;
-    const now = API.get("info/keep_alive").uptime;
 
     const seen_tags = get_all_seen_tags()
         .filter(
@@ -86,16 +85,14 @@ function get_nfc_inject_tag_edit_children(
                         {translate_unchecked(`nfc.automation.type_${t.tag_type}`)}
                     </span>
                     <span class="text-end">
-                        {__("nfc.automation.last_seen") +
-                            util.format_timespan_ms((t.last_seen != 0) ? (now - t.last_seen) : 0) +
-                            __("nfc.automation.last_seen_suffix")}
+                        {t.seen_at_str}
                     </span>
                 </div>
             </ListGroupItem>
         ));
 
     const users = API.get("users/config").users;
-    const known_items = API.get("nfc/config").authorized_tags.map((t) => (
+    const known_items = known_tags.map((t) => (
         <ListGroupItem
             action
             type="button"
@@ -141,9 +138,9 @@ function get_nfc_inject_tag_edit_children(
                 onValue={(v) => {
                     on_action(util.get_updated_union(action, { tag_id: v }));
                 }}
-                minLength={8}
+                minLength={2}
                 maxLength={29}
-                pattern="^([0-9a-fA-F]{2}:?){3,9}[0-9a-fA-F]{2}$"
+                pattern="^([0-9a-fA-F]{2}:?){0,9}[0-9a-fA-F]{2}$"
                 invalidFeedback={__("nfc.automation.tag_id_invalid_feedback")}
             />
         </FormRow>,

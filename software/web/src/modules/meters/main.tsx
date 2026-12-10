@@ -992,6 +992,7 @@ export class Meters extends ConfigComponent<null, MetersProps, MetersState> {
                                     extraFieldName: __("meters.content.detailed_values"),
                                     extraValue: extraValue,
                                     fieldWithBox: [true, true, true, true, true, false],
+                                    fieldHideEmptyValue: [false, false, true, true, true, true],
                                     editTitle: __("meters.content.edit_meter_title"),
                                     onEditShow: async () => {
                                         let config_plugin = config_plugins[config[0]];
@@ -1393,7 +1394,7 @@ export class MetersStatus extends Component<{}, MetersStatusState> {
             if (power_idx >= 0 && values && values.length > power_idx) {
                 children.push(
                     <FormRow label={__("meters.status.power_history")}>
-                        <div class="card">
+                        <div class="card uplot-card">
                             <div style="position: relative;"> {/* this plain div is necessary to make the size calculation stable in safari. without this div the height continues to grow */}
                                 <UplotLoader ref={this.uplot_loader_ref}
                                             show

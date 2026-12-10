@@ -9,14 +9,6 @@ table_prototypes = [
     ('Goodwe Inverter', ['device_address', 'virtual_meter']),
 ]
 
-table_lookup_extras = [
-    ('Goodwe Inverter', '''
-        goodwe_inverter.grid_detect_state = goodwe_inverter.virtual_meter == GoodweInverterVirtualMeter::Grid ? GoodweGridDetectState::Reading : GoodweGridDetectState::Idle;
-        goodwe_inverter.battery_1_mode = -1;
-        goodwe_inverter.battery_2_mode = -1;'''
-    ),
-]
-
 default_device_addresses = [
     ('Goodwe Inverter', 247),
 ]
@@ -24,16 +16,129 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Goodwe Inverter',
-        'virtual_meter': ('Goodwe Inverter', 'Inverter'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Inverter',
         'fixed_location': 'Inverter',
         'register_type': 'HoldingRegister',
         'values': [
             {
-                'name': 'Total Power of Inverter [W]',
+                'name': 'R Phase Inverter Voltage [0.1 V]',
+                'value_id': 'VoltageL1N',
+                'start_address': 35121,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'R Phase Inverter Current [0.1 A]',
+                'value_id': 'CurrentL1ImExSum',
+                'start_address': 35122,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'R Phase Inverter Frequency [0.01 Hz]',
+                'value_id': 'FrequencyL1',
+                'start_address': 35123,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'R Phase Inverter Power [W]',
+                'value_id': 'PowerActiveL1ImExDiff',
+                'start_address': 35124,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'S Phase Inverter Voltage [0.1 V]',
+                'value_id': 'VoltageL2N',
+                'start_address': 35126,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'S Phase Inverter Current [0.1 A]',
+                'value_id': 'CurrentL2ImExSum',
+                'start_address': 35127,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'S Phase Inverter Frequency [0.01 Hz]',
+                'value_id': 'FrequencyL2',
+                'start_address': 35128,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'S Phase Inverter Power [W]',
+                'value_id': 'PowerActiveL2ImExDiff',
+                'start_address': 35129,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'T Phase Inverter Voltage [0.1 V]',
+                'value_id': 'VoltageL3N',
+                'start_address': 35131,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'T Phase Inverter Current [0.1 A]',
+                'value_id': 'CurrentL3ImExSum',
+                'start_address': 35132,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'T Phase Inverter Frequency [0.01 Hz]',
+                'value_id': 'FrequencyL3',
+                'start_address': 35133,
+                'value_type': 'U16',
+                'scale_factor': 0.01,
+            },
+            {
+                'name': 'T Phase Inverter Power [W]',
+                'value_id': 'PowerActiveL3ImExDiff',
+                'start_address': 35134,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'Grid Mode',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35136,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Total Inverter Power [W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 35137,
                 'value_type': 'S32BE',
                 'scale_factor': -1.0,
+            },
+            {
+                'name': 'AC Active Power [W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35139,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'AC Reactive Power [var]',
+                'value_id': 'PowerReactiveLSumIndCapSum',
+                'start_address': 35141,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'AC Apparent Power [VA]',
+                'value_id': 'PowerApparentLSumImExSum',
+                'start_address': 35143,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
             },
             {
                 'name': 'Inverter Internal Temperature [0.1 °C]',
@@ -43,7 +148,14 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
-                'name': 'Radiator Temperature [0.1 °C]',
+                'name': 'Inverter Unit Temperature [0.1 °C]',
+                'value_id': 'Temperature',
+                'start_address': 35175,
+                'value_type': 'S16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Inverter Heat Sink Temperature [0.1 °C]',
                 'value_id': 'TemperatureHeatSink',
                 'start_address': 35176,
                 'value_type': 'S16',
@@ -57,6 +169,19 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Total Hour [h]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35197,
+                'value_type': 'U32BE',
+            },
+            {
+                'name': 'Daily Feed Energy to Grid [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35199,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Total Draw Energy from Grid [0.1 kWh]',
                 'value_id': 'EnergyActiveLSumImport',
                 'start_address': 35200,
@@ -67,7 +192,9 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Grid Detect',
-        'virtual_meter': ('Goodwe Inverter', 'Grid'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Grid',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
@@ -81,115 +208,51 @@ specs = [
         ],
     },
     {
-        'name': 'Goodwe Inverter Grid {variant}',
         'variants': ['32bit Energy', '64bit Energy'],
+        'name': 'Goodwe Inverter Grid {variant}',
+        'table_id': 'Goodwe Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Grid',
         'register_type': 'HoldingRegister',
         'values': [
             {
-                'name': 'R Phase Grid Voltage [0.1 V]',
-                'value_id': 'VoltageL1N',
-                'start_address': 35121,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
+                'name': 'Meter Power Factor R [0.001]',
+                'value_id': 'PowerFactorL1',
+                'start_address': 36010,
+                'value_type': 'S16',
+                'drop_sign': True,  # FIXME: value is signed, but sign doesn't match phase power value sign, meaning of sign is unclear
+                'scale_factor': 0.001,
             },
             {
-                'name': 'R Phase Grid Current [0.1 A]',
-                'value_id': 'CurrentL1ImExSum',
-                'start_address': 35122,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
+                'name': 'Meter Power Factor S [0.001]',
+                'value_id': 'PowerFactorL2',
+                'start_address': 36011,
+                'value_type': 'S16',
+                'drop_sign': True,  # FIXME: value is signed, but sign doesn't match phase power value sign, meaning of sign is unclear
+                'scale_factor': 0.001,
             },
             {
-                'name': 'R Phase Grid Frequency [0.01 Hz]',
-                'value_id': 'FrequencyL1',
-                'start_address': 35123,
-                'value_type': 'U16',
-                'scale_factor': 0.01,
+                'name': 'Meter Power Factor T [0.001]',
+                'value_id': 'PowerFactorL3',
+                'start_address': 36012,
+                'value_type': 'S16',
+                'drop_sign': True,  # FIXME: value is signed, but sign doesn't match phase power value sign, meaning of sign is unclear
+                'scale_factor': 0.001,
             },
             {
-                'name': 'R Phase Grid Power [W]',  # FIXME: this value matches voltage times current, but seems to be too big compared to the total
-                'value_id': 'PowerActiveL1ImExDiff',
-                'start_address': 35124,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
+                'name': 'Meter Power Factor [0.001]',
+                'value_id': 'PowerFactorLSum',
+                'start_address': 36013,
+                'value_type': 'S16',
+                'drop_sign': True,  # FIXME: value is signed, but sign doesn't match phase power value sign, meaning of sign is unclear
+                'scale_factor': 0.001,
             },
             {
-                'name': 'S Phase Grid Voltage [0.1 V]',
-                'value_id': 'VoltageL2N',
-                'start_address': 35126,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
-            },
-            {
-                'name': 'S Phase Grid Current [0.1 A]',
-                'value_id': 'CurrentL2ImExSum',
-                'start_address': 35127,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
-            },
-            {
-                'name': 'S Phase Grid Frequency [0.01 Hz]',
-                'value_id': 'FrequencyL2',
-                'start_address': 35128,
+                'name': 'Meter Frequency [0.01 Hz]',
+                'value_id': 'FrequencyLAvg',
+                'start_address': 36014,
                 'value_type': 'U16',
                 'scale_factor': 0.01,
-            },
-            {
-                'name': 'S Phase Grid Power [W]',  # FIXME: this value matches voltage times current, but seems to be too big compared to the total
-                'value_id': 'PowerActiveL2ImExDiff',
-                'start_address': 35129,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'T Phase Grid Voltage [0.1 V]',
-                'value_id': 'VoltageL3N',
-                'start_address': 35131,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
-            },
-            {
-                'name': 'T Phase Grid Current [0.1 A]',
-                'value_id': 'CurrentL3ImExSum',
-                'start_address': 35132,
-                'value_type': 'U16',
-                'scale_factor': 0.1,
-            },
-            {
-                'name': 'T Phase Grid Frequency [0.01 Hz]',
-                'value_id': 'FrequencyL3',
-                'start_address': 35133,
-                'value_type': 'U16',
-                'scale_factor': 0.01,
-            },
-            {
-                'name': 'T Phase Grid Power [W]',  # FIXME: this value matches voltage times current, but seems to be too big compared to the total
-                'value_id': 'PowerActiveL3ImExDiff',
-                'start_address': 35134,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'AC Active Power [W]',
-                'value_id': 'PowerActiveLSumImExDiff',
-                'start_address': 35139,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'AC Reactive Power [var]',
-                'value_id': 'PowerReactiveLSumIndCapDiff',
-                'start_address': 35141,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'AC Apparent Power [VA]',
-                'value_id': 'PowerApparentLSumImExDiff',
-                'start_address': 35143,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
             },
             {
                 'name': 'Energy Total Sell [0.001 kWh]',
@@ -206,6 +269,132 @@ specs = [
                 'value_type': 'F32BE',
                 'scale_factor': 0.001,
                 'variants': ['32bit Energy'],
+            },
+            {
+                'name': 'Meter Active Power R [W]',
+                'value_id': 'PowerActiveL1ImExDiff',
+                'start_address': 36019,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'Meter Active Power S [W]',
+                'value_id': 'PowerActiveL2ImExDiff',
+                'start_address': 36021,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'Meter Active Power T [W]',
+                'value_id': 'PowerActiveL3ImExDiff',
+                'start_address': 36023,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'Meter Total Active Power [W]',
+                'value_id': 'PowerActiveLSumImExDiff',
+                'start_address': 36025,
+                'value_type': 'S32BE',
+                'scale_factor': -1.0,
+            },
+            {
+                'name': 'Meter Reactive Power R [W]',
+                'value_id': 'PowerReactiveL1IndCapSum',
+                'start_address': 36027,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Reactive Power S [var]',
+                'value_id': 'PowerReactiveL2IndCapSum',
+                'start_address': 36029,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Reactive Power T [var]',
+                'value_id': 'PowerReactiveL3IndCapSum',
+                'start_address': 36031,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Total Reactive Power [var]',
+                'value_id': 'PowerReactiveLSumIndCapSum',
+                'start_address': 36033,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Apparent Power R [VA]',
+                'value_id': 'PowerApparentL1ImExSum',
+                'start_address': 36035,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Apparent Power S [VA]',
+                'value_id': 'PowerApparentL2ImExSum',
+                'start_address': 36037,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Apparent Power T [VA]',
+                'value_id': 'PowerApparentL3ImExSum',
+                'start_address': 36039,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Total Apparent Power [VA]',
+                'value_id': 'PowerApparentLSumImExSum',
+                'start_address': 36041,
+                'value_type': 'S32BE',
+                'scale_factor': 1.0,  # FIXME: signed?
+            },
+            {
+                'name': 'Meter Voltage R [0.1 V]',
+                'value_id': 'VoltageL1N',
+                'start_address': 36052,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Meter Voltage S [0.1 V]',
+                'value_id': 'VoltageL2N',
+                'start_address': 36053,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Meter Voltage T [0.1 V]',
+                'value_id': 'VoltageL3N',
+                'start_address': 36054,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Meter Current R [0.1 A]',
+                'value_id': 'CurrentL1ImExSum',
+                'start_address': 36055,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Meter Current S [0.1 A]',
+                'value_id': 'CurrentL2ImExSum',
+                'start_address': 36056,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
+                'name': 'Meter Current T [0.1 A]',
+                'value_id': 'CurrentL3ImExSum',
+                'start_address': 36057,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
             },
             {
                 'name': 'Active Energy Total Sell R [0.01 kWh]',
@@ -275,7 +464,9 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Battery Modes',
-        'virtual_meter': ('Goodwe Inverter', 'Battery'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Battery',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -286,7 +477,7 @@ specs = [
                 'value_type': 'U16',
             },
             {
-                # Reading "BMS 2 Pack Temperature" (39001) and "Battery 2 Capacity" (39005) when "Battery 2 Mode" is 0,
+                # Reading "BMS 2 Pack Temperature" (39001) and "Battery 2 Capacity" (39005) when "Battery 2 Mode" is 0 or 65535,
                 # might result in constant timeouts, blocking the whole reading process
                 'name': 'Battery 2 Mode',
                 'value_id': 'VALUE_ID_META',
@@ -297,6 +488,8 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Battery 1',
+        'table_id': 'Goodwe Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -332,6 +525,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Charge Energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35208,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Discharge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 # FIXME: this is the combined energy of all batteries. this is okay if there is
@@ -347,6 +547,24 @@ specs = [
                 'start_address': 37003,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
+            },
+            {
+                'name': 'Max BMS 1 Charge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37004,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Max BMS 1 Discharge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37005,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'BMS 1 Error Code Low',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37006,
+                'value_type': 'U16',
             },
             {
                 'name': 'Battery 1 Capacity [%]',
@@ -358,6 +576,8 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Battery 2',
+        'table_id': 'Goodwe Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -393,6 +613,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Charge Energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35208,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Discharge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 # FIXME: this is the combined energy of all batteries. this is okay if there is
@@ -410,6 +637,24 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Max BMS 2 Charge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39002,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Max BMS 2 Discharge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39003,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'BMS 2 Error Code Low',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39004,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Battery 2 Capacity [%]',
                 'value_id': 'StateOfCharge',
                 'start_address': 39005,
@@ -418,7 +663,9 @@ specs = [
         ],
     },
     {
-        'name': 'Goodwe Inverter Battery 1 And 2',
+        'name': 'Goodwe Inverter Battery 1 Plus 2',
+        'table_id': 'Goodwe Inverter',
+        'selection': 'secondary',
         'fixed_location': 'Battery',
         'register_type': 'HoldingRegister',
         'values': [
@@ -472,6 +719,13 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Daily Charge Energy [0.1 kWh]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35208,
+                'value_type': 'U16',
+                'scale_factor': 0.1,
+            },
+            {
                 'name': 'Discharge Energy [0.1 kWh]',
                 'value_id': 'EnergyDCDischarge',
                 'start_address': 35209,
@@ -484,6 +738,24 @@ specs = [
                 'start_address': 37003,
                 'value_type': 'U16',
                 'scale_factor': 0.1,
+            },
+            {
+                'name': 'Max BMS Charge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37004,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Max BMS Discharge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37005,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'BMS 1 Error Code Low',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 37006,
+                'value_type': 'U16',
             },
             {
                 'name': 'Battery 1 Capacity [%]',
@@ -499,18 +771,36 @@ specs = [
                 'scale_factor': 0.1,
             },
             {
+                'name': 'Max BMS 2 Charge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39002,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'Max BMS 2 Discharge Current [A]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39003,
+                'value_type': 'U16',
+            },
+            {
+                'name': 'BMS 2 Error Code Low',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 39004,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'Battery 2 Capacity [%]',
                 'value_id': 'VALUE_ID_META',
                 'start_address': 39005,
                 'value_type': 'U16',
             },
             {
-                'name': 'Battery Voltage Avg [0.1 V]',
+                'name': 'Battery Voltage Avg [V]',
                 'value_id': 'VoltageDC',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
-                'name': 'Battery Current Sum [0.1 A]',
+                'name': 'Battery Current Sum [A]',
                 'value_id': 'CurrentDCChaDisDiff',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
@@ -533,7 +823,9 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Load',
-        'virtual_meter': ('Goodwe Inverter', 'Load'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -556,6 +848,12 @@ specs = [
                 'value_type': 'S32BE',
             },
             {
+                'name': 'Total Load Power of Backup [W]',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35169,
+                'value_type': 'S32BE',
+            },
+            {
                 'name': 'Total Load Power [W]',  # FIXME: this seems to be less than the sum of the RST phase load powers
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_address': 35171,
@@ -572,7 +870,9 @@ specs = [
     },
     {
         'name': 'Goodwe Inverter Backup Load',
-        'virtual_meter': ('Goodwe Inverter', 'Backup Load'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Backup Load',
         'fixed_location': 'Load',
         'register_type': 'HoldingRegister',
         'values': [
@@ -596,6 +896,12 @@ specs = [
                 'start_address': 35147,
                 'value_type': 'U16',
                 'scale_factor': 0.01,
+            },
+            {
+                'name': 'Load Mode R',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35148,
+                'value_type': 'U16',
             },
             {
                 'name': 'R Phase Load Power of Backup [W]',
@@ -625,6 +931,12 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Load Mode S',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35154,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'S Phase Load Power of Backup [W]',
                 'value_id': 'PowerActiveL2ImExDiff',
                 'start_address': 35155,
@@ -652,6 +964,12 @@ specs = [
                 'scale_factor': 0.01,
             },
             {
+                'name': 'Load Mode T',
+                'value_id': 'VALUE_ID_GAP_FILLER',
+                'start_address': 35160,
+                'value_type': 'U16',
+            },
+            {
                 'name': 'T Phase Load Power of Backup [W]',
                 'value_id': 'PowerActiveL3ImExDiff',
                 'start_address': 35161,
@@ -668,7 +986,9 @@ specs = [
     {
         # FIXME: need to implement the same 32/64 bit energy register split as done for the grid meter
         'name': 'Goodwe Inverter Meter',
-        'virtual_meter': ('Goodwe Inverter', 'Meter'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'Meter',
         'fixed_location': 'Unknown',
         'register_type': 'HoldingRegister',
         'values': [
@@ -756,107 +1076,13 @@ specs = [
                 'value_type': 'F32BE',
                 'scale_factor': 0.1,
             },
-            {
-                'name': 'R Phase Active Power S32 [W]',
-                #'value_id': 'PowerActiveL1ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36019,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'S Phase Active Power S32 [W]',
-                #'value_id': 'PowerActiveL2ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36021,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'T Phase Active Power S32 [W]',
-                #'value_id': 'PowerActiveL3ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36023,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'Total Active Power S32 [W]',
-                #'value_id': 'PowerActiveLSumImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36025,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'R Phase Reactive Power S32 [W]',
-                #'value_id': 'PowerReactiveL1IndCapDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36027,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'S Phase Reactive Power S32 [var]',
-                #'value_id': 'PowerReactiveL2IndCapDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36029,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'T Phase Reactive Power S32 [var]',
-                #'value_id': 'PowerReactiveL3IndCapDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36031,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'Total Reactive Power S32 [var]',
-                #'value_id': 'PowerReactiveLSumIndCapDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36033,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'R Phase Apparent Power S32 [VA]',
-                #'value_id': 'PowerApparentL1ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36035,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'S Phase Apparent Power S32 [VA]',
-                #'value_id': 'PowerApparentL2ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36037,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'T Phase Apparent Power S32 [VA]',
-                #'value_id': 'PowerApparentL3ImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36039,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
-            {
-                'name': 'Total Apparent Power S32 [VA]',
-                #'value_id': 'PowerApparentLSumImExDiff',
-                'value_id': 'VALUE_ID_DEBUG',
-                'start_address': 36041,
-                'value_type': 'S32BE',
-                'scale_factor': -1.0,
-            },
         ],
     },
     {
         'name': 'Goodwe Inverter PV',
-        'virtual_meter': ('Goodwe Inverter', 'PV'),
+        'table_id': 'Goodwe Inverter',
+        'selection': 'primary',
+        'virtual_meter': 'PV',
         'fixed_location': 'PV',
         'register_type': 'HoldingRegister',
         'values': [
@@ -947,12 +1173,12 @@ specs = [
                 'value_type': 'U32BE',
             },
             {
-                'name': 'Average PV Voltage [0.1 V]',
+                'name': 'Average PV Voltage [V]',
                 'value_id': 'VoltagePVAvg',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },
             {
-                'name': 'Total PV Current [0.1 A]',
+                'name': 'Total PV Current [A]',
                 'value_id': 'CurrentPVSumExport',
                 'start_address': 'START_ADDRESS_VIRTUAL',
             },

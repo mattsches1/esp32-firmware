@@ -1,4 +1,4 @@
-.pio
+.pio*/
 .vscode
 pio_timed.log
 generated_files*
@@ -15,9 +15,11 @@ src/index_html.embedded.h
 src/index_html.embedded.cpp
 src/modules/*/generated/
 src/modules.cpp
+src/modules/iso15118/qca_firmware/*.nvm
 src/build.h
 src/build.cpp
 src/options.h
+src/options_end.h
 src/main_available.h
 src/main_available_end.h
 src/main_dependencies.h
@@ -37,6 +39,7 @@ web/src/ts/translation.json
 web/src/modules/*/generated/
 web/src_tfpp/
 coredump_py_gdb_cmds
+test_runner/coredumps/
 api_info.json
 signature/config.ini
 signature/keys/

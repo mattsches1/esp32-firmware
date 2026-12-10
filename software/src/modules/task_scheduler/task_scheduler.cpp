@@ -27,6 +27,7 @@
 
 #include "event_log_prefix.h"
 #include "generated/module_dependencies.h"
+
 #include "options.h"
 
 // Shared between all TaskScheduler instances so that task IDs stay globally unique.
@@ -437,6 +438,7 @@ bool TaskScheduler::await(std::function<void(void)> &&fn, millis_t millis_to_wai
         ptr->awaited_by = this_thread;
         tasks.emplace(ptr);
 
+        // Clear notify flags before taking in case the last take timed out.
         xTaskNotifyStateClear(this_thread);
     }
 
@@ -555,8 +557,8 @@ bool TaskScheduler::updateDelay(uint64_t task_id, micros_t new_delay) {
     if (task == nullptr)
         return false;
 
-    task->delay = new_delay;
     task->next_deadline = task->next_deadline - task->delay + new_delay;
+    task->delay = new_delay;
 
     this->tasks.restoreHeap();
 

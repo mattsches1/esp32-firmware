@@ -230,30 +230,33 @@ def generate_backend_module_dependencies_header(info_path, header_path_prefix, b
         available_h_content  = f'// WARNING: This file is generated from "{info_path}" by pio_hooks.py\n\n'
         available_h_content += '#ifdef MODULE_DEPENDENCIES_H_INCLUDED\n'
         available_h_content += '#error "Any module available header (transitively?) included after module_dependencies.h include! Swap order!"\n'
-        available_h_content += '#endif\n'
+        available_h_content += '#endif\n\n'
         available_h_content += '#ifdef MODULE_AVAILABLE_H\n'
         available_h_content += '#error "Overlapping module available header includes! include module_available_end.h at the end of headers including module_available.h!"\n'
-        available_h_content += '#endif\n'
+        available_h_content += '#endif\n\n'
         available_h_content += '#define MODULE_AVAILABLE_H\n'
 
-        available_end_h_content = f'// WARNING: This file is generated from "{info_path}" by pio_hooks.py\n\n'
+        if defines:
+            available_h_content += '\n' + defines
+
+        available_end_h_content  = f'// WARNING: This file is generated from "{info_path}" by pio_hooks.py\n\n'
         available_end_h_content += '#undef MODULE_AVAILABLE_H\n'
+
+        if undefs:
+            available_end_h_content += '\n' + undefs
 
         dependencies_h_content  = f'// WARNING: This file is generated from "{info_path}" by pio_hooks.py\n\n'
         dependencies_h_content += '#if __INCLUDE_LEVEL__ > 1\n'
         dependencies_h_content += f'#error "Don\'t include {os.path.split(header_path_prefix)[-1]}dependencies.h in headers, only in sources! Use {os.path.split(header_path_prefix)[-1]}available.h in headers if you want to check whether a module is compiled in"\n'
-        dependencies_h_content += '#endif\n\n'
+        dependencies_h_content += '#endif\n'
 
-        if defines:
-            available_h_content += '\n' + defines
-        if undefs:
-            available_end_h_content += '\n' + undefs
         if includes:
             dependencies_h_content += '\n' + includes
+
         if decls:
             dependencies_h_content += '\n' + decls
 
-        dependencies_h_content += f'\n\n#include "{os.path.split(header_path_prefix)[-1]}available.h"\n'
+        dependencies_h_content += f'\n#include "{os.path.split(header_path_prefix)[-1]}available.h"\n\n'
         dependencies_h_content += '#define MODULE_DEPENDENCIES_H_INCLUDED\n'
 
         if wants_module_list:
@@ -1132,6 +1135,7 @@ def main():
     dirty_suffix = ""
     git_url = subprocess.run(["git", "config", "--get", "remote.origin.url"], check=True, capture_output=True).stdout.decode("utf-8").strip()
     git_commit_id = subprocess.run(["git", "rev-parse", "--short=15", "HEAD"], check=True, capture_output=True).stdout.decode("utf-8").strip()
+    git_commit_id_full = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True).stdout.decode("utf-8").strip()
     branch_name = subprocess.run(["git", "branch", "--show-current"], check=True, capture_output=True).stdout.decode("utf-8").strip()
 
     if is_dirty or not is_release:
@@ -1148,6 +1152,8 @@ def main():
     except Exception as e:
         print('Error: Could not get changelog version: {0}'.format(e))
         sys.exit(1)
+
+    beta = version[3] != "255"
 
     build_src_filter = ['+<*>', '-<empty.cpp>']
 
@@ -1211,14 +1217,16 @@ def main():
         build_flags.append('-DDEFAULT_WIFI_STA_PASSPHRASE="\\"{0}\\""'.format(custom_wifi['sta_passphrase']))
 
     if 'debug_fs_enable' in custom_wifi:
-        # Force not for distribution if file system access is enabled.
-        # This is too dangerous to distribute, as one can access for example stored wifi passphrases
-        # via /debug/fs/config/wifi_sta_config
-        not_for_distribution = True
         build_flags.append('-DDEBUG_FS_ENABLE="\\"{0}\\""'.format(custom_wifi['debug_fs_enable']))
 
     if 'w_error' in custom_wifi and custom_wifi['w_error']:
         build_flags.append('-Werror')
+
+    if any('-DDEBUG_FS_ENABLE' in f for f in build_flags):
+        # Force not for distribution if file system access is enabled.
+        # This is too dangerous to distribute, as one can access for example stored wifi passphrases
+        # via /debug/fs/config/wifi_sta_config
+        not_for_distribution = True
 
     env.Replace(BUILD_FLAGS=build_flags)
 
@@ -1244,12 +1252,12 @@ def main():
     build_lines.append('#define BUILD_VERSION_BETA {}'.format(version[3]))
     build_lines.append('#define BUILD_VERSION_STRING "{}.{}.{}"'.format(*version))
     build_lines.append('#define BUILD_MONITOR_SPEED {}'.format(monitor_speed))
-    build_lines.append('#define BUILD_IS_SIGNED() {}'.format("1" if len(signature_preset) > 0 else "0"))
     build_lines.append('uint32_t build_timestamp();')
     build_lines.append('const char *build_timestamp_hex_str();')
     build_lines.append('const char *build_version_full_str();')
     build_lines.append('constexpr size_t build_version_full_str_len = {};'.format(len(version_full_str)))
     build_lines.append('const char *build_version_full_str_upper();')
+    build_lines.append('const char *build_environment_name();')
     build_lines.append('const char *build_info_str();')
     build_lines.append('const char *build_filename_str();')
     build_lines.append('const char *build_commit_id_str();')
@@ -1284,6 +1292,7 @@ def main():
     build_lines.append('const char *build_timestamp_hex_str() {{ return "{:x}"; }}'.format(build_timestamp))
     build_lines.append('const char *build_version_full_str() {{ return "{}"; }}'.format(version_full_str))
     build_lines.append('const char *build_version_full_str_upper() {{ return "{}"; }}'.format(version_full_str.upper()))
+    build_lines.append('const char *build_environment_name() {{ return "{}"; }}'.format(env['PIOENV']))
 
     main_branch_info = ""
     if branch_name not in ["master", "main"]:
@@ -1315,7 +1324,7 @@ def main():
 
     frontend_modules = [util.FlavoredName(x).get() for x in ['Web Server'] + get_finalized_list('custom_frontend_modules')]
 
-    if nightly:
+    if nightly or beta:
         for frontend_module in frontend_modules:
             if frontend_module.space == "Debug":
                 break
@@ -1358,7 +1367,7 @@ def main():
 
         frontend_components.append(FrontendComponent(module, component, mode))
 
-    if nightly:
+    if nightly or beta:
         for frontend_component in frontend_components:
             if frontend_component.module.space == "Debug" and frontend_component.component.space == "Debug":
                 break
@@ -1401,7 +1410,7 @@ def main():
     # API::setup migrates the config and expects that tasks can be scheduled and the logger is initialized
     backend_modules = [util.FlavoredName(x).get() for x in ['Task Scheduler', 'Event Log', 'API', 'Web Server', 'Rtc'] + get_finalized_list('custom_backend_modules')]
 
-    if nightly:
+    if nightly or beta:
         for backend_module in backend_modules:
             if backend_module.space == "Debug":
                 break
@@ -1481,14 +1490,7 @@ def main():
 
         all_backend_modules_upper.append(existing_backend_module.upper())
 
-    identifier_backlist = ["system"]
-
-    tfutil.specialize_template("modules.cpp.template", os.path.join("src", "modules.cpp"), {
-        '{{{imodule_extern_decls}}}': '\n'.join([f'extern IModule *const {x.under}_imodule;' for x in backend_modules]),
-        '{{{imodules_count}}}': str(len(backend_modules)),
-        '{{{imodules_array}}}': '\n    '.join([f'{{&{x.under}_imodule, "{x.camel}"}},' for x in backend_modules]),
-        '{{{module_init_config}}}': ',\n        '.join(f'{{"{x.under}", Config::Bool({x.under}_imodule->initialized)}}' for x in backend_modules if not x.under.startswith("hidden_")),
-    })
+    identifier_blacklist = ["system"]
 
     util.log("Generating module_dependencies.h from module.ini", flush=True)
 
@@ -1517,26 +1519,33 @@ def main():
 
                 instance_name = config['Common'].get('InstanceName', instance_name)
 
-        if instance_name in identifier_backlist:
+        if instance_name in identifier_blacklist:
             instance_name += '_'
 
         backend_module_instance_names[backend_module.space] = instance_name
 
         module_cpp  = f'// WARNING: This file is generated from "{info_path}" by pio_hooks.py\n\n'
+        module_cpp += '#include <new>\n'
+        module_cpp += '#include <type_traits>\n'
+        module_cpp += '#include <utility>\n\n'
         module_cpp += f'#include "../{backend_module.under}.h"\n\n'
-        module_cpp += f'{backend_module.camel} {instance_name};\n\n'
-        module_cpp += '// Enforce that all back-end modules implement the IModule interface. If you receive\n'
-        module_cpp += "// an error like \"cannot convert 'MyModule*' to 'IModule*' in initialization\", you\n"
-        module_cpp += '// have to add the IModule interface to your back-end module\'s class declaration:\n'
+        module_cpp += 'template <class T> class no_destroy {\n'
+        module_cpp += '  alignas(T) std::byte data[sizeof(T)];\n'
+        module_cpp += 'public:\n'
+        module_cpp += '  no_destroy() { new (data) T(); }\n'
+        module_cpp += '};\n\n'
+        module_cpp += f'no_destroy<{backend_module.camel}> {instance_name};\n'
+        module_cpp += f'static_assert(sizeof({backend_module.camel}) == sizeof({instance_name}));\n\n'
+        module_cpp += '// Enforce that all back-end modules implement the IModule interface.\n'
+        module_cpp += '// If the static assertion below fails, you have to add the IModule\n'
+        module_cpp += '// interface to your back-end module\'s class declaration:\n'
         module_cpp += '//\n'
         module_cpp += '// class MyModule final : public IModule\n'
         module_cpp += '// {\n'
         module_cpp += '//     // content here\n'
         module_cpp += '// }\n'
-
-        # To get global constants that are usable in other compilation units, they must be
-        # declared extern. Otherwise, they will be optimized away before reaching the linker.
-        module_cpp += f'extern IModule *const {backend_module.under}_imodule = &{instance_name};\n'
+        module_cpp += f'static_assert(std::is_base_of_v<IModule, {backend_module.camel}>);\n'
+        module_cpp += f'static_assert(std::is_final_v<{backend_module.camel}>);\n'
 
         util.write_generated_file(os.path.join(mod_path, 'generated', 'module.cpp'), module_cpp)
 
@@ -1548,6 +1557,13 @@ def main():
         generate_backend_module_dependencies_header(info_path, header_path_prefix, backend_module, backend_modules, all_backend_modules_upper, backend_module_instance_names)
 
     generate_backend_module_dependencies_header('src/main_dependencies.ini', 'src/main_', None, backend_modules, all_backend_modules_upper, backend_module_instance_names)
+
+    tfutil.specialize_template("modules.cpp.template", os.path.join("src", "modules.cpp"), {
+        '{{{imodule_extern_decls}}}': '\n'.join([f'extern IModule {backend_module_instance_names[x.space]};' for x in backend_modules]),
+        '{{{imodules_count}}}': str(len(backend_modules)),
+        '{{{imodules_array}}}': '\n    '.join([f'{{&{backend_module_instance_names[x.space]}, "{x.camel}"}},' for x in backend_modules]),
+        '{{{module_init_config}}}': ',\n        '.join(f'{{"{x.under}", Config::Bool({backend_module_instance_names[x.space]}.initialized)}}' for x in backend_modules if not x.under.startswith("hidden_")),
+    })
 
     # Generate options
     options_value = {}
@@ -1622,6 +1638,9 @@ def main():
     options_value['product_id_is_warp_any'] = '1' if product_id in ['warp', 'warp2', 'warp3', 'warp4'] else '0'
     options_origin['product_id_is_warp_any'] = 'pio_hooks.py'
 
+    options_value['build_is_signed'] = '1' if len(signature_preset) > 0 else '0'
+    options_origin['build_is_signed'] = 'pio_hooks.py'
+
     assert 'manufacturer_upper' not in options_value
 
     options_value['manufacturer_upper'] = options_value['manufacturer'].upper()
@@ -1650,7 +1669,7 @@ def main():
     options_value['product_name_user_agent'] = json.dumps(product_name_user_agent)
     options_origin['product_name_user_agent'] = 'pio_hooks.py'
 
-    options_value['under_construction'] = '1' if nightly else '0'
+    options_value['under_construction'] = '1' if nightly or beta else '0'
     options_origin['under_construction'] = 'pio_hooks.py'
 
     for key, value in sorted(options_value.items()):
@@ -1658,7 +1677,22 @@ def main():
             print(f"Option {key} in {options_origin[key]} has no value", file=sys.stderr)
             sys.exit(1)
 
-    options_h = []
+    options_h = [
+        '#ifdef OPTIONS_H',
+        '#error "Overlapping options header includes! include options_end.h at the end of headers including options.h!"',
+        '#endif\n',
+        '#define OPTIONS_H\n',
+        '#if defined(__GNUC__)',
+        '#pragma GCC diagnostic push',
+        '#pragma GCC diagnostic error "-Wundef"',
+        '#endif\n',
+    ]
+    options_end_h = [
+        '#if defined(__GNUC__)',
+        '#pragma GCC diagnostic pop',
+        '#endif\n',
+        '#undef OPTIONS_H\n',
+    ]
     options_ts = []
     options_inc = []
     options_key_ljust = max([len(key) for key in options_value.keys()])
@@ -1671,6 +1705,8 @@ def main():
 
         options_h.append(f'// from {options_origin[key]}')
         options_h.append(f'#define OPTIONS_{key.upper()}() {value}\n')
+
+        options_end_h.append(f'#undef OPTIONS_{key.upper()}')
 
         if value in ['0', '1']:
             options_inc.append(f'// from {options_origin[key]}')
@@ -1687,6 +1723,7 @@ def main():
     options_ts.append(f'export const STATUS_PROVIDER_ORDER: string[] = {json.dumps(status_provider_order)};\n')
 
     tfutil.write_file_if_different(os.path.join('src', 'options.h'), '// WARNING: This file is generated by pio_hooks.py\n\n' + '\n'.join(options_h))
+    tfutil.write_file_if_different(os.path.join('src', 'options_end.h'), '// WARNING: This file is generated by pio_hooks.py\n\n' + '\n'.join(options_end_h))
     tfutil.write_file_if_different(os.path.join('web', 'src', 'options.ts'), '// WARNING: This file is generated by pio_hooks.py\n\n' + '\n'.join(options_ts))
     tfutil.write_file_if_different(os.path.join('web', 'src', 'options.inc'), '// WARNING: This file is generated by pio_hooks.py\n\n' + '\n'.join(options_inc))
 
@@ -1757,7 +1794,12 @@ def main():
         'firmware_info_product_id': firmware_info_product_id,
         'firmware_info_product_name': firmware_info_product_name,
         'version': version,
+        'version_full_str': version_full_str,
         'build_timestamp': build_timestamp,
+        'pio_env': env['PIOENV'],
+        'git_url': git_url,
+        'git_commit': git_commit_id_full,
+        'git_dirty': is_dirty,
     }, separators=(',', ':'))
 
     with open(os.path.join(env.subst('$BUILD_DIR'), 'metadata.json'), 'w', encoding='utf-8') as f:

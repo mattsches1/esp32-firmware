@@ -20,6 +20,8 @@ default_device_addresses = [
 specs = [
     {
         'name': 'Eastron SDM630 TCP',
+        'table_id': 'Eastron SDM630 TCP',
+        'selection': 'primary',
         'fixed_location': 'Unknown',
         'register_type': 'InputRegister',
         'values': [
@@ -156,6 +158,12 @@ specs = [
                 'value_type': 'F32BE',
             },
             {
+                'name': 'Undocumented 1',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 45,
+                'value_type': 'F32BE',
+            },
+            {
                 'name': 'Average line current [A]',
                 'value_id': 'CurrentLAvgImExSum',
                 'start_number': 47,
@@ -168,15 +176,33 @@ specs = [
                 'value_type': 'F32BE',
             },
             {
+                'name': 'Undocumented 2',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 51,
+                'value_type': 'F32BE',
+            },
+            {
                 'name': 'Total system power [W]',
                 'value_id': 'PowerActiveLSumImExDiff',
                 'start_number': 53,
                 'value_type': 'F32BE',
             },
             {
+                'name': 'Undocumented 3',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 55,
+                'value_type': 'F32BE',
+            },
+            {
                 'name': 'Total system volt amps [VA]',
                 'value_id': 'PowerApparentLSumImExSum',
                 'start_number': 57,
+                'value_type': 'F32BE',
+            },
+            {
+                'name': 'Undocumented 4',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 59,
                 'value_type': 'F32BE',
             },
             {
@@ -192,9 +218,21 @@ specs = [
                 'value_type': 'F32BE',
             },
             {
+                'name': 'Undocumented 5',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 65,
+                'value_type': 'F32BE',
+            },
+            {
                 'name': 'Total system phase angle [°]',
                 'value_id': 'PhaseAngleLSum',
                 'start_number': 67,
+                'value_type': 'F32BE',
+            },
+            {
+                'name': 'Undocumented 6',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 69,
                 'value_type': 'F32BE',
             },
             {
@@ -205,37 +243,37 @@ specs = [
             },
             {
                 'name': 'Import Wh since last reset [kWh]',
-                'value_id': 'EnergyActiveLSumImport', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'EnergyActiveLSumImport',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 73,
                 'value_type': 'F32BE',
             },
             {
                 'name': 'Export Wh since last reset [kWh]',
-                'value_id': 'EnergyActiveLSumExport', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'EnergyActiveLSumExport',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 75,
                 'value_type': 'F32BE',
             },
             {
                 'name': 'Import VArh since last reset [kvarh]',
-                'value_id': 'EnergyReactiveLSumInductive', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'EnergyReactiveLSumInductive',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 77,
                 'value_type': 'F32BE',
             },
             {
                 'name': 'Export VArh since last reset [kvarh]',
-                'value_id': 'EnergyReactiveLSumCapacitive', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'EnergyReactiveLSumCapacitive',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 79,
                 'value_type': 'F32BE',
             },
             {
                 'name': 'VAh since last reset [kVAh]',
-                'value_id': 'EnergyApparentLSumImExSum', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'EnergyApparentLSumImExSum',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 81,
                 'value_type': 'F32BE',
             },
             {
                 'name': 'Ah since last reset [Ah]',
-                'value_id': 'ElectricCharge', # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
+                'value_id': 'ElectricCharge',  # FIXME: should be mapped resettable, but it's only resettable with an actual SDM630-TCP, not with a normal SDM630 behind an RS485/TCP converter
                 'start_number': 83,
                 'value_type': 'F32BE',
             },
@@ -303,6 +341,12 @@ specs = [
                 'name': 'Phase 3 Current THD [%]',
                 'value_id': 'CurrentTHDL3',
                 'start_number': 245,
+                'value_type': 'F32BE',
+            },
+            {
+                'name': 'Undocumented 7',  # FIXME: this value is undocumented, no testing has been done yet, if it could be read without error
+                'value_id': 'VALUE_ID_GAP_FILLER_UNCONFIRMED',
+                'start_number': 247,
                 'value_type': 'F32BE',
             },
             {
