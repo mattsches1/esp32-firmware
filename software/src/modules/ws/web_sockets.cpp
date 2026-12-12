@@ -718,7 +718,6 @@ void WebSockets::checkActiveClients()
 
     // Close outside the lock to avoid blocking other keep-alive operations.
     for (size_t i = 0; i < dead_count; ++i) {
-        logger.tracefln(server.get_trace_buffer_index(), "ping/pong timeout fd %i", dead_fds[i]);
         this->keepAliveCloseDead_HTTPThread(dead_clients[i].fd,
                                             dead_clients[i].last_pong_known,
                                             dead_clients[i].last_pong_age_ms);
