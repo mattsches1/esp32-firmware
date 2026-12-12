@@ -25,6 +25,8 @@
 #include <memory>
 #include <atomic>
 
+#include <TFTools/Option.h>
+
 #include "module.h"
 #include "config.h"
 #include "async_https_client.h"
@@ -122,6 +124,8 @@ private:
     bool populate_authorization_token(const uint8_t *token_bytes, size_t decoded_token_len);
 #endif
 
+    const String &get_service_token_user_uuid() const;
+    Option<uint8_t> get_service_token_user_id() const;
     void schedule_service_token_removal(millis_t delay);
     void cancel_service_token_removal();
     void remove_service_token_user();

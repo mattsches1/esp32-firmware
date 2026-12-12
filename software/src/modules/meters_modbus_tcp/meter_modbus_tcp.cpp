@@ -96,6 +96,7 @@ void MeterModbusTCP::setup(Config *ephemeral_config)
             custom_table->ids = custom_ids;
             custom_table->ids_length = registers_count;
             custom_table->index = custom_index;
+            custom_table->f32_negative_max_as_nan = false;
 
             table = custom_table;
         }
@@ -1274,7 +1275,7 @@ bool MeterModbusTCP::parse()
                 ++voltage_count;
             }
 
-            value = voltage_sum / voltage_count;
+            value = voltage_count > 0.0f ? voltage_sum / voltage_count : 0.0f;
         }
         else if (spec->start_address == GoodweInverterPVAddress::TotalPVCurrent_Virtual) {
             value = goodwe_inverter.pv1_current
@@ -1997,13 +1998,24 @@ bool MeterModbusTCP::parse()
                 ++voltage_count;
             }
 
-            value = voltage_sum / voltage_count;
+            value = voltage_count > 0.0f ? voltage_sum / voltage_count : 0.0f;
         }
         else if (spec->start_address == SolisHybridInverterPVAddress::TotalDCCurrent_Virtual) {
             value = solis_hybrid_inverter.dc_current_1
                   + solis_hybrid_inverter.dc_current_2
                   + solis_hybrid_inverter.dc_current_3
                   + solis_hybrid_inverter.dc_current_4;
+        }
+    }
+    else if (is_growatt_hybrid_inverter_inverter_meter()) {
+        if (spec->start_address == GrowattHybridInverterAddress::IPFRaw) {
+            growatt_hybrid_inverter.ipf_raw = value;
+        }
+        else if (spec->start_address == GrowattHybridInverterAddress::IPF_Virtual) {
+            // ipf_raw has a range of [0..20000] and is offset by 10000. the sign of (ipf_raw - 10000)
+            // indicates under- or overexcitation, the magnitude is the power factor. 0 and 20000 both
+            // represent a power factor of 1
+            value = fabs(growatt_hybrid_inverter.ipf_raw - 10000.0f) * 0.0001f;
         }
     }
     else if (is_growatt_hybrid_inverter_grid_meter()) {

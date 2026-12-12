@@ -514,6 +514,10 @@ void WebSockets::keepAliveAdd(int fd)
 // Called by any thread.
 void WebSockets::keepAliveRemove(int fd)
 {
+    if (fd < 0) {
+        return;
+    }
+
     {
         std::lock_guard<std::recursive_mutex> lock{keep_alive_mutex};
         for (size_t i = 0; i < MAX_WEB_SOCKET_CLIENTS; ++i) {
@@ -541,6 +545,10 @@ void WebSockets::keepAliveRemove(int fd)
 // Called by any thread.
 void WebSockets::keepAliveCloseDead_async(int fd, void *expected_session_ctx)
 {
+    if (fd < 0) {
+        return;
+    }
+
     uint64_t last_pong_age_ms = 0;
     const bool last_pong_known = this->getLastPongAgeMs(fd, &last_pong_age_ms);
 
@@ -710,6 +718,7 @@ void WebSockets::checkActiveClients()
 
     // Close outside the lock to avoid blocking other keep-alive operations.
     for (size_t i = 0; i < dead_count; ++i) {
+        logger.tracefln(server.get_trace_buffer_index(), "ping/pong timeout fd %i", dead_fds[i]);
         this->keepAliveCloseDead_HTTPThread(dead_clients[i].fd,
                                             dead_clients[i].last_pong_known,
                                             dead_clients[i].last_pong_age_ms);
@@ -1178,7 +1187,7 @@ void WebSockets::stop() {
     // Disconnect clients
     std::lock_guard<std::recursive_mutex> lock{keep_alive_mutex};
     for (int i = 0; i < MAX_WEB_SOCKET_CLIENTS; ++i) {
-        if (keep_alive_fds[i] != -1)
+        if (keep_alive_fds[i] == -1)
             continue;
 
         this->keepAliveCloseDead_async(keep_alive_fds[i]);

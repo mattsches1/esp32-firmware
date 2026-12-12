@@ -1,5 +1,5 @@
 /* esp32-firmware
- * Copyright (C) 2026 Matthias Bolte <matthias@tinkerforge.com>
+ * Copyright (C) 2026 Frederic Henrichs <frederic@tinkerforge.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -17,11 +17,17 @@
  * Boston, MA 02111-1307, USA.
  */
 
-export const enum Language {
-    Default = -1,
-    German = 0,
-    English = 1,
+#pragma once
 
-    _min = Default,
-    _max = English,
-}
+#include "module.h"
+#include "config.h"
+
+class NFCInjection final : public IModule
+{
+public:
+    void pre_setup() override;
+    void register_urls() override;
+
+private:
+    ConfigRoot inject_tag;
+};

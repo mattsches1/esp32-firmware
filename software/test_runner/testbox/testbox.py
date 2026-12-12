@@ -26,7 +26,7 @@ class TestBox(Protocol):
     def get_cp(self) -> CP: self.__not_implemented()
 
     def set_diode_faulted(self, fault: bool, clear_after_s: int = 0) -> None: self.__not_implemented()
-    def is_diode_fauled(self) -> bool: self.__not_implemented()
+    def is_diode_faulted(self) -> bool: self.__not_implemented()
 
     def connect_contactor_aux(self, contactor: int, aux: Aux) -> None: self.__not_implemented()
     def get_contactor_aux_state(self, contactor: int) -> Aux: self.__not_implemented()
@@ -100,6 +100,8 @@ class TestBox(Protocol):
         VERSION_DETECT = auto()
 
     def get_gpio_index(self, gpio: GPIO) -> int: self.__not_implemented()
+
+    def set_emulated_card_id(self, tag_id: list[int] | None) -> None: self.__not_implemented()
 
     def reset(self): ...
     def start(self, host, port): ...

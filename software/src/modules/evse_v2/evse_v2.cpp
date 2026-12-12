@@ -899,9 +899,14 @@ void EVSEV2::get_debug_line(StringBuilder *sb)
              SLOT_ACTIVE(active_and_clear_on_disconnect[19]) ? max_current[19] : 32000);
 }
 
-bool EVSEV2::phase_switching_capable()
+bool EVSEV2::phase_switching_capable_hardware()
 {
-    return evse_common.get_evse_version() >= 30 && evse_v2.phases_connected.get("phases")->asUint() > 1;
+    return evse_common.get_evse_version() >= 30;
+}
+
+bool EVSEV2::phase_switching_capable_configuration()
+{
+    return phase_switching_capable_hardware() && evse_v2.phases_connected.get("phases")->asUint() > 1;
 }
 
 bool EVSEV2::can_switch_phases_now(uint32_t phases_wanted)
@@ -1424,11 +1429,7 @@ void EVSEV2::publish_all_data()
 
     evse_common.auto_start_charging.get("auto_start_charging")->updateBool(!SLOT_CLEAR_ON_DISCONNECT(active_and_clear_on_disconnect[CHARGING_SLOT_AUTOSTART_BUTTON]));
 
-    if (evse_common.management_enabled.get("enabled")->updateBool(SLOT_ACTIVE(active_and_clear_on_disconnect[CHARGING_SLOT_CHARGE_MANAGER]))) {
-#if MODULE_AUTOMATION_AVAILABLE()
-        automation.set_enabled(AutomationActionID::EVSEChargeMode, SLOT_ACTIVE(active_and_clear_on_disconnect[CHARGING_SLOT_CHARGE_MANAGER]));
-#endif
-    }
+    evse_common.management_enabled.get("enabled")->updateBool(SLOT_ACTIVE(active_and_clear_on_disconnect[CHARGING_SLOT_CHARGE_MANAGER]));
 
     evse_common.user_enabled.get("enabled")->updateBool(SLOT_ACTIVE(active_and_clear_on_disconnect[CHARGING_SLOT_USER]));
 

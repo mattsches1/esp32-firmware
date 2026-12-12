@@ -64,6 +64,9 @@ void PhaseSwitcher::pre_setup()
         }
     });
 
+#if MODULE_POWER_MANAGER_AVAILABLE()
+    power_manager.register_phase_switcher_backend(this);
+#endif
 
 }
 
@@ -88,10 +91,6 @@ void PhaseSwitcher::setup()
     if (cp_disconnect_enabled) {
         api.addFeature("cp_disconnect");
     }
-
-#if MODULE_POWER_MANAGER_AVAILABLE()
-    power_manager.register_phase_switcher_backend(this);
-#endif
 
     io_scheduler.driveUncancelable(
         [this]() { return this->prepare_io(); },
@@ -177,14 +176,22 @@ void PhaseSwitcher::register_urls()
     });
 }
 
-bool PhaseSwitcher::phase_switching_capable()
+[[gnu::const]]
+bool PhaseSwitcher::phase_switching_capable_hardware()
+{
+    return true;
+}
+
+bool PhaseSwitcher::phase_switching_capable_configuration()
 {
     return enabled;
 }
 
 bool PhaseSwitcher::can_switch_phases_now(uint32_t phases_wanted)
 {
-    if (!initialized || !phase_switching_capable() ||
+    if (!initialized || 
+        !phase_switching_capable_hardware() ||
+        !phase_switching_capable_configuration() ||
         phases_wanted > 3 ||
         phases_wanted == requested_phases) {
         return false;

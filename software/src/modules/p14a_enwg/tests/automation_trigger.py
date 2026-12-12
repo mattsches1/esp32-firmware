@@ -5,10 +5,8 @@
 import tinkerforge_util as tfutil
 tfutil.create_parent_module(__file__, "software")
 from software.test_runner.test_context import run_testsuite, TestContext
+from software.src.modules.p14a_enwg.generated.p14a_enwg_source_enum import P14aEnwgSource
 
-
-TRIGGER_P14A_ENWG = 26
-ACTION_PRINT = 1
 
 RULE_TRIGGERED = 0
 RULE_NOT_TRIGGERED = 1
@@ -20,7 +18,7 @@ original_automation_config: dict | None = None
 def make_api_config(enable: bool = True) -> dict:
     return {
         "enable": enable,
-        "source": [2, None],
+        "source": [P14aEnwgSource.API, None],
         "limit_charger": False,
         "limit_charge_manager": False,
         "limit_heating": False,
@@ -37,18 +35,21 @@ def wait_p14a_active(tc: TestContext, active: bool) -> None:
 
 
 def set_rules(tc: TestContext) -> None:
+    from software.src.modules.automation.generated.automation_action_id_enum import AutomationActionID
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     tc.api("automation/config_update", {"tasks": []})
     tc.wait_for(lambda: tc.assert_eq([], get_last_run(tc)))
 
     tc.api("automation/config_update", {"tasks": [
         {
-            "trigger": [TRIGGER_P14A_ENWG, {"active": True}],
-            "action": [ACTION_PRINT, {"message": "p14a test: triggered"}],
+            "trigger": [AutomationTriggerID.P14A_ENWG, {"active": True}],
+            "action": [AutomationActionID.PRINT, {"message": "p14a test: triggered"}],
             "delay": 0,
         },
         {
-            "trigger": [TRIGGER_P14A_ENWG, {"active": False}],
-            "action": [ACTION_PRINT, {"message": "p14a test: not triggered"}],
+            "trigger": [AutomationTriggerID.P14A_ENWG, {"active": False}],
+            "action": [AutomationActionID.PRINT, {"message": "p14a test: not triggered"}],
             "delay": 0,
         },
     ]})
@@ -71,20 +72,25 @@ def wait_fired(tc: TestContext, rule: int, since: int) -> int:
 
 def suite_setup(tc: TestContext) -> None:
     global original_p14a_config, original_automation_config
+    tc.require_modules('p14a_enwg', 'automation')
     original_p14a_config = tc.api("p14a_enwg/config")
     original_automation_config = tc.api("automation/config")
 
 
 def test_trigger_registered(tc: TestContext) -> None:
-    tc.assert_true(TRIGGER_P14A_ENWG in tc.api("automation/state")["registered_triggers"])
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
+    tc.assert_true(AutomationTriggerID.P14A_ENWG in tc.api("automation/state")["registered_triggers"])
 
 
 def test_trigger_enabled_follows_module(tc: TestContext) -> None:
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     tc.api("p14a_enwg/config_update", make_api_config(enable=False))
-    tc.wait_for(lambda: tc.assert_false(TRIGGER_P14A_ENWG in tc.api("automation/state")["enabled_triggers"]))
+    tc.wait_for(lambda: tc.assert_false(AutomationTriggerID.P14A_ENWG in tc.api("automation/state")["enabled_triggers"]))
 
     tc.api("p14a_enwg/config_update", make_api_config(enable=True))
-    tc.wait_for(lambda: tc.assert_true(TRIGGER_P14A_ENWG in tc.api("automation/state")["enabled_triggers"]))
+    tc.wait_for(lambda: tc.assert_true(AutomationTriggerID.P14A_ENWG in tc.api("automation/state")["enabled_triggers"]))
 
 
 def test_initial_state_fires_on_enable(tc: TestContext) -> None:
@@ -162,6 +168,9 @@ def test_disabled_saving_config_does_not_fire(tc: TestContext) -> None:
 
 
 def suite_teardown(tc: TestContext) -> None:
+    if original_p14a_config == None:
+        return
+
     set_control(tc, False, 0)
     if original_automation_config is not None:
         tc.api("automation/config_update", original_automation_config)

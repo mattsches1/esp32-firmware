@@ -43,7 +43,7 @@ import { NavbarItem } from "../../ts/components/navbar_item";
 import { StatusSection } from "../../ts/components/status_section";
 import { BatteryCharging, Calendar, Clock, Download, User, List, Send, Mail, Zap } from "react-feather";
 import { CSVFlavor } from "./generated/csv_flavor.enum";
-import { Language } from "../../ts/language";
+import { Language } from "../../generated/language.enum";
 import { GenerationState } from "./generated/generation_state.enum";
 import { FileType } from "./generated/file_type.enum";
 import { CMAuthType } from "../cm_networking/generated/cm_auth_type.enum";
@@ -365,9 +365,10 @@ export class ChargeTracker extends ConfigComponent<'charge_tracker/config', {sta
         const users_config = API.get('users/config');
 
         return remote_upload_configs.map((send_config, index) => {
-            const user_filter_str = send_config.user_filter === -2 ? __("charge_tracker.script.all_users") :
-                                  send_config.user_filter === -1 ? __("charge_tracker.script.deleted_users") :
-                                  this.get_user_display_name(send_config.user_filter, users_config.users);
+            const user_filter_str = send_config.user_filter === -3 ? __("charge_tracker.script.configured_users") :
+                                    send_config.user_filter === -2 ? __("charge_tracker.script.all_users") :
+                                    send_config.user_filter === -1 ? __("charge_tracker.script.deleted_users") :
+                                    this.get_user_display_name(send_config.user_filter, users_config.users);
 
             const file_type_str = send_config.file_type === 0 ? "PDF" : "CSV";
             const target_user_str = this.get_remote_access_user_email(send_config.user_id, API.get("remote_access/config").users);
@@ -399,7 +400,7 @@ export class ChargeTracker extends ConfigComponent<'charge_tracker/config', {sta
                 editAdditionalFooterButtons: (
                     <Button
                         variant="info"
-                        disabled={this.state.new_remote_upload_config.user_id === 0 || this.state.generator_state != GenerationState.Ready}
+                        disabled={!this.canTestSendChargeLog()}
                         onClick={async (e) => {
                             e.preventDefault();
                             await this.testSendChargeLog();
@@ -438,8 +439,12 @@ export class ChargeTracker extends ConfigComponent<'charge_tracker/config', {sta
     }
 
     get_remote_access_user_email(user_id: number, users: API.getType['remote_access/config']['users']): string {
-        const user = users.find(u => u.id === user_id);
-        return user.email
+        return users.find(u => u.id === user_id)?.email ?? __("charge_tracker.script.deleted_user");
+    }
+
+    canTestSendChargeLog() {
+        return this.state.generator_state === GenerationState.Ready
+            && API.get("remote_access/config").users.some(u => u.id === this.state.new_remote_upload_config.user_id);
     }
 
     async testSendChargeLog() {
@@ -447,6 +452,9 @@ export class ChargeTracker extends ConfigComponent<'charge_tracker/config', {sta
             const config = this.state.new_remote_upload_config;
             const remote_access_config = API.get("remote_access/config");
             const user = remote_access_config.users.find(u => u.id === config.user_id);
+            if (!user) {
+                return;
+            }
 
             // Get last month's time range
             const now = new Date();
@@ -727,7 +735,7 @@ export class ChargeTracker extends ConfigComponent<'charge_tracker/config', {sta
                         addAdditionalFooterButtons={
                             <Button
                                 variant="info"
-                                disabled={this.state.new_remote_upload_config.user_id === 0 || this.state.generator_state != GenerationState.Ready}
+                                disabled={!this.canTestSendChargeLog()}
                                 onClick={async (e) => {
                                     e.preventDefault();
                                     await this.testSendChargeLog();
