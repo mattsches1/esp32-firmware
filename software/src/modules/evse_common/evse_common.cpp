@@ -72,7 +72,7 @@ void EvseCommon::pre_setup()
 
     management_state = Config::Object({
         {"central_user_management_enabled", Config::Bool(false)},
-        {"manager_ip", Config::Str("0.0.0.0", 7, 15)},
+        {"manager_ip", Config::Str("0.0.0.0", 2, INET6_ADDRSTRLEN - 1)},
     });
 
     user_current = current_cfg;
@@ -130,6 +130,10 @@ void EvseCommon::pre_setup()
                 apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 0, true, true);
             else
                 apply_slot_default(CHARGING_SLOT_CHARGE_MANAGER, 32000, false, false);
+
+#if MODULE_AUTOMATION_AVAILABLE()
+            automation.set_enabled(AutomationActionID::EVSEChargeMode, cfg.get("enabled")->asBool());
+#endif
 
     #if MODULE_EVSE_V2_AVAILABLE()
             if (!enabled) {
@@ -650,7 +654,7 @@ void EvseCommon::send_cm_client_update(bool urgent, bool request_reallocation) {
         management_enabled.get("enabled")->asBool(),
         backend->get_control_pilot_disconnect(),
         phases,
-        backend->phase_switching_capable() && backend->can_switch_phases_now(4 - phases),
+        backend->phase_switching_capable_configuration() && backend->can_switch_phases_now(4 - phases),
         backend->get_phase_switching_state() == PhaseSwitcherBackend::SwitchingState::Busy,
         deadline_elapsed(request_charge_mode_until) ? ConfigChargeMode::Default : this->charge_mode.get("mode")->asEnum<ConfigChargeMode>(),
         urgent,
@@ -704,7 +708,7 @@ void EvseCommon::register_urls()
         if (!this->management_enabled.get("enabled")->asBool())
             return;
 
-        char manager_ip_buf[INET_ADDRSTRLEN];
+        char manager_ip_buf[INET6_ADDRSTRLEN];
         cm_networking.get_manager_ip(manager_ip_buf);
         this->management_state.get("manager_ip")->updateString(String(manager_ip_buf));
 

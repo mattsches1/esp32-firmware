@@ -19,7 +19,7 @@
 
 import { __ } from "../translation";
 import { h, Component, Fragment, ComponentChild, ComponentChildren } from "preact";
-import { Card, Button, Collapse } from "react-bootstrap";
+import { Card, Button, Collapse, Spinner } from "react-bootstrap";
 import { Plus, Edit3, Trash2, ChevronRight } from "react-feather";
 import { FormRow } from "./form_row";
 import { ItemModal } from "./item_modal";
@@ -81,10 +81,13 @@ export interface TableProps {
     addExportBasename?: string;
 }
 
+type TableOperation = {type: "remove"; row: number} | {type: "submit"};
+
 interface TableState {
     showAddModal: boolean;
     showEditModal: number;
     showRowExtra: boolean[/*row_index*/];
+    operation: TableOperation | null;
 }
 
 function value_is_empty(value: ComponentChild) {
@@ -100,6 +103,8 @@ function value_or_else(value: ComponentChild, replacement: ComponentChild) {
 };
 
 export class Table extends Component<TableProps, TableState> {
+    private operationInProgress = false;
+
     constructor() {
         super();
 
@@ -107,7 +112,51 @@ export class Table extends Component<TableProps, TableState> {
             showAddModal: false,
             showEditModal: null,
             showRowExtra: [],
+            operation: null,
         } as any;
+    }
+
+    private async run_operation(operation: TableOperation, run: () => Promise<void>) {
+        if (this.operationInProgress)
+            return;
+
+        this.operationInProgress = true;
+        this.setState({operation});
+
+        try {
+            await run();
+        } finally {
+            this.operationInProgress = false;
+            this.setState({operation: null});
+        }
+    }
+
+    private submit_item = (submit: () => Promise<void>) => this.run_operation({type: "submit"}, submit);
+
+    remove_row(row: TableRow, i: number) {
+        return this.run_operation({type: "remove", row: i}, async () => {
+            if (await row.onRemoveClick()) {
+                let showRowExtra = this.state.showRowExtra.concat();
+                showRowExtra.splice(i, 1);
+                this.setState({showRowExtra: showRowExtra});
+            }
+        });
+    }
+
+    render_remove_button(row: TableRow, i: number, className: string) {
+        const {operation} = this.state;
+        const removing = operation?.type === "remove" && operation.row === i;
+
+        return <Button variant="danger"
+                       size="sm"
+                       className={className}
+                       onClick={() => this.remove_row(row, i)}
+                       disabled={!row.onRemoveClick || operation !== null}
+                       hidden={row.hideRemoveButton}>
+            {removing ?
+                <Spinner animation="border" size="sm" as="span" role="status" style="width: 24px; height: 24px;"/>
+                : <Trash2/>}
+        </Button>;
     }
 
     get_card_fields(row: TableRow) {
@@ -134,6 +183,8 @@ export class Table extends Component<TableProps, TableState> {
 
     render(props: TableProps, state: TableState) {
         const show_button_column = props.onAddShow || props.rows.some(row => !row.hideRemoveButton || row.onEditShow);
+        const busy = state.operation !== null;
+        const submitting = state.operation?.type === "submit";
 
         return (
             <>
@@ -180,23 +231,11 @@ export class Table extends Component<TableProps, TableState> {
                                                 await row.onEditShow();
                                                 this.setState({showEditModal: i});
                                             }}
-                                            disabled={!row.onEditShow}
+                                            disabled={!row.onEditShow || busy}
                                             hidden={!row.onEditShow}>
                                         <Edit3/>
                                     </Button>
-                                    <Button variant="danger"
-                                            size="sm"
-                                            onClick={async () => {
-                                                if (await row.onRemoveClick()) {
-                                                    let showRowExtra = state.showRowExtra.concat();
-                                                    showRowExtra.splice(i, 1);
-                                                    this.setState({showRowExtra: showRowExtra});
-                                                }
-                                            }}
-                                            disabled={!row.onRemoveClick}
-                                            hidden={row.hideRemoveButton}>
-                                        <Trash2/>
-                                    </Button>
+                                    {this.render_remove_button(row, i, undefined)}
                                 </td>
                                 : undefined}
                             </tr>
@@ -230,7 +269,7 @@ export class Table extends Component<TableProps, TableState> {
                                                 await props.onAddShow();
                                                 this.setState({showAddModal: true});
                                             }}
-                                            disabled={!props.addEnabled}>
+                                            disabled={!props.addEnabled || busy}>
                                         <Plus/>
                                     </Button>
                                     : undefined}
@@ -273,24 +312,11 @@ export class Table extends Component<TableProps, TableState> {
                                             await row.onEditShow();
                                             this.setState({showEditModal: i});
                                         }}
-                                        disabled={!row.onEditShow}
+                                        disabled={!row.onEditShow || busy}
                                         hidden={!row.onEditShow}>
                                     <Edit3/>
                                 </Button>
-                                <Button variant="danger"
-                                        size="sm"
-                                        className="ms-2"
-                                        onClick={async () => {
-                                            if (await row.onRemoveClick()) {
-                                                let showRowExtra = state.showRowExtra.concat();
-                                                showRowExtra.splice(i, 1);
-                                                this.setState({showRowExtra: showRowExtra});
-                                            }
-                                        }}
-                                        disabled={!row.onRemoveClick}
-                                        hidden={row.hideRemoveButton}>
-                                    <Trash2/>
-                                </Button>
+                                {this.render_remove_button(row, i, "ms-2")}
                             </div>
                         </div>
                         {needs_body ?
@@ -327,7 +353,7 @@ export class Table extends Component<TableProps, TableState> {
                                         await props.onAddShow();
                                         this.setState({showAddModal: true});
                                     }}
-                                    disabled={!props.addEnabled}>
+                                    disabled={!props.addEnabled || busy}>
                                 <Plus/>
                             </Button>
                             </div>
@@ -338,6 +364,8 @@ export class Table extends Component<TableProps, TableState> {
                 {props.invalid ? <div class="text-danger mt-1 mb-0">{props.invalidFeedback}</div> : undefined}
 
                 <ItemModal
+                    runSubmit={this.submit_item}
+                    submitting={submitting}
                     onCheck={async () => {
                         if (props.onAddCheck) {
                             return await props.onAddCheck();
@@ -376,6 +404,8 @@ export class Table extends Component<TableProps, TableState> {
                 </ItemModal>
 
                 <ItemModal
+                    runSubmit={this.submit_item}
+                    submitting={submitting}
                     onCheck={async () => {
                         if (props.rows[state.showEditModal].onEditCheck) {
                             return await props.rows[state.showEditModal].onEditCheck();

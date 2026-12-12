@@ -1,10 +1,5 @@
 """Constants shared by the Modbus TCP test scenarios."""
 
-# Table IDs in the firmware's RegisterTable enum.
-WARP_TABLE = 0
-BENDER_TABLE = 1
-KEBA_TABLE = 2
-
 MODBUS_CONFIG_API = 'modbus_tcp/config'
 MODBUS_WRITES_API = 'evse/modbus_tcp_enabled'
 AUTOSTART_BUTTON_SLOT = 4
@@ -40,6 +35,8 @@ THREE_PHASE = 3
 PHASE_CONTROL_READY = 0
 PHASE_SWITCH_TIMEOUT_S = 45
 CHARGE_STATE_OBSERVATION_S = 5
+# The EVSE blocks re-entering state C for 5 seconds after leaving it.
+STATE_C_REENTRY_TIMEOUT_S = 10
 METER_RESET_TIMEOUT_S = 20
 
 WARP_REBOOT_HOLDING_REGISTER = 0

@@ -147,7 +147,7 @@ class WARP2TestBox(TestBox):
         else:
             self.D.set_selected_value(3, fault)
 
-    def is_diode_fauled(self):
+    def is_diode_faulted(self):
         return self.D.get_value()[3]
 
     def get_gpio_index(self, gpio: TestBox.GPIO):
@@ -183,6 +183,23 @@ class WARP2TestBox(TestBox):
 
         return d[gpio]
 
+    def set_emulated_card_id(self, tag_id: list[int] | None):
+        if tag_id is None:
+            self.H.register_callback(self.H.CALLBACK_CARDEMU_STATE_CHANGED, None)
+            self.H.set_mode(self.H.MODE_OFF)
+            return
+
+        if len(tag_id) == 7:
+            pass
+        elif len(tag_id) == 4:
+            tag_id += [0, 0, 0]
+        else:
+            raise ValueError("ID must be 4 or 7 bytes long")
+
+        self.H.register_callback(self.H.CALLBACK_CARDEMU_STATE_CHANGED, lambda state, idle: self._cb_cardemu_state_changed(state, idle, self.H))
+        self.H.cardemu_set_tag_id(7, tag_id)
+        self.H.set_mode(self.H.MODE_CARDEMU)
+
     def reset(self):
         self.set_cp('A')
         self.connect_meter('real')
@@ -191,6 +208,7 @@ class WARP2TestBox(TestBox):
         self.set_button_pressed(False)
         self.set_dc_faulted(False)
         self.set_diode_faulted(False)
+        self.set_emulated_card_id(None)
 
     def start(self, host, port):
         self.ipcon = IPConnection()
@@ -266,6 +284,17 @@ class WARP2TestBox(TestBox):
             self._duty_cycle_ringbuf.append(round(duty_cycle[0] / 1000.0) * 10)
 
         self._value_ringbuf.append(value[0])
+
+    def _cb_cardemu_state_changed(self, state: int, idle: bool, nfc: BrickletNFC):
+        if state == nfc.CARDEMU_STATE_INITIALIZATION:
+            pass
+        elif state == nfc.CARDEMU_STATE_IDLE:
+            nfc.cardemu_start_discovery()
+        elif state == nfc.CARDEMU_STATE_DISCOVER_READY:
+            # Reset mode because of emulated cards can only be detected once.
+            nfc.set_mode(nfc.MODE_CARDEMU)
+        else:
+            nfc.set_mode(nfc.MODE_CARDEMU)
 
     def __get_led_state(self):
         if len(self._duty_cycle_ringbuf) < DUTY_CYCLE_MAX_LEN:
@@ -457,4 +486,3 @@ class WARP2TestBox(TestBox):
                 return f'error{max(blinks)}'
 
         return 'unknown'
-

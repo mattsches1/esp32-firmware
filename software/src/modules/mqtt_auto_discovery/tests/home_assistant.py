@@ -14,57 +14,29 @@ import logging
 import os
 import re
 import time
-from urllib.error import HTTPError
 
 import tinkerforge_util as tfutil
 
 tfutil.create_parent_module(__file__, "software")
-from software.test_runner.test_context import run_testsuite, TestContext, MeterValueID
-from software.src.modules.mqtt.tests._common import MqttHelper, ensure_mqtt_connected, wait_mqtt_state, CONN_NOT_CONFIGURED
+from software.test_runner.test_context import run_testsuite, TestContext
+from software.src.modules.mqtt.tests._common import MqttHelper, ensure_mqtt_connected, wait_mqtt_state
 from software.test_runner.docker_container import docker_skip_reason
 from software.src.modules.mqtt_auto_discovery.tests._home_assistant import HomeAssistant, MosquittoBroker, DOCKER_IMAGES
+from software.src.modules.mqtt.generated.mqtt_connection_state_enum import MqttConnectionState
+from software.src.modules.mqtt_auto_discovery.generated.mqtt_auto_discovery_mode_enum import MqttAutoDiscoveryMode
+from software.src.generated.language_enum import Language
 
 CLIENT_NAME = "tf-ha-test"
 RENAMED_CLIENT_NAME = "tf-ha-renamed"
 TOPIC_PREFIX = "tf_ha_test"
 DISCOVERY_PREFIX = "homeassistant"
 
-MODE_DISABLED = 0
-MODE_HOME_ASSISTANT = 2
-
-LANGUAGE_GERMAN = 0
-LANGUAGE_ENGLISH = 1
-
-METER_CLASS_API = 4
-METER_LOCATION_OTHER = 1
 METER_DISPLAY_NAME = "HA Test"
-
-CHARGE_MODE_FAST = 0
-CHARGE_MODE_OFF = 1
 
 CHARGE_MODE_SENSOR_OPTIONS_DE = ["Schnell", "Aus", "PV", "Min + PV", "Min", "Eco", "Eco + PV", "Eco + Min", "Eco + Min + PV", "Standardmodus"]
 CHARGE_MODE_SENSOR_OPTIONS_EN = ["Fast", "Off", "PV", "Min + PV", "Min", "Eco", "Eco + PV", "Eco + Min", "Eco + Min + PV", "Default mode"]
 
-# value_id -> (object_id suffix, fractional digits, unit, device_class)
-DISCOVERABLE_METER_VALUES = {
-    MeterValueID.VoltageL1N:              ("voltage_l1_n", 1, "V", "voltage"),
-    MeterValueID.PowerActiveLSumImExDiff: ("power_active_l_sum_im_ex_diff", 0, "W", "power"),
-    MeterValueID.EnergyActiveLSumImport:  ("energy_active_l_sum_import", 3, "kWh", "energy"),
-    MeterValueID.FrequencyLAvg:           ("frequency_l_avg", 3, "Hz", "frequency"),
-    MeterValueID.StateOfCharge:           ("state_of_charge", 1, "%", "battery"),
-}
-
-# VoltageL1L2 is not in the auto discovery's meter value list and must not create an entity.
-METER_VALUE_IDS = [
-    MeterValueID.VoltageL1N,
-    MeterValueID.VoltageL1L2,
-    MeterValueID.PowerActiveLSumImExDiff,
-    MeterValueID.EnergyActiveLSumImport,
-    MeterValueID.FrequencyLAvg,
-    MeterValueID.StateOfCharge,
-]
-
-# Values are chosen to not be rounding ties.
+# Values for meter_value_ids(). They are chosen to not be rounding ties.
 METER_VALUES = [230.46, 401.2, 1234.56, 12345.67891, 50.01234, 55.27]
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -90,6 +62,33 @@ ha_log_offset = 0
 
 
 # ---- Helpers -----------------------------------------------------------------
+
+def discoverable_meter_values() -> dict[int, tuple[str, int, str, str]]:
+    """value_id -> (object_id suffix, fractional digits, unit, device_class)"""
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
+
+    return {
+        MeterValueID.VoltageL1N:              ("voltage_l1_n", 1, "V", "voltage"),
+        MeterValueID.PowerActiveLSumImExDiff: ("power_active_l_sum_im_ex_diff", 0, "W", "power"),
+        MeterValueID.EnergyActiveLSumImport:  ("energy_active_l_sum_import", 3, "kWh", "energy"),
+        MeterValueID.FrequencyLAvg:           ("frequency_l_avg", 3, "Hz", "frequency"),
+        MeterValueID.StateOfCharge:           ("state_of_charge", 1, "%", "battery"),
+    }
+
+
+def meter_value_ids() -> list[int]:
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
+
+    # VoltageL1L2 is not in the auto discovery's meter value list and must not create an entity.
+    return [
+        MeterValueID.VoltageL1N,
+        MeterValueID.VoltageL1L2,
+        MeterValueID.PowerActiveLSumImExDiff,
+        MeterValueID.EnergyActiveLSumImport,
+        MeterValueID.FrequencyLAvg,
+        MeterValueID.StateOfCharge,
+    ]
+
 
 def get_ha() -> HomeAssistant:
     assert ha is not None
@@ -135,7 +134,7 @@ def set_language(tc: TestContext, language: int) -> None:
 
 
 def meter_unique_id(value_id: int, client_name: str = CLIENT_NAME) -> str:
-    return f"{client_name}-meter_{meter_slot}_{DISCOVERABLE_METER_VALUES[value_id][0]}"
+    return f"{client_name}-meter_{meter_slot}_{discoverable_meter_values()[value_id][0]}"
 
 
 def ha_device_entities(client_name: str = CLIENT_NAME) -> dict[str, dict]:
@@ -249,15 +248,15 @@ def ensure_discovery_enabled(tc: TestContext) -> None:
     """Brings the DUT back to the default state of the suite (in case a previous test failed half-way)."""
     mqtt_cfg = tc.api("mqtt/config")
     if mqtt_cfg["client_name"] != CLIENT_NAME or mqtt_cfg["read_only"] or mqtt_cfg["global_topic_prefix"] != TOPIC_PREFIX:
-        set_auto_discovery(tc, MODE_DISABLED)
+        set_auto_discovery(tc, MqttAutoDiscoveryMode.DISABLED)
         ensure_mqtt_connected(tc, make_mqtt_config())
 
     disco = tc.api("mqtt/auto_discovery_config")
-    if disco["auto_discovery_mode"] != MODE_HOME_ASSISTANT or disco["auto_discovery_prefix"] != DISCOVERY_PREFIX:
-        set_auto_discovery(tc, MODE_HOME_ASSISTANT)
+    if disco["auto_discovery_mode"] != MqttAutoDiscoveryMode.HOME_ASSISTANT or disco["auto_discovery_prefix"] != DISCOVERY_PREFIX:
+        set_auto_discovery(tc, MqttAutoDiscoveryMode.HOME_ASSISTANT)
 
-    if tc.api("system/i18n_config")["language"] != LANGUAGE_GERMAN:
-        set_language(tc, LANGUAGE_GERMAN)
+    if tc.api("system/i18n_config")["language"] != Language.GERMAN:
+        set_language(tc, Language.GERMAN)
 
 
 # ---- Suite -------------------------------------------------------------------
@@ -279,7 +278,10 @@ def suite_setup(tc: TestContext) -> None:
     if not tc.device_type().is_warp() and not tc.device_type().is_wem():
         tc.skip("Unsupported device type")
 
-    tc.require_modules('mqtt', 'mqtt_auto_discovery', 'meters_api')
+    modules = tc.require_modules('mqtt', 'mqtt_auto_discovery', 'meters_api', 'meters')
+    from software.src.modules.meters.generated.meter_class_id_enum import MeterClassID
+    from software.src.modules.meters.generated.meter_location_enum import MeterLocation
+
     meter_slot = tc.find_free_meter_slot()
     if meter_slot < 0:
         tc.skip("No free meter slot")
@@ -289,36 +291,35 @@ def suite_setup(tc: TestContext) -> None:
     original_i18n_config = tc.api("system/i18n_config")
     original_meter_config = tc.api(f"meters/{meter_slot}/config")
 
-    try:
+    if modules.get('charge_manager') and modules.get('cm_networking'):
         original_charge_manager_config = tc.api("charge_manager/config")
         original_charge_mode = tc.api("power_manager/charge_mode")["mode"]
-    except HTTPError as e:
-        if e.code != 404:
-            raise
 
     # Configure everything that requires a reboot first.
     reboot_on_restore = True
     tc.api(f"meters/{meter_slot}/config_update", [
-        METER_CLASS_API,
+        MeterClassID.API,
         {
             "display_name": METER_DISPLAY_NAME,
-            "location": METER_LOCATION_OTHER,
+            "location": MeterLocation.OTHER,
             "excluded": False,
-            "value_ids": METER_VALUE_IDS,
+            "value_ids": meter_value_ids(),
         },
     ])
 
     if original_charge_manager_config is not None and not original_charge_manager_config["enable_charge_manager"]:
         # The charge mode select is only announced if the charge manager is enabled.
         # The charge manager requires at least one charger. Use an unreachable dummy (TEST-NET-1).
+        from software.src.modules.charge_manager.generated.cm_phase_rotation_enum import CMPhaseRotation
+
         cm = dict(original_charge_manager_config)
         cm["enable_charge_manager"] = True
         cm["maximum_available_current"] = max(cm["maximum_available_current"], 32000)
-        cm["chargers"] = [{"host": "192.0.2.1", "name": "Dummy", "rot": 0, "uid": 0}]
+        cm["chargers"] = [{"host": "192.0.2.1", "name": "Dummy", "rot": CMPhaseRotation.UNKNOWN, "uid": 0}]
         tc.api("charge_manager/config_update", cm)
 
     # Disable discovery before switching the broker: Otherwise we would clear the discovery topics on the original broker.
-    set_auto_discovery(tc, MODE_DISABLED)
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.DISABLED)
 
     tc.reboot()
 
@@ -336,9 +337,9 @@ def suite_setup(tc: TestContext) -> None:
     ha.onboard()
     ha.add_mqtt_integration("127.0.0.1", broker_port)
 
-    set_language(tc, LANGUAGE_GERMAN)
+    set_language(tc, Language.GERMAN)
     ensure_mqtt_connected(tc, make_mqtt_config())
-    set_auto_discovery(tc, MODE_HOME_ASSISTANT)
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.HOME_ASSISTANT)
 
     tc.api(f"meters/{meter_slot}/update", METER_VALUES)
 
@@ -346,6 +347,8 @@ def suite_setup(tc: TestContext) -> None:
 
 
 def setup(tc: TestContext) -> None:
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
+
     ensure_discovery_enabled(tc)
     wait_for_ha_entities(tc, {meter_unique_id(MeterValueID.VoltageL1N)})
     mark_ha_log()
@@ -366,14 +369,14 @@ def test_all_announced_entities_created(tc: TestContext) -> None:
 
 
 def test_meter_entities(tc: TestContext) -> None:
-    entities = wait_for_ha_entities(tc, {meter_unique_id(vid) for vid in DISCOVERABLE_METER_VALUES})
+    entities = wait_for_ha_entities(tc, {meter_unique_id(vid) for vid in discoverable_meter_values()})
 
     # Only the values the auto discovery knows are announced.
     meter_prefix = f"{CLIENT_NAME}-meter_{meter_slot}_"
-    tc.assert_eq(sorted(meter_unique_id(vid) for vid in DISCOVERABLE_METER_VALUES),
+    tc.assert_eq(sorted(meter_unique_id(vid) for vid in discoverable_meter_values()),
                  sorted(uid for uid in entities if uid.startswith(meter_prefix)))
 
-    for vid, (_, digits, unit, device_class) in DISCOVERABLE_METER_VALUES.items():
+    for vid, (_, digits, unit, device_class) in discoverable_meter_values().items():
         entity_id = entities[meter_unique_id(vid)]["entity_id"]
         attributes = ha_state(tc, entity_id)["attributes"]
         tc.assert_eq(unit, attributes.get("unit_of_measurement"))
@@ -384,14 +387,15 @@ def test_meter_entities(tc: TestContext) -> None:
 
 
 def test_meter_values(tc: TestContext) -> None:
-    entities = wait_for_ha_entities(tc, {meter_unique_id(vid) for vid in DISCOVERABLE_METER_VALUES})
+    entities = wait_for_ha_entities(tc, {meter_unique_id(vid) for vid in discoverable_meter_values()})
+    value_ids = meter_value_ids()
 
     for values in (METER_VALUES, [v * 2 for v in METER_VALUES]):
         tc.api(f"meters/{meter_slot}/update", values)
 
-        for vid, (_, digits, _, _) in DISCOVERABLE_METER_VALUES.items():
+        for vid, (_, digits, _, _) in discoverable_meter_values().items():
             entity_id = entities[meter_unique_id(vid)]["entity_id"]
-            expected = round(values[METER_VALUE_IDS.index(vid)], digits)
+            expected = round(values[value_ids.index(vid)], digits)
 
             def check() -> None:
                 state = ha_state(tc, entity_id)["state"]
@@ -429,31 +433,33 @@ def test_charge_mode_select(tc: TestContext) -> None:
     if original_charge_manager_config is None:
         tc.skip("No charge manager")
 
+    from software.src.modules.cm_networking.generated.config_charge_mode_enum import ConfigChargeMode
+
     entity_id = entity_id_of(tc, charge_mode_select_id())
     supported = tc.api("charge_manager/supported_charge_modes")
-    tc.assert_in(supported, CHARGE_MODE_FAST)
-    tc.assert_in(supported, CHARGE_MODE_OFF)
+    tc.assert_in(supported, ConfigChargeMode.FAST)
+    tc.assert_in(supported, ConfigChargeMode.OFF)
 
     def wait_state(option: str) -> None:
         tc.wait_for(lambda: tc.assert_eq(option, ha_state(tc, entity_id)["state"]), timeout=15, poll_delay=0.5)
 
-    tc.api("power_manager/charge_mode_update", {"mode": CHARGE_MODE_FAST})
+    tc.api("power_manager/charge_mode_update", {"mode": ConfigChargeMode.FAST})
     wait_state("Schnell")
     tc.assert_eq(["Schnell", "Aus"], ha_state(tc, entity_id)["attributes"]["options"])
 
     # Home Assistant -> DUT
     get_ha().call_service("select", "select_option", {"entity_id": entity_id, "option": "Aus"})
-    tc.wait_for(lambda: tc.assert_eq(CHARGE_MODE_OFF, tc.api("power_manager/charge_mode")["mode"]), timeout=15, poll_delay=0.5)
+    tc.wait_for(lambda: tc.assert_eq(ConfigChargeMode.OFF, tc.api("power_manager/charge_mode")["mode"]), timeout=15, poll_delay=0.5)
     wait_state("Aus")
 
     get_ha().call_service("select", "select_option", {"entity_id": entity_id, "option": "Schnell"})
-    tc.wait_for(lambda: tc.assert_eq(CHARGE_MODE_FAST, tc.api("power_manager/charge_mode")["mode"]), timeout=15, poll_delay=0.5)
+    tc.wait_for(lambda: tc.assert_eq(ConfigChargeMode.FAST, tc.api("power_manager/charge_mode")["mode"]), timeout=15, poll_delay=0.5)
     wait_state("Schnell")
 
     # DUT -> Home Assistant
-    tc.api("power_manager/charge_mode_update", {"mode": CHARGE_MODE_OFF})
+    tc.api("power_manager/charge_mode_update", {"mode": ConfigChargeMode.OFF})
     wait_state("Aus")
-    tc.api("power_manager/charge_mode_update", {"mode": CHARGE_MODE_FAST})
+    tc.api("power_manager/charge_mode_update", {"mode": ConfigChargeMode.FAST})
     wait_state("Schnell")
 
     assert_no_ha_problems(tc)
@@ -462,6 +468,8 @@ def test_charge_mode_select(tc: TestContext) -> None:
 def test_read_only_makes_commands_unavailable(tc: TestContext) -> None:
     if original_charge_manager_config is None:
         tc.skip("No charge manager")
+
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
 
     select_entity = entity_id_of(tc, charge_mode_select_id())
     sensor_entity = entity_id_of(tc, meter_unique_id(MeterValueID.VoltageL1N))
@@ -481,6 +489,8 @@ def test_read_only_makes_commands_unavailable(tc: TestContext) -> None:
 
 
 def test_language(tc: TestContext) -> None:
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
+
     uid = meter_unique_id(MeterValueID.VoltageL1N)
     entity_id = entity_id_of(tc, uid)
 
@@ -490,13 +500,15 @@ def test_language(tc: TestContext) -> None:
     wait_name(f"Zähler {METER_DISPLAY_NAME} Spannung")
 
     if original_charge_manager_config is not None:
-        tc.api("power_manager/charge_mode_update", {"mode": CHARGE_MODE_FAST})
+        from software.src.modules.cm_networking.generated.config_charge_mode_enum import ConfigChargeMode
+
+        tc.api("power_manager/charge_mode_update", {"mode": ConfigChargeMode.FAST})
 
     # Changing the language during a running announcement pass is not supported.
     wait_for_announcement_settled(tc)
 
     try:
-        set_language(tc, LANGUAGE_ENGLISH)
+        set_language(tc, Language.ENGLISH)
         wait_name(f"Meter {METER_DISPLAY_NAME} Voltage")
 
         if original_charge_manager_config is not None:
@@ -510,7 +522,7 @@ def test_language(tc: TestContext) -> None:
 
         wait_for_announcement_settled(tc)
     finally:
-        set_language(tc, LANGUAGE_GERMAN)
+        set_language(tc, Language.GERMAN)
 
     wait_name(f"Zähler {METER_DISPLAY_NAME} Spannung")
 
@@ -529,10 +541,10 @@ def test_disable_removes_entities(tc: TestContext) -> None:
     expected = set(announced_entities())
     wait_for_ha_entities(tc, expected)
 
-    set_auto_discovery(tc, MODE_DISABLED)
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.DISABLED)
     wait_for_no_ha_entities(tc)
 
-    set_auto_discovery(tc, MODE_HOME_ASSISTANT)
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.HOME_ASSISTANT)
     wait_for_ha_entities(tc, expected)
 
     assert_no_ha_problems(tc)
@@ -543,10 +555,10 @@ def test_prefix_change(tc: TestContext) -> None:
     wait_for_ha_entities(tc, expected)
 
     # Home Assistant only listens to the default prefix.
-    set_auto_discovery(tc, MODE_HOME_ASSISTANT, "tf_ha_other_prefix")
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.HOME_ASSISTANT, "tf_ha_other_prefix")
     wait_for_no_ha_entities(tc)
 
-    set_auto_discovery(tc, MODE_HOME_ASSISTANT)
+    set_auto_discovery(tc, MqttAutoDiscoveryMode.HOME_ASSISTANT)
     wait_for_ha_entities(tc, expected)
 
     assert_no_ha_problems(tc)
@@ -578,6 +590,7 @@ def test_client_name_change(tc: TestContext) -> None:
 
 def test_reannounce_after_broker_restart(tc: TestContext) -> None:
     global mqtt_helper
+    from software.src.modules.meters.generated.meter_value_id import MeterValueID
 
     expected = set(announced_entities())
     tc.assert_gt(0, len(expected))
@@ -601,7 +614,7 @@ def test_reannounce_after_broker_restart(tc: TestContext) -> None:
     # Values reach Home Assistant again. (Losing the broker connection is logged as warning, don't check the log here.)
     entity_id = entity_id_of(tc, meter_unique_id(MeterValueID.VoltageL1N))
     tc.api(f"meters/{meter_slot}/update", [v + 1 for v in METER_VALUES])
-    expected_voltage = round(METER_VALUES[METER_VALUE_IDS.index(MeterValueID.VoltageL1N)] + 1, 1)
+    expected_voltage = round(METER_VALUES[meter_value_ids().index(MeterValueID.VoltageL1N)] + 1, 1)
     def check() -> None:
         state = ha_state(tc, entity_id)["state"]
         try:
@@ -641,7 +654,7 @@ def suite_teardown(tc: TestContext) -> None:
     # Disable discovery first: Restoring the MQTT config (and with it the client name) must not
     # announce entities with the test's client name to the original broker.
     if original_auto_discovery_config is not None:
-        restore("mqtt/auto_discovery_config_update", {"auto_discovery_mode": MODE_DISABLED, "auto_discovery_prefix": DISCOVERY_PREFIX})
+        restore("mqtt/auto_discovery_config_update", {"auto_discovery_mode": MqttAutoDiscoveryMode.DISABLED, "auto_discovery_prefix": DISCOVERY_PREFIX})
 
     if original_i18n_config is not None:
         restore("system/i18n_config_update", original_i18n_config)
@@ -653,7 +666,7 @@ def suite_teardown(tc: TestContext) -> None:
         # Does not restore the original password...
         restore("mqtt/config_update", original_mqtt_config)
         if not original_mqtt_config["enable_mqtt"]:
-            wait_mqtt_state(tc, CONN_NOT_CONFIGURED)
+            wait_mqtt_state(tc, MqttConnectionState.NOT_CONFIGURED)
 
     if reboot_on_restore:
         if original_meter_config is not None:

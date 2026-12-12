@@ -880,10 +880,12 @@ def clear_generated_files_index():
     except FileNotFoundError:
         pass
 
+GENERATED_DIR_GLOBS = ['src/generated/*', 'src/modules/*/generated/*', 'web/src/generated/*', 'web/src/modules/*/generated/*']
+
 def remove_all_generated_files():
     generated_files = get_generated_files_index()
 
-    for generated_file in sorted(list(generated_files.keys()) + glob.glob('src/modules/*/generated/*') + glob.glob('web/src/modules/*/generated/*')):
+    for generated_file in sorted(list(generated_files.keys()) + [x for pattern in GENERATED_DIR_GLOBS for x in glob.glob(pattern)]):
         if os.path.split(generated_file)[-1] == '__pycache__':
             continue
 
@@ -897,7 +899,7 @@ def remove_all_generated_files():
 def remove_stale_generated_files():
     generated_files = get_generated_files_index()
 
-    for generated_file in sorted(glob.glob('src/modules/*/generated/*') + glob.glob('web/src/modules/*/generated/*')):
+    for generated_file in sorted([x for pattern in GENERATED_DIR_GLOBS for x in glob.glob(pattern)]):
         generated_file = generated_file.replace('\\', '/')
 
         if os.path.split(generated_file)[-1] == '__pycache__':
@@ -927,9 +929,9 @@ def check_generated_files():
             print(f'Warning: Previously generated file {generated_file} was modified', file=sys.stderr)
 
 def handle_build_cache():
-    workspace_dir = env.subst('$PROJECT_WORKSPACE_DIR')
-    build_cache_dir = os.path.join(workspace_dir, 'build_cache')
-    build_cache_limit = env.GetProjectOption("custom_build_cache_limit", None)  # < 0: disable, = 0: unlimited, > 0: drop when over this limit in byte, default: 1 GiB
+    workspace_dir = pathlib.Path(env.subst('$PROJECT_WORKSPACE_DIR'))
+    build_cache_dir = workspace_dir / 'build_cache'
+    build_cache_limit = env.GetProjectOption("custom_build_cache_limit", None)  # < 0: disable, = 0: unlimited, > 0: drop least recently used entries when over this limit in byte, default: 1 GiB
 
     if build_cache_limit == None:
         build_cache_limit = 1024 * 1024 * 1024
@@ -945,30 +947,60 @@ def handle_build_cache():
             pass
     elif build_cache_limit > 0:
         build_cache_size = 0
+        build_cache_entries = []  # (mtime, size, path)
 
         try:
-            for root, dirs, files in os.walk(build_cache_dir):
-                for name in dirs + files:
-                    build_cache_size += os.path.getsize(os.path.join(root, name))
+            build_cache_subdirs = [x for x in build_cache_dir.iterdir() if x.is_dir()]
         except FileNotFoundError:
-            pass
+            build_cache_subdirs = []
 
-        print(f'Build cache is {int(build_cache_size / build_cache_limit * 100)}% in use')
+        for build_cache_subdir in build_cache_subdirs:
+            for root, dirs, files in build_cache_subdir.walk():
+                for name in files:
+                    path = root / name
 
-        if build_cache_size > build_cache_limit:
-            print('Dropping build cache')
+                    try:
+                        st = path.lstat()
+                    except FileNotFoundError:
+                        continue
 
-            try:
-                shutil.rmtree(build_cache_dir)
-            except FileNotFoundError:
-                pass
+                    build_cache_size += st.st_size
+
+                    # SCons updates the mtime of a cache entry on every cache hit, so the mtime is the last time the entry was used
+                    build_cache_entries.append((st.st_mtime, st.st_size, path))
+
+        def format_size(size):
+            return f'{int(size / build_cache_limit * 100)}% ({size / 1024 / 1024:.1f} MiB)'
+
+        if build_cache_limit > build_cache_size:
+            print(f'Build cache is {format_size(build_cache_size)} in use')
+        else:
+            build_cache_target = build_cache_limit * 0.9
+            build_cache_size_before = build_cache_size
+            build_cache_size_after = build_cache_size
+
+            for _, size, path in sorted(build_cache_entries, key=lambda x: x[0]):
+                if build_cache_size_after <= build_cache_target:
+                    break
+
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    print(f'Warning: Could not remove build cache entry {path}: {e}', file=sys.stderr)
+                    continue
+
+                build_cache_size_after -= size
+
+            print(f'Build cache was {format_size(build_cache_size_before)} in use before, now is {format_size(build_cache_size_after)} in use')
 
     else:
         print('Build cache is unlimited')
 
     if build_cache_limit >= 0:
-        os.makedirs(build_cache_dir, exist_ok=True)
-        env.CacheDir(build_cache_dir)
+        build_cache_dir.mkdir(parents=True, exist_ok=True)
+        env.CacheDir(str(build_cache_dir))
 
 def main():
     if env.IsCleanTarget():
@@ -2106,23 +2138,28 @@ def main():
                     print('    "{}",'.format(dicts[lang].inserted(x)))
 
     # Generate enums
+    def generate_enums(directory, backend_module):
+        for filename in os.listdir(directory):
+            if not filename.endswith(".enum"):
+                continue
+
+            try:
+                enum_name, enum_type, enum_values, enum_comments = util.parse_enum_spec(os.path.join(directory, filename))
+            except Exception as e:
+                print(f'Error: {e}')
+                sys.exit(1)
+
+            util.generate_enum(filename, backend_module, enum_name, enum_type, enum_values, ''.join(enum_comments))
+
+    generate_enums('src', None)
+
     for backend_module in backend_modules:
         mod_path = os.path.join('src', 'modules', backend_module.under)
 
         if not os.path.exists(mod_path) or not os.path.isdir(mod_path):
             print("Backend module {} not found.".format(backend_module.space))
         else:
-            for filename in os.listdir(mod_path):
-                if not filename.endswith(".enum"):
-                    continue
-
-                try:
-                    enum_name, enum_type, enum_values, enum_comments = util.parse_enum_spec(os.path.join(mod_path, filename))
-                except Exception as e:
-                    print(f'Error: {e}')
-                    sys.exit(1)
-
-                util.generate_enum(filename, backend_module, enum_name, enum_type, enum_values, ''.join(enum_comments))
+            generate_enums(mod_path, backend_module)
 
     # Generate unions
     for backend_module in backend_modules:

@@ -24,7 +24,6 @@ from software.test_runner.testbox.testbox import TestBox
 from software.src.modules.modbus_tcp.tests.modbus_constants import (
     AUTOSTART_BUTTON_SLOT,
     BENDER_FIRMWARE_VERSION,
-    BENDER_TABLE,
     CHARGER_NOT_PLUGGED_IN,
     CHARGE_STATE_OBSERVATION_S,
     EVSE_V2_MIN_VERSION,
@@ -44,7 +43,6 @@ from software.src.modules.modbus_tcp.tests.modbus_constants import (
     KEBA_STATION_DISABLED,
     KEBA_STATION_ENABLED,
     KEBA_STATION_ENABLE_HOLDING_REGISTER,
-    KEBA_TABLE,
     KEBA_TEST_CURRENT_MA,
     KEBA_TEST_ENERGY_LIMIT,
     METER_PHASE_CURRENT_INDEX,
@@ -64,6 +62,7 @@ from software.src.modules.modbus_tcp.tests.modbus_constants import (
     PHASE_CONTROL_READY,
     PHASE_SWITCH_TIMEOUT_S,
     SINGLE_PHASE,
+    STATE_C_REENTRY_TIMEOUT_S,
     THREE_PHASE,
     UINT16_BITS,
     UINT16_MAX,
@@ -88,7 +87,6 @@ from software.src.modules.modbus_tcp.tests.modbus_constants import (
     WARP_PHASE_COUNT_INPUT_REGISTER,
     WARP_PHASE_REQUEST_HOLDING_REGISTER,
     WARP_REBOOT_HOLDING_REGISTER,
-    WARP_TABLE,
     WARP_UNMAPPED_COIL,
     WARP_UNMAPPED_HOLDING_REGISTER,
     WATT_HOURS_PER_KWH,
@@ -100,6 +98,7 @@ from software.src.modules.modbus_tcp.tests.modbus_reader import (
     read_all_regs,
     unpack_registers,
 )
+from software.src.modules.modbus_tcp.generated.register_table_enum import RegisterTable
 
 
 def decode_device_uid(uid):
@@ -224,7 +223,7 @@ def restore_modbus_slot_currents(tc, client, config, original_currents):
         return
 
     # WARP can restore the exact mA limit, including values Bender cannot express in whole amps.
-    start_modbus_listener(tc, client, {**config, 'table': WARP_TABLE}, writes_enabled=True)
+    start_modbus_listener(tc, client, {**config, 'table': RegisterTable.WARP}, writes_enabled=True)
     wait_for_warp(tc, client)
     current, release_current = original_currents
     # Holding register 1000 restores charge release, followed by the current limit at 1002.
@@ -381,7 +380,7 @@ def assert_meter_value(tc, expected, actual, tolerance):
 
 def test_warp_registers(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'meter', 'meter_phases', 'meter_all_values'),
         required_modules=('charge_tracker',),
         send_illegal_data_address=True,
@@ -395,7 +394,7 @@ def test_warp_registers(tc: TestContext):
 
 def test_warp_read_only(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE, required_features=('evse',), ignore_writes=False,
+        tc, RegisterTable.WARP, required_features=('evse',), ignore_writes=False,
     ) as session:
         wait_for_warp(tc, session.client)
         regs = build_register_readers(tc, session.client, WARP_REGISTER_MAP)
@@ -405,7 +404,7 @@ def test_warp_read_only(tc: TestContext):
 def test_warp_charge_control(tc: TestContext):
     testbox = tc.get_testbox()
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'meter'),
         required_modules=('charge_tracker',),
         testbox=testbox,
@@ -420,8 +419,9 @@ def test_warp_charge_control(tc: TestContext):
 
 def test_warp_nfc(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'nfc'),
+        required_modules=('nfc_injection',),
         writes_enabled=True,
         send_illegal_data_address=True,
     ) as session:
@@ -532,7 +532,7 @@ def verify_warp_read_only(tc, client, regs):
 def test_warp_address_handling(tc: TestContext):
     for strict in (True, False):
         with modbus_session(
-            tc, WARP_TABLE,
+            tc, RegisterTable.WARP,
             required_features=('evse',),
             send_illegal_data_address=strict,
             ignore_writes=False,
@@ -581,7 +581,7 @@ def test_warp_address_handling(tc: TestContext):
 
 def test_warp_partial_holding_writes(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'nfc'),
         writes_enabled=True,
         send_illegal_data_address=True,
@@ -670,7 +670,7 @@ def verify_warp_charge_control(tc, client, testbox, regs):
         wait_for_slot_current(tc, MODBUS_RELEASE_SLOT, NO_CURRENT_LIMIT_MA)
         tc.wait_for(lambda: tc.assert_eq(current, holding['allowed_current']()))
         tc.wait_for(partial(verify_slots, tc, inputs['slots']))
-        tc.wait_for(lambda: tc.assert_eq(iec_state, inputs['iec_state']()))
+        tc.wait_for(lambda: tc.assert_eq(iec_state, inputs['iec_state']()), timeout=STATE_C_REENTRY_TIMEOUT_S)
 
     # The deprecated charge-release register interprets even a current-limit value as a flag.
     for value, enabled_current, iec_state in (
@@ -683,7 +683,7 @@ def verify_warp_charge_control(tc, client, testbox, regs):
         wait_for_slot_current(tc, MODBUS_RELEASE_SLOT, enabled_current)
         tc.wait_for(lambda: tc.assert_eq(enabled_current, holding['enable_charging_deprecated']()))
         tc.wait_for(partial(verify_slots, tc, inputs['slots']))
-        tc.wait_for(lambda: tc.assert_eq(iec_state, inputs['iec_state']()))
+        tc.wait_for(lambda: tc.assert_eq(iec_state, inputs['iec_state']()), timeout=STATE_C_REENTRY_TIMEOUT_S)
 
     # Coil 1001 toggles the autostart button slot between blocked (0 mA) and released (32 A).
     try:
@@ -751,7 +751,7 @@ def verify_warp_nfc(tc, client, inputs):
 
 def test_warp_button(tc: TestContext):
     testbox = tc.get_testbox()
-    with modbus_session(tc, WARP_TABLE, required_features=('evse',), testbox=testbox) as session:
+    with modbus_session(tc, RegisterTable.WARP, required_features=('evse',), testbox=testbox) as session:
         client = session.client
         verify_button = partial(verify_warp_button, tc, client)
 
@@ -788,7 +788,7 @@ def test_warp_shutdown_input(tc: TestContext):
     if not EVSE_V2_MIN_VERSION <= version < EVSE_V4_MIN_VERSION:
         tc.skip('Requires a WARP2 or WARP3 shutdown input')
     testbox = tc.get_testbox()
-    with modbus_session(tc, WARP_TABLE, required_features=('evse',), testbox=testbox) as session:
+    with modbus_session(tc, RegisterTable.WARP, required_features=('evse',), testbox=testbox) as session:
         client = session.client
         closed = testbox.is_gpio_shutdown_closed()
         verify_input = partial(verify_warp_shutdown_input, tc, client)
@@ -809,7 +809,7 @@ def test_warp_general_purpose_io(tc: TestContext):
         tc.skip('Missing features: evse_gp_output')
     testbox = tc.get_testbox()
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'evse_gp_output'),
         testbox=testbox,
         writes_enabled=True,
@@ -841,7 +841,7 @@ def verify_warp_gp_output(tc, client, testbox, output_api, high_impedance):
 
 def test_warp_indicator_led(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse',),
         required_modules=('evse_led',),
         writes_enabled=True,
@@ -910,12 +910,13 @@ def test_phase_switch_control_available(tc: TestContext):
 
 def test_warp_phase_switch(tc: TestContext):
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'phase_switch'),
         required_modules=('power_manager',),
         writes_enabled=True,
     ) as session:
         client = session.client
+        tc.wait_for_evse_phases_settled()
         # External control code 0 means ready; toggle between single- and three-phase charging.
         if not phase_switch_control_available(tc):
             tc.skip('External phase control is not available')
@@ -960,9 +961,9 @@ def switch_warp_phases(tc, client, phases, *, verify_switching=False):
 def test_warp_nfc_charge_actions(tc: TestContext):
     testbox = tc.get_testbox()
     with modbus_session(
-        tc, WARP_TABLE,
+        tc, RegisterTable.WARP,
         required_features=('evse', 'nfc'),
-        required_modules=('charge_authorization', 'charge_tracker', 'users'),
+        required_modules=('charge_authorization', 'charge_tracker', 'nfc_injection', 'users'),
         testbox=testbox,
         writes_enabled=True,
     ) as session:
@@ -1037,7 +1038,7 @@ def wait_for_charge_end(tc):
 
 
 def test_warp_reboot(tc: TestContext):
-    with modbus_session(tc, WARP_TABLE, required_features=('evse',), writes_enabled=True) as session:
+    with modbus_session(tc, RegisterTable.WARP, required_features=('evse',), writes_enabled=True) as session:
         client = session.client
         read_uptime = wait_for_warp(tc, client)
         # Start from at least 15 seconds of uptime so a successful reboot is distinguishable.
@@ -1058,7 +1059,7 @@ def test_warp_meter_reset(tc: TestContext):
     if os.environ.get('MODBUS_TCP_TEST_ALLOW_METER_RESET') != '1':
         tc.skip('Set MODBUS_TCP_TEST_ALLOW_METER_RESET=1 to clear the test meter relative energy')
     with modbus_session(
-        tc, WARP_TABLE, required_features=('evse', 'meter'), writes_enabled=True,
+        tc, RegisterTable.WARP, required_features=('evse', 'meter'), writes_enabled=True,
     ) as session:
         client = session.client
         wait_for_warp(tc, client)
@@ -1087,7 +1088,7 @@ def verify_warp_relative_energy(tc, client):
 def test_keba(tc: TestContext):
     testbox = tc.get_testbox()
     with modbus_session(
-        tc, KEBA_TABLE,
+        tc, RegisterTable.KEBA,
         required_features=('evse', 'meter', 'meter_all_values'),
         required_modules=('charge_limits',),
         testbox=testbox,
@@ -1095,6 +1096,7 @@ def test_keba(tc: TestContext):
         ignore_writes=True,
     ) as session:
         client = session.client
+        tc.wait_for_evse_phases_settled()
         verify_register_blocks(tc, client, KEBA_REGISTER_MAP)
         holding = build_register_readers(tc, client, KEBA_REGISTER_MAP)['holding']
 
@@ -1128,13 +1130,8 @@ def test_keba(tc: TestContext):
         tc.wait_for(lambda: tc.assert_eq(0, holding['rfid_tag']()))
         tc.wait_for(lambda: tc.assert_eq(0, holding['charged_energy']()))
         can_switch = 'phase_switch' in features
-        read_phases = holding['phase_switching_state_read']
         if can_switch:
-            # The readback is the actual phase count, not the KEBA write flag.
-            phases = tc.wait_for(lambda: tc.assert_in((SINGLE_PHASE, THREE_PHASE), read_phases()))
-            tc.wait_for(lambda: tc.assert_eq(phases == THREE_PHASE, tc.api('power_manager/low_level_state/is_3phase')))
-        else:
-            phases = read_phases()
+            tc.wait_for(partial(verify_keba_phase_readback, tc, holding['phase_switching_state_read']))
 
         # KEBA state 3 is IEC C; cable state 7 means connected at both ends and locked.
         testbox.set_cp('C')
@@ -1143,8 +1140,11 @@ def test_keba(tc: TestContext):
         tc.wait_for(lambda: tc.assert_eq(0, holding['error_code']()))
         testbox.set_cp('A')
         tc.wait_for(lambda: tc.assert_eq(1, holding['charging_state']()))  # Back to IEC A.
+        # Wait for the charge tracker to also clear the current charge
+        tc.wait_for(lambda: tc.assert_eq(-1, tc.api('charge_tracker/current_charge/user_id')))
+        tc.wait_for(lambda: tc.assert_eq(0, tc.api('charge_limits/state/start_timestamp_ms')))
 
-        verify_keba_writes(tc, client, holding, can_switch, phases)
+        verify_keba_writes(tc, client, holding, can_switch)
 
 
 def verify_keba_meter_values(tc, holding):
@@ -1160,12 +1160,18 @@ def verify_keba_meter_values(tc, holding):
         tc.assert_epsilon(meter_values[27] * 10, 1, holding['power_factor']())
 
 
-def verify_keba_writes(tc, client, holding, can_switch, phases):
+def verify_keba_phase_readback(tc, read_phases):
+    expected = THREE_PHASE if tc.api('power_manager/low_level_state/is_3phase') else SINGLE_PHASE
+    return tc.assert_eq(expected, read_phases())
+
+
+def verify_keba_writes(tc, client, holding, can_switch):
     energy_api = 'charge_limits/active_limits/energy_wh'
+    phase_request_api = 'power_manager/external_control/phases_wanted'
     energy = tc.api(energy_api)
     write = partial(write_keba_register, tc, client)
     check_slots = partial(check_keba_slots, tc)
-    other_phases = SINGLE_PHASE if phases == THREE_PHASE else THREE_PHASE
+    read_phases = holding['phase_switching_state_read']
 
     # Both Modbus slots default to 32000 mA (no restriction below 32 A).
     tc.wait_for(lambda: check_slots(NO_CURRENT_LIMIT_MA, NO_CURRENT_LIMIT_MA))
@@ -1175,14 +1181,19 @@ def verify_keba_writes(tc, client, holding, can_switch, phases):
     write(KEBA_ENERGY_LIMIT_HOLDING_REGISTER, KEBA_TEST_ENERGY_LIMIT)
     write(KEBA_STATION_ENABLE_HOLDING_REGISTER, KEBA_STATION_DISABLED)
     if can_switch:
-        write(KEBA_PHASE_REQUEST_HOLDING_REGISTER, KEBA_PHASE_REQUEST_VALUES[other_phases])
+        requested_phases = tc.api(phase_request_api)
+        ignored_phases = SINGLE_PHASE if requested_phases == THREE_PHASE else THREE_PHASE
+        write(KEBA_PHASE_REQUEST_HOLDING_REGISTER, KEBA_PHASE_REQUEST_VALUES[ignored_phases])
     # The write handler primes the feature cache: KEBA reports 3 with phase switching, 0 without it.
     tc.wait_for(lambda: tc.assert_eq(3 if can_switch else 0, holding['phase_switching_source_read']()))
     # Three writes are unconditional, and the phase request is the optional fourth.
     tc.wait_for(lambda: tc.assert_eq(ignored + 3 + int(can_switch), tc.api(ignored_api)))
     tc.wait_for(lambda: check_slots(NO_CURRENT_LIMIT_MA, NO_CURRENT_LIMIT_MA))
     tc.wait_for(lambda: tc.assert_eq(energy, tc.api(energy_api)))
-    tc.wait_for(lambda: tc.assert_eq(phases, holding['phase_switching_state_read']()))
+    if can_switch:
+        # The EVSE can change the physical phase count independently of the external request.
+        tc.wait_for(lambda: tc.assert_eq(requested_phases, tc.api(phase_request_api)))
+        tc.wait_for(partial(verify_keba_phase_readback, tc, read_phases))
 
     enable_writes(tc, client, holding['charging_state'])
     tc.wait_for(lambda: check_slots(NO_CURRENT_LIMIT_MA, NO_CURRENT_LIMIT_MA))
@@ -1203,7 +1214,8 @@ def verify_keba_writes(tc, client, holding, can_switch, phases):
     if not can_switch or not phase_switch_control_available(tc):
         return
 
-    read_phases = holding['phase_switching_state_read']
+    phases = tc.wait_for(partial(verify_keba_phase_readback, tc, read_phases))
+    other_phases = SINGLE_PHASE if phases == THREE_PHASE else THREE_PHASE
 
     try:
         write(KEBA_PHASE_REQUEST_HOLDING_REGISTER, KEBA_PHASE_REQUEST_VALUES[other_phases])
@@ -1233,7 +1245,7 @@ def wait_for_keba_phases(tc, read_phases, expected):
 
 def test_bender(tc: TestContext):
     with modbus_session(
-        tc, BENDER_TABLE, required_features=('evse', 'meter_all_values'), restore_slot_currents=True,
+        tc, RegisterTable.BENDER, required_features=('evse', 'meter_all_values'), restore_slot_currents=True,
     ) as session:
         client = session.client
         verify_register_blocks(tc, client, BENDER_REGISTER_MAP)
@@ -1290,8 +1302,8 @@ def test_compatibility_table_exceptions(tc: TestContext):
     # Bender zero-fills gaps even in strict mode; KEBA rejects them.
     bender_version_words = list(struct.unpack('>2H', BENDER_FIRMWARE_VERSION.encode('ascii')))
     tables = (
-        (BENDER_TABLE, 'Bender', 100, bender_version_words, 102, False),
-        (KEBA_TABLE, 'KEBA', 1018, u32_words(KEBA_FIRMWARE_VERSION), 1022, True),
+        (RegisterTable.BENDER, 'Bender', 100, bender_version_words, 102, False),
+        (RegisterTable.KEBA, 'KEBA', 1018, u32_words(KEBA_FIRMWARE_VERSION), 1022, True),
     )
     for table, table_name, version_address, version, gap, reject_gap_read in tables:
         with modbus_session(

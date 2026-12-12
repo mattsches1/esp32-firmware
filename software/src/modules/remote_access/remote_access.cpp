@@ -446,19 +446,14 @@ void RemoteAccess::setup()
     api.restorePersistentConfig("remote_access/config", &config);
     initialized = true;
 
-    if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
-        task_scheduler.scheduleOnce([this] {
-            const uint32_t reg_min = config.get("service_token_timestamp_minutes")->asUint();
-            const uint32_t now_min = rtc.timestamp_minutes();
-            if (reg_min != 0) {
-                const uint32_t deadline_min = reg_min + 24 * 60;
-                if (now_min >= deadline_min) {
-                    schedule_service_token_removal(0_ms);
-                } else {
-                    const uint32_t remaining_min = deadline_min - now_min;
-                    schedule_service_token_removal(millis_t(static_cast<int64_t>(remaining_min * 60 * 1000)));
-                }
-            }
+    const uint32_t reg_min = config.get("service_token_timestamp_minutes")->asUint();
+    if (!get_service_token_user_uuid().isEmpty() && reg_min != 0) {
+        this->service_token_removal_task_id = task_scheduler.scheduleWhenClockSynced([this, reg_min] {
+            this->service_token_removal_task_id = 0;
+
+            const minutes_t deadline = minutes_t{reg_min} + 24_h;
+            const minutes_t now{rtc.timestamp_minutes()};
+            schedule_service_token_removal(std::max(deadline - now, 0_min));
         });
     }
 
@@ -897,7 +892,7 @@ WebServerRequestReturnProtect RemoteAccess::handle_service_token_register(WebSer
     this->management_request_allowed = false;
     authorization_token = AuthorizationToken{};
 
-    if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
+    if (!get_service_token_user_uuid().isEmpty()) {
         struct timeval now;
         if (rtc.clock_synced(&now)) {
             config.get("service_token_timestamp_minutes")->updateUint(static_cast<uint32_t>(now.tv_sec / 60));
@@ -1102,28 +1097,38 @@ void RemoteAccess::schedule_service_token_removal(millis_t delay)
 }
 
 
+const String &RemoteAccess::get_service_token_user_uuid() const
+{
+    return config.get("service_token_user_uuid")->asString();
+}
+
+Option<uint8_t> RemoteAccess::get_service_token_user_id() const
+{
+    const String &uuid = get_service_token_user_uuid();
+    if (uuid.isEmpty()) {
+        return {};
+    }
+
+    for (const auto &user : config.get("users")) {
+        if (user.get("uuid")->asString() == uuid) {
+            return user.get("id")->asUint8();
+        }
+    }
+    return {};
+}
+
 void RemoteAccess::remove_service_token_user()
 {
     logger.printfln("Removing service token user");
     this->service_token_removal_task_id = 0;
 
-    const String service_uuid = config.get("service_token_user_uuid")->asString();
-    if (service_uuid.isEmpty()) {
+    if (get_service_token_user_uuid().isEmpty()) {
         this->service_token_removal_attempts = 0;
         return;
     }
 
-    uint8_t user_id = 0;
-    bool found = false;
-    for (const auto &user : config.get("users")) {
-        if (user.get("uuid")->asString() == service_uuid) {
-            user_id = user.get("id")->asUint8();
-            found = true;
-            break;
-        }
-    }
-
-    if (found) {
+    uint8_t user_id;
+    if (get_service_token_user_id().try_unwrap(&user_id)) {
         this->remove_user(user_id);
     }
 
@@ -1156,12 +1161,15 @@ void RemoteAccess::remove_user(uint8_t id)
         return;
     }
 
-    if (config.get("service_token_user_uuid")->asString() == config.get("users")->get(idx)->get("uuid")->asString()) {
+    if (get_service_token_user_uuid() == config.get("users")->get(idx)->get("uuid")->asString()) {
         config.get("service_token_user_uuid")->updateString("");
         config.get("service_token_timestamp_minutes")->updateUint(0);
         cancel_service_token_removal();
     }
 
+#if MODULE_CHARGE_TRACKER_AVAILABLE()
+    charge_tracker.remove_remote_upload_configs(id);
+#endif
     config.get("users")->remove(idx);
     for (uint8_t i = 0; i < OPTIONS_REMOTE_ACCESS_MAX_KEYS_PER_USER(); i++) {
         remove_key(id, i);
@@ -2470,19 +2478,6 @@ String RemoteAccess::allow_user_at_relay(const unsigned char *pk,
     return String();
 }
 
-#if MODULE_CHARGE_TRACKER_AVAILABLE()
-static std::vector<int> find_charge_tracker_configs(const uint8_t user_id) {
-    std::vector<int> result;
-    for (size_t i = 0; i < charge_tracker.config.get("remote_upload_configs")->count(); i++) {
-        Config::Wrap user = charge_tracker.config.get("remote_upload_configs")->get(i);
-        if (user->get("user_id")->asInt() == user_id) {
-            result.push_back(static_cast<int>(i));
-        }
-    }
-    return result;
-}
-#endif
-
 void RemoteAccess::resolve_management()
 {
     if (!this->management_request_allowed) {
@@ -2616,7 +2611,7 @@ void RemoteAccess::resolve_management()
 
             if (doc["configured_users"][idx] == 0) {
                 uint8_t user_id = user->get("id")->asUint8();
-                if (config.get("service_token_user_uuid")->asString() == user->get("uuid")->asString()) {
+                if (get_service_token_user_uuid() == user->get("uuid")->asString()) {
                     config.get("service_token_user_uuid")->updateString("");
                     config.get("service_token_timestamp_minutes")->updateUint(0);
                     cancel_service_token_removal();
@@ -2625,10 +2620,7 @@ void RemoteAccess::resolve_management()
                     remove_key(user_id, i);
                 }
 #if MODULE_CHARGE_TRACKER_AVAILABLE()
-                const std::vector<int> ct_indices = find_charge_tracker_configs(user_id);
-                for (const int ct_idx : ct_indices) {
-                    charge_tracker.config.get("remote_upload_configs")->remove(static_cast<size_t>(ct_idx));
-                }
+                charge_tracker.remove_remote_upload_configs(user_id);
 #endif
                 users->remove(idx);
                 changed = true;
@@ -2640,25 +2632,12 @@ void RemoteAccess::resolve_management()
 
         if (changed) {
             api.writeConfig("remote_access/config", &config);
-
-#if MODULE_CHARGE_TRACKER_AVAILABLE()
-            api.writeConfig("charge_tracker/config", &charge_tracker.config);
-#endif
         }
 
-        if (!config.get("service_token_user_uuid")->asString().isEmpty()) {
-            bool service_user_still_local = false;
-            for (const auto &user : config.get("users")) {
-                if (user.get("uuid")->asString() == config.get("service_token_user_uuid")->asString()) {
-                    service_user_still_local = true;
-                    break;
-                }
-            }
-            if (!service_user_still_local) {
-                config.get("service_token_user_uuid")->updateString("");
-                config.get("service_token_timestamp_minutes")->updateUint(0);
-                cancel_service_token_removal();
-            }
+        if (!get_service_token_user_uuid().isEmpty() && get_service_token_user_id().is_none()) {
+            config.get("service_token_user_uuid")->updateString("");
+            config.get("service_token_timestamp_minutes")->updateUint(0);
+            cancel_service_token_removal();
         }
 
         this->management_request_done = true;

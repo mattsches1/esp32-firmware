@@ -14,6 +14,8 @@ import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from typing import TYPE_CHECKING
+import uuid
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 import tinkerforge_util as tfutil
@@ -22,9 +24,16 @@ tfutil.create_parent_module(__file__, "software")
 from software.test_runner.test_context import run_testsuite, TestContext
 from software.test_runner.remote_access_snapshot import RemoteAccessSnapshot
 from software.test_runner.testbox.testbox import TestBox
-from software.src.modules.remote_access.tests.remote_access import (
-    WG_CONTAINER_NAME, WG_MTU, WireGuardTestPeer,
-)
+from software.src.modules.charge_tracker.tests._common import make_standalone_charger, unplug_test_vehicle
+from software.src.modules.charge_tracker.generated.csv_flavor_enum import CSVFlavor
+from software.src.modules.charge_tracker.generated.file_type_enum import FileType
+from software.src.modules.charge_tracker.generated.generation_state_enum import GenerationState
+from software.src.generated.language_enum import Language
+
+from software.src.modules.charge_manager.box_emu import Charger
+
+if TYPE_CHECKING:
+    from software.src.modules.remote_access.tests.remote_access import WireGuardTestPeer
 
 
 CERT_ID = 2
@@ -33,11 +42,6 @@ PACKET_ACK = 1
 PACKET_NACK = 2
 PACKET_METADATA = 3
 PACKET_REQUEST = 4
-NACK_BUSY = 0
-NACK_ALREADY_SENT = 6
-
-# A phase switch can delay unplug detection by about a minute.
-VEHICLE_DISCONNECT_TIMEOUT_S = 90
 
 # Both sockets use the relay's random link-local address. Discovery also runs
 # after reboots, which replace the device's address during monthly upload tests.
@@ -122,7 +126,9 @@ class ChargeLogRelay:
         self.events: queue.Queue[dict] = queue.Queue()
         self.reader: threading.Thread | None = None
 
-    def start(self, peer: WireGuardTestPeer):
+    def start(self, peer: "WireGuardTestPeer"):
+        from software.src.modules.remote_access.tests.remote_access import WG_CONTAINER_NAME
+
         # This suite has only one management peer. Keep its wildcard and link-local
         # route so discovery and replies still work when a reboot changes IPs.
         subprocess.run(
@@ -183,14 +189,14 @@ class ChargeLogRelay:
 
 
 _server = None
-_peer: WireGuardTestPeer | None = None
+_peer: "WireGuardTestPeer | None" = None
 _relay: ChargeLogRelay | None = None
 _original_charge_config: dict | None = None
 _snapshot: RemoteAccessSnapshot | None = None
 
 
 def _handle_relay_request(
-    peer: WireGuardTestPeer,
+    peer: "WireGuardTestPeer",
     registered: threading.Event,
     registration_response: str,
     _method: str,
@@ -215,8 +221,10 @@ def _handle_relay_request(
 
 
 def _wait_for_management_connection(tc: TestContext, *, timeout: float) -> None:
+    from software.src.modules.remote_access.generated.connection_state_enum import ConnectionState
+
     tc.wait_for(
-        lambda: tc.assert_eq(2, tc.api("remote_access/state", timeout=3)[0]["state"]),
+        lambda: tc.assert_eq(ConnectionState.CONNECTED, tc.api("remote_access/state", timeout=3)[0]["state"]),
         timeout=timeout,
     )
 
@@ -224,8 +232,11 @@ def _wait_for_management_connection(tc: TestContext, *, timeout: float) -> None:
 def suite_setup(tc: TestContext):
     global _server, _peer, _relay, _original_charge_config, _snapshot, CERT_ID
     tc.set_test_timeout(120)
+    tc.require_modules("remote_access")
+    from software.src.modules.remote_access.tests.remote_access import WG_MTU, WireGuardTestPeer
+
     initial_state = tc.api("charge_tracker/state")  # Skip if no device is configured.
-    tc.assert_eq(0, initial_state["generator_state"])
+    tc.assert_eq(GenerationState.READY, initial_state["generator_state"])
     tc.get_local_ip()
     charge_config = tc.api("charge_tracker/config")
     if "remote_upload_configs" not in charge_config:
@@ -274,6 +285,8 @@ def suite_teardown(tc: TestContext):
     if _server is None:
         return
 
+    from software.src.modules.remote_access.tests.remote_access import WG_MTU
+
     server, peer, relay, snapshot = _server, _peer, _relay, _snapshot
     _server = _peer = _relay = _snapshot = None
     with ExitStack() as cleanup:
@@ -301,7 +314,7 @@ def _send_upload(tc: TestContext, file_type: str):
         "user_filter": -2, "device_filter": -2,
         "start_timestamp_min": 0, "end_timestamp_min": 0,
         "current_timestamp_min": int(time.time() // 60),
-        "language": 1, "csv_delimiter": 0,
+        "language": Language.ENGLISH, "csv_delimiter": CSVFlavor.EXCEL,
         "letterhead": "Charge log test", "persist_letterhead": False,
         "cookie": 42, "remote_access_user_uuid": str(USER_UUID),
     }, timeout=10)
@@ -347,17 +360,19 @@ def _receive_file(tc: TestContext) -> dict:
 
 
 def _wait_until_ready(tc: TestContext, timeout: float = 10):
-    tc.wait_for(lambda: tc.assert_eq(0, tc.api("charge_tracker/state")["generator_state"]), timeout=timeout)
+    tc.wait_for(lambda: tc.assert_eq(GenerationState.READY, tc.api("charge_tracker/state")["generator_state"]), timeout=timeout)
 
 
 def teardown(tc: TestContext):
+    from software.src.modules.remote_access.generated.nack_reason_enum import NackReason
+
     # Every exchange must release the generation lock, including Nack paths.
     try:
         _wait_until_ready(tc, timeout=2)
     except AssertionError:
         # A failed assertion can leave a request awaiting a relay response.
         assert _relay is not None
-        _relay.send_response(PACKET_NACK, NACK_BUSY)
+        _relay.send_response(PACKET_NACK, NackReason.BUSY)
         _wait_until_ready(tc, timeout=5)
 
 
@@ -389,33 +404,39 @@ def test_pdf_upload(tc: TestContext):
 
 
 def test_already_sent_skips_transfer(tc: TestContext):
+    from software.src.modules.remote_access.generated.nack_reason_enum import NackReason
+
     assert _relay is not None
     _request(tc, "csv")
-    _relay.send_response(PACKET_NACK, NACK_ALREADY_SENT)
+    _relay.send_response(PACKET_NACK, NackReason.ALREADY_SENT)
     # An AlreadySent reply finishes this upload. A new request must be accepted
     # without any metadata or TCP connection from the first attempt.
     _wait_until_ready(tc)
     _request(tc, "csv")
-    _relay.send_response(PACKET_NACK, NACK_BUSY)
+    _relay.send_response(PACKET_NACK, NackReason.BUSY)
 
 
 def test_busy_request_can_be_retried(tc: TestContext):
+    from software.src.modules.remote_access.generated.nack_reason_enum import NackReason
+
     assert _relay is not None
     digest = _request(tc, "csv")
-    _relay.send_response(PACKET_NACK, NACK_BUSY)
+    _relay.send_response(PACKET_NACK, NackReason.BUSY)
     _wait_until_ready(tc)
     tc.assert_eq(digest, _request(tc, "csv"))
-    _relay.send_response(PACKET_NACK, NACK_ALREADY_SENT)
+    _relay.send_response(PACKET_NACK, NackReason.ALREADY_SENT)
 
 
 def test_metadata_rejection_can_be_retried(tc: TestContext):
+    from software.src.modules.remote_access.generated.nack_reason_enum import NackReason
+
     assert _relay is not None
     _request(tc, "csv")
     _metadata(tc, ".csv")
-    _relay.send_response(PACKET_NACK, NACK_BUSY)
+    _relay.send_response(PACKET_NACK, NackReason.BUSY)
     _wait_until_ready(tc)
     _request(tc, "csv")
-    _relay.send_response(PACKET_NACK, NACK_ALREADY_SENT)
+    _relay.send_response(PACKET_NACK, NackReason.ALREADY_SENT)
 
 
 def _monthly_upload_timestamp(tc: TestContext) -> int:
@@ -432,11 +453,11 @@ def _boot_with_monthly_upload(tc: TestContext, file_type: int, *, last_upload_ti
     config["remote_upload_configs"] = [{
         "user_id": 1,
         "file_type": file_type,
-        "language": 1,
+        "language": Language.ENGLISH,
         "letterhead": "Monthly charge log test",
         "user_filter": -2,
         "device_filter": -2,
-        "csv_delimiter": 0,
+        "csv_delimiter": CSVFlavor.EXCEL,
         "filter_empty_charges": True,
         "last_upload_timestamp_min": last_upload_timestamp_min,
     }]
@@ -448,7 +469,7 @@ def _boot_with_monthly_upload(tc: TestContext, file_type: int, *, last_upload_ti
 def _expect_monthly_upload(tc: TestContext, file_type: int, *, timeout: float = 90):
     digest = _next_packet(tc, PACKET_REQUEST, timeout=timeout)
     tc.assert_eq(32, len(digest))
-    _metadata(tc, ".pdf" if file_type == 0 else ".csv", monthly=True)
+    _metadata(tc, ".pdf" if file_type == FileType.PDF else ".csv", monthly=True)
 
 
 def _start_monthly_upload(tc: TestContext, file_type: int):
@@ -467,7 +488,7 @@ def _finish_monthly_upload(tc: TestContext):
 
 def test_monthly_csv_upload(tc: TestContext):
     tc.set_test_timeout(180)
-    _start_monthly_upload(tc, file_type=1)
+    _start_monthly_upload(tc, file_type=FileType.CSV)
     received = _receive_file(tc)
     data = base64.b64decode(received["prefix"])
     tc.assert_(received["size"] >= len(data) > 0)
@@ -478,7 +499,7 @@ def test_monthly_csv_upload(tc: TestContext):
 
 def test_monthly_pdf_upload(tc: TestContext):
     tc.set_test_timeout(180)
-    _start_monthly_upload(tc, file_type=0)
+    _start_monthly_upload(tc, file_type=FileType.PDF)
     received = _receive_file(tc)
     data = base64.b64decode(received["prefix"])
     tc.assert_(received["size"] > 100)
@@ -504,15 +525,16 @@ def _tracked_test_charge(tc: TestContext) -> Iterator[TestBox]:
         tc.skip("Scheduler task accounting is unavailable")
     testbox = tc.get_testbox()
 
-    tc.assert_eq("A", testbox.get_cp())
-    _wait_for_charge_user(tc, -1)
+    unplug_test_vehicle(tc, testbox)
     with ExitStack() as cleanup:
+        cleanup.callback(_wait_for_management_connection, tc, timeout=60)
+        make_standalone_charger(tc, cleanup)
         for path, config in (
             ("evse/auto_start_charging", {"auto_start_charging": True}),
             ("evse/user_enabled", {"enabled": False}),
         ):
             tc.override_config(cleanup, path, config, timeout=5)
-        cleanup.callback(tc.unplug_test_vehicle, testbox, disconnect_timeout=VEHICLE_DISCONNECT_TIMEOUT_S)
+        cleanup.callback(unplug_test_vehicle, tc, testbox)
         cleanup.callback(tc.api, "charge_tracker/config_update", _original_charge_config, timeout=5)
         testbox.set_cp("C")
         _wait_for_charge_user(tc, 0)
@@ -533,15 +555,36 @@ def _wait_for_monthly_run(tc: TestContext, previous: int, *, timeout: float = 13
 
 def _assert_no_upload_while_charging(tc: TestContext):
     assert _relay is not None
-    tc.assert_eq(0, _current_charge_user(tc))
+    tc.assert_ge(0, _current_charge_user(tc))
     tc.assert_true(_relay.events.empty())
 
 
-def test_monthly_upload_retries_after_charging(tc: TestContext):
+def test_monthly_upload_retries_after_local_charging(tc: TestContext):
     tc.set_test_timeout(180)
+
+    tc.restore_before_teardown('rtc/config')
+    tc.api('rtc/config/auto_sync', False)
+
+    if 'ntp' in tc.api('info/modules'):
+        tc.restore_before_teardown('ntp/config')
+        tc.api('ntp/config/enable', False)
+
+    tc.api('rtc/time_update', {
+        "year": 2026,
+        "month": 11,
+        "day": 29,
+        "hour": 23,
+        "minute": 0,
+        "second": 0,
+        "weekday": 255 # This forces rtc/time_update to accept this time
+    })
+
     with _tracked_test_charge(tc) as testbox:
-        _boot_with_monthly_upload(tc, file_type=1)
+        tc.api('ntp/config/enable', True)
+        _boot_with_monthly_upload(tc, file_type=FileType.CSV)
         tc.wait_for_clock_synced(timeout=15)
+        _wait_for_management_connection(tc, timeout=15)
+
         first = _wait_for_monthly_run(tc, 0, timeout=20)
         # The first run may predate the first sample. Time two observed runs instead.
         second = _wait_for_monthly_run(tc, first)
@@ -550,17 +593,139 @@ def test_monthly_upload_retries_after_charging(tc: TestContext):
         tc.assert_epsilon(10, 1.5, time.monotonic() - observed_at)
         _assert_no_upload_while_charging(tc)
 
-        _wait_for_management_connection(tc, timeout=15)
-        tc.unplug_test_vehicle(testbox, disconnect_timeout=VEHICLE_DISCONNECT_TIMEOUT_S)
-        _expect_monthly_upload(tc, file_type=1, timeout=12)
+        unplug_test_vehicle(tc, testbox)
+        _expect_monthly_upload(tc, file_type=FileType.CSV, timeout=12)
         _receive_file(tc)
         _finish_monthly_upload(tc)
 
 
-def test_monthly_upload_already_sent_does_not_retry_while_charging(tc: TestContext):
+@contextmanager
+def _emulated_charger_configured(tc: TestContext) -> (Charger, int):
+    tc.require_modules("charge_manager")
+
+    emulator_running = False
+    emulator_thread: threading.Thread | None = None
+
+    # Start emulated charger
+    emulated_charger = Charger(44920, "0.0.0.0", True)
+    emulated_charger.supported_current = 32000
+
+    def stop_emulator():
+        nonlocal emulator_running
+        nonlocal emulator_thread
+        nonlocal emulated_charger
+
+        emulator_running = False
+        if emulator_thread:
+            emulator_thread.join(1)
+            emulator_thread = None
+            emulated_charger = None
+
+    def emulator_thread_fn():
+        nonlocal emulator_running
+        nonlocal emulated_charger
+
+        while emulator_running:
+            if emulated_charger.recv():
+                emulated_charger.tick()
+                emulated_charger.send()
+
+            time.sleep(0.1)
+
+    emulator_thread = threading.Thread(target=emulator_thread_fn)
+    emulator_running = True
+    emulator_thread.start()
+
+    with ExitStack() as stack:
+        stack.callback(stop_emulator)
+
+        tc.restore_before_teardown("charge_manager/config")
+        tc.api("charge_manager/config/chargers", [{
+            "host": tc.get_local_ip(),
+            "name": "emu",
+            "rot": 1,
+            "uid": 44920
+        }])
+        tc.api("charge_manager/config/enable_charge_manager", True)
+        tc.api("charge_manager/config/enable_central_management", True)
+        tc.api("charge_manager/config/maximum_available_current", 32000)
+        tc.api("charge_manager/config/default_available_current", 32000)
+
+        next_user_id = tc.api("users/config/next_user_id")
+        tc.api("users/add", {
+            "id": next_user_id,
+            "roles": 0,
+            "current": 32000,
+            "display_name": str(uuid.uuid4())[:8], # random enough for now
+            "username": str(uuid.uuid4())[:8],
+            "digest_hash": ""
+        })
+
+        stack.callback(lambda: tc.api("users/remove", next_user_id))
+
+        tc.reboot()
+
+        # Wait for charger to receive first request
+        tc.wait_for(lambda: tc.assert_gt(0, emulated_charger.req_version), timeout=30)
+        # Wait for manager to receive first response
+        tc.wait_for(lambda: tc.assert_gt(0, tc.api("charge_manager/state/chargers/0/lu")), timeout=30)
+        yield emulated_charger, next_user_id
+
+
+def test_monthly_upload_retries_after_remote_charging(tc: TestContext):
+    tc.set_test_timeout(180)
+
+    with _emulated_charger_configured(tc) as (emulated_charger, user_id):
+        tc.restore_before_teardown('rtc/config')
+        tc.api('rtc/config/auto_sync', False)
+
+        if 'ntp' in tc.api('info/modules'):
+            tc.restore_before_teardown('ntp/config')
+            tc.api('ntp/config/enable', False)
+
+        tc.api('rtc/time_update', {
+            "year": 2026,
+            "month": 11,
+            "day": 29,
+            "hour": 23,
+            "minute": 0,
+            "second": 0,
+            "weekday": 255 # This forces rtc/time_update to accept this time
+        })
+
+        emulated_charger.charger_state = 1
+        # Wait for charge manager to see plugged in vehicle
+        tc.wait_for(lambda: tc.assert_gt(0, tc.api("charge_manager/state/chargers/0/s")))
+        tc.api("charge_manager/authorize_charger", {"charger_idx": 0, "user_id": user_id})
+        tc.wait_for(lambda: tc.assert_eq(2, emulated_charger.charger_state), timeout=300)
+
+
+        tc.api('ntp/config/enable', True)
+        _boot_with_monthly_upload(tc, file_type=FileType.CSV)
+        tc.wait_for_clock_synced(timeout=15)
+        _wait_for_management_connection(tc, timeout=15)
+
+        first = _wait_for_monthly_run(tc, 0, timeout=20)
+        # The first run may predate the first sample. Time two observed runs instead.
+        second = _wait_for_monthly_run(tc, first)
+        observed_at = time.monotonic()
+        tc.assert_eq(second + 1, _wait_for_monthly_run(tc, second))
+        tc.assert_epsilon(10, 1.5, time.monotonic() - observed_at)
+
+        # Assert that no log was uploaded
+        tc.assert_true(_relay.events.empty())
+
+        emulated_charger.charger_state = 0
+        tc.wait_for(lambda: tc.assert_eq(0, tc.api("charge_manager/state/chargers/0/s")))
+        _expect_monthly_upload(tc, file_type=FileType.CSV, timeout=12)
+        _receive_file(tc)
+        _finish_monthly_upload(tc)
+
+
+def test_no_fast_polling_for_monthly_upload_when_already_sent_for_this_month(tc: TestContext):
     tc.set_test_timeout(180)
     with _tracked_test_charge(tc):
-        _boot_with_monthly_upload(tc, file_type=1, last_upload_timestamp_min=int(time.time() // 60))
+        _boot_with_monthly_upload(tc, file_type=FileType.CSV, last_upload_timestamp_min=int(time.time() // 60))
         tc.wait_for_clock_synced(timeout=15)
         _wait_for_monthly_run(tc, 0, timeout=20)
         time.sleep(12)

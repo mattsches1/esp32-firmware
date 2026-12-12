@@ -18,17 +18,17 @@ from software.test_runner.test_context import (
     make_automation_print_action as make_print_action,
     make_automation_task as make_task,
 )
+from software.src.modules.mqtt.generated.mqtt_connection_state_enum import MqttConnectionState
 
 
-# Connection-state constants (mirror mqtt/state -> connection_state)
-CONN_NOT_CONFIGURED = 0
-CONN_NOT_CONNECTED = 1
-CONN_CONNECTED = 2
-CONN_ERROR = 3
-
-# Automation type IDs
-TRIGGER_MQTT = 3
-ACTION_MQTT = 2
+class _Broker(AmqttBroker):
+    # amqtt leaves the socket open if a client disconnects before sending a valid CONNECT.
+    # Server.wait_closed() then blocks shutdown() forever.
+    async def stream_connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, listener_name: str) -> None:
+        try:
+            await super().stream_connected(reader, writer, listener_name)
+        finally:
+            writer.close()
 
 
 class TestMQTTBroker: # uses tls when certfile/keyfile are provided
@@ -68,7 +68,7 @@ class TestMQTTBroker: # uses tls when certfile/keyfile are provided
                 },
             },
         }
-        self.broker = AmqttBroker(config)
+        self.broker = _Broker(config)
         await self.broker.start()
 
     def stop(self) -> None:
@@ -208,8 +208,10 @@ class MqttHelper:
 
 
 def make_mqtt_trigger(topic_filter: str, payload: str = "", retain: bool = False, use_prefix: bool = False) -> list:
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     return [
-        TRIGGER_MQTT,
+        AutomationTriggerID.MQTT,
         {
             "topic_filter": topic_filter,
             "payload": payload,
@@ -220,8 +222,10 @@ def make_mqtt_trigger(topic_filter: str, payload: str = "", retain: bool = False
 
 
 def make_mqtt_action(topic: str, payload: str, retain: bool = False, use_prefix: bool = False) -> list:
+    from software.src.modules.automation.generated.automation_action_id_enum import AutomationActionID
+
     return [
-        ACTION_MQTT,
+        AutomationActionID.MQTT,
         {
             "topic": topic,
             "payload": payload,
@@ -253,7 +257,7 @@ def wait_mqtt_disconnected(tc: TestContext, *, timeout: float = 60) -> None:
         except (TimeoutError, OSError):
             raise AssertionError("Device not reachable yet")
         conn = state["connection_state"]
-        if conn not in (CONN_NOT_CONNECTED, CONN_ERROR):
+        if conn not in (MqttConnectionState.NOT_CONNECTED, MqttConnectionState.ERROR):
             raise AssertionError(f"Expected NotConnected (1) or Error (3), got {conn}")
 
     tc.wait_for(check, timeout=timeout)
@@ -266,7 +270,7 @@ def ensure_mqtt_connected(tc: TestContext, config: dict | None = None) -> None:
         tc.api("mqtt/config_update", config)
     # Reconfiguration is deferred. "Connected" alone can still describe the old
     # client, just before it is stopped and replaced with the new one.
-    wait_mqtt_state(tc, CONN_CONNECTED, after_connection_start=previous_start)
+    wait_mqtt_state(tc, MqttConnectionState.CONNECTED, after_connection_start=previous_start)
 
 
 def event_log_count(tc: TestContext, marker: str) -> int:

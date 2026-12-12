@@ -9,10 +9,9 @@
 #
 # Every test starts with a connected and bound Energy Guard that controls the device without a limit
 # ("unlimited/controlled"), with the failsafe values BASE_FAILSAFE and, if §9 EEG is available, with §9 EEG configured
-# as P9_EEG_CONFIG and two automation rules (§9 EEG limited / not limited -> print) that did not fire yet, see setup().
+# as in p9_eeg_config() and two automation rules (§9 EEG limited / not limited -> print) that did not fire yet, see setup().
 
 import time
-from urllib.error import HTTPError
 
 import tinkerforge_util as tfutil
 tfutil.create_parent_module(__file__, "software")
@@ -21,9 +20,7 @@ from software.src.modules.eebus.tests._common import *
 from software.src.modules.eebus.tests._eebus_peer import (
     EebusPeer, LppEnergyGuard, energy_guard_layout, as_list,
 )
-
-TRIGGER_P9_EEG = 27
-ACTION_PRINT = 1
+from software.src.modules.eebus.generated.loadcontrol_state_enum import LoadcontrolState
 
 RULE_LIMITED = 0
 RULE_NOT_LIMITED = 1
@@ -37,15 +34,6 @@ removed_peers: list[dict] = []
 original_failsafe: tuple[int, int] | None = None  # (power W, duration s), restored after the suite, as they are persistent
 original_automation_config: dict | None = None
 original_p9_eeg_config: dict | None = None
-
-# 10 kW inverter with the levels 0 %, 30 % and 100 %. Limits from 3000 W to 9999 W lead to 30 %.
-P9_EEG_CONFIG = {
-    "enable": True,
-    "source": 0,  # EEBUS
-    "inverter_power_w": 10000,
-    "relays": [30, 0],
-    "default_level_pct": 100,
-}
 
 
 def lpp_state(tc: TestContext) -> dict:
@@ -74,24 +62,37 @@ def require_p9_eeg(tc: TestContext):
 
 
 def p9_eeg_config(**changes) -> dict:
-    config = {**P9_EEG_CONFIG, **changes}
+    from software.src.modules.p9_eeg.generated.p9_eeg_source_enum import P9EegSource
+
+    # 10 kW inverter with the levels 0 %, 30 % and 100 %. Limits from 3000 W to 9999 W lead to 30 %.
+    config = {
+        "enable": True,
+        "source": P9EegSource.EEBUS,
+        "inverter_power_w": 10000,
+        "relays": [30, 0],
+        "default_level_pct": 100,
+        **changes,
+    }
     config["relays"] = config["relays"][:len(original_p9_eeg_config["relays"])]
     return config
 
 
 def set_rules(tc: TestContext):
     """Two fresh rules that did not fire yet: §9 EEG limited -> print, not limited -> print."""
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+    from software.src.modules.automation.generated.automation_action_id_enum import AutomationActionID
+
     tc.api("automation/config_update", {"tasks": []})
     tc.wait_for(lambda: tc.assert_eq([], get_last_run(tc)))
     tc.api("automation/config_update", {"tasks": [
         {
-            "trigger": [TRIGGER_P9_EEG, {"limited": True}],
-            "action": [ACTION_PRINT, {"message": "LPP test: §9 EEG limited"}],
+            "trigger": [AutomationTriggerID.P9_EEG, {"limited": True}],
+            "action": [AutomationActionID.PRINT, {"message": "LPP test: §9 EEG limited"}],
             "delay": 0,
         },
         {
-            "trigger": [TRIGGER_P9_EEG, {"limited": False}],
-            "action": [ACTION_PRINT, {"message": "LPP test: §9 EEG not limited"}],
+            "trigger": [AutomationTriggerID.P9_EEG, {"limited": False}],
+            "action": [AutomationActionID.PRINT, {"message": "LPP test: §9 EEG not limited"}],
             "delay": 0,
         },
     ]})
@@ -130,7 +131,7 @@ def take_control(tc: TestContext, guard_lpp: LppEnergyGuard):
     since = len(guard_lpp.peer.messages)
     guard_lpp.peer.send_heartbeat()
     expect_ack(tc, guard_lpp.write_limit(0, active=False, duration="PT0S"))
-    wait_for_lpp_state(tc, LPC_UNLIMITED_CONTROLLED)
+    wait_for_lpp_state(tc, LoadcontrolState.UNLIMITED_CONTROLLED)
     guard_lpp.wait_for_limit_notify(active=False, value=0, since=since)
 
 
@@ -138,17 +139,14 @@ def suite_setup(tc: TestContext):
     global removed_peers, original_failsafe, original_automation_config, original_p9_eeg_config
     tc.set_test_timeout(120)
 
-    tc.require_modules('eebus')
+    modules = tc.require_modules('eebus', 'automation')
     enable_eebus(tc)
     if "lpp" not in tc.api("eebus/usecases"):
         tc.skip("LPP not available on this device")
     state = lpp_state(tc)
     original_failsafe = (state["failsafe_limit_power_w"], state["failsafe_limit_duration_s"])
     original_automation_config = tc.api("automation/config")
-    try:
-        original_p9_eeg_config = tc.api("p9_eeg/config")
-    except HTTPError:
-        original_p9_eeg_config = None
+    original_p9_eeg_config = tc.api("p9_eeg/config") if modules.get('p9_eeg') else None
     removed_peers = isolate_eebus_peers(tc)
 
 
@@ -250,7 +248,7 @@ def test_failsafe_duration_shared_with_lpc(tc: TestContext):
 def test_positive_limit_rejected(tc: TestContext):
     """A positive production limit is rejected and the state is kept (LPP-001, LPP-003/1)."""
     expect_nack(tc, lpp.write_limit(1000, active=True))
-    tc.assert_eq(LPC_UNLIMITED_CONTROLLED, lpp_state(tc)["usecase_state"])
+    tc.assert_eq(LoadcontrolState.UNLIMITED_CONTROLLED, lpp_state(tc)["usecase_state"])
     if original_p9_eeg_config is not None:
         tc.assert_eq([0, 0], get_last_run(tc))
 
@@ -259,7 +257,7 @@ def test_limit(tc: TestContext):
     """An active limit: limited, notified with the negative value, reported as absolute value in the API."""
     since = len(peer.messages)
     expect_ack(tc, lpp.write_limit(-4200, active=True, duration=300))
-    state = wait_for_lpp_state(tc, LPC_LIMITED)
+    state = wait_for_lpp_state(tc, LoadcontrolState.LIMITED)
     tc.assert_true(state["limit_active"])
     tc.assert_eq(4200, state["current_limit"])
     tc.assert_gt(280, state["outstanding_duration_s"])
@@ -282,21 +280,23 @@ def test_constraints(tc: TestContext):
 
 def test_trigger_registered_and_enabled(tc: TestContext):
     require_p9_eeg(tc)
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     state = tc.api("automation/state")
-    tc.assert_true(TRIGGER_P9_EEG in state["registered_triggers"])
-    tc.assert_true(TRIGGER_P9_EEG in state["enabled_triggers"])
+    tc.assert_true(AutomationTriggerID.P9_EEG in state["registered_triggers"])
+    tc.assert_true(AutomationTriggerID.P9_EEG in state["enabled_triggers"])
 
 
 def test_trigger_on_limit_and_release(tc: TestContext):
     """Activating the limit fires "limited", deactivating it fires "not limited"."""
     require_p9_eeg(tc)
     expect_ack(tc, lpp.write_limit(-3000, active=True))
-    wait_for_lpp_state(tc, LPC_LIMITED)
+    wait_for_lpp_state(tc, LoadcontrolState.LIMITED)
     limited_ts = wait_fired(tc, RULE_LIMITED)
     tc.assert_eq(0, get_last_run(tc)[RULE_NOT_LIMITED])
 
     expect_ack(tc, lpp.write_limit(-3000, active=False))
-    wait_for_lpp_state(tc, LPC_UNLIMITED_CONTROLLED)
+    wait_for_lpp_state(tc, LoadcontrolState.UNLIMITED_CONTROLLED)
     wait_fired(tc, RULE_NOT_LIMITED)
     tc.assert_eq(limited_ts, get_last_run(tc)[RULE_LIMITED])
 
@@ -317,7 +317,7 @@ def test_trigger_on_duration_expiry(tc: TestContext):
     require_p9_eeg(tc)
     expect_ack(tc, lpp.write_limit(-3000, active=True, duration=5))
     wait_fired(tc, RULE_LIMITED)
-    wait_for_lpp_state(tc, LPC_UNLIMITED_CONTROLLED, timeout=15)
+    wait_for_lpp_state(tc, LoadcontrolState.UNLIMITED_CONTROLLED, timeout=15)
     wait_fired(tc, RULE_NOT_LIMITED)
 
 
@@ -325,20 +325,22 @@ def test_trigger_disable_and_enable_eebus(tc: TestContext):
     """Disabling EEBUS while limited fires "not limited", as §9 EEG uses its default level of 100 %.
     Enabling EEBUS fires "limited" again, as "init" uses the failsafe limit BASE_FAILSAFE."""
     require_p9_eeg(tc)
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     expect_ack(tc, lpp.write_limit(-3000, active=True))
     wait_fired(tc, RULE_LIMITED)
 
     set_eebus_enabled(tc, False)
     try:
         not_limited_ts = wait_fired(tc, RULE_NOT_LIMITED)
-        tc.assert_true(TRIGGER_P9_EEG in tc.api("automation/state")["enabled_triggers"])
+        tc.assert_true(AutomationTriggerID.P9_EEG in tc.api("automation/state")["enabled_triggers"])
     finally:
         set_eebus_enabled(tc, True)
         # Disabling EEBUS closed the connection
         disconnect_guard(tc)
 
     # "init" with the failsafe limit BASE_FAILSAFE below the unknown nominal maximum, written by the Energy Guard: limited
-    wait_for_lpp_state(tc, LPC_INIT)
+    wait_for_lpp_state(tc, LoadcontrolState.INIT)
     wait_fired(tc, RULE_LIMITED, since=not_limited_ts)
 
 
@@ -346,15 +348,17 @@ def test_trigger_disable_p9_eeg(tc: TestContext):
     """Disabling §9 EEG while limited fires "not limited" and disables the trigger.
     Enabling it reports the initial state again and enables the trigger."""
     require_p9_eeg(tc)
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+
     expect_ack(tc, lpp.write_limit(-3000, active=True))
     limited_ts = wait_fired(tc, RULE_LIMITED)
 
     tc.api("p9_eeg/config_update", p9_eeg_config(enable=False))
     not_limited_ts = wait_fired(tc, RULE_NOT_LIMITED)
-    tc.assert_false(TRIGGER_P9_EEG in tc.api("automation/state")["enabled_triggers"])
+    tc.assert_false(AutomationTriggerID.P9_EEG in tc.api("automation/state")["enabled_triggers"])
 
     tc.api("p9_eeg/config_update", p9_eeg_config())
-    tc.assert_true(TRIGGER_P9_EEG in tc.api("automation/state")["enabled_triggers"])
+    tc.assert_true(AutomationTriggerID.P9_EEG in tc.api("automation/state")["enabled_triggers"])
     wait_fired(tc, RULE_LIMITED, since=limited_ts)
     tc.assert_eq(not_limited_ts, get_last_run(tc)[RULE_NOT_LIMITED])
 
@@ -366,7 +370,7 @@ def test_trigger_failsafe(tc: TestContext):
     tc.set_test_timeout(300)
     peer.send_heartbeat()
     peer.heartbeat_enabled = False
-    state = wait_for_lpp_state(tc, LPC_FAILSAFE, timeout=150)
+    state = wait_for_lpp_state(tc, LoadcontrolState.FAILSAFE, timeout=150)
     tc.assert_eq(BASE_FAILSAFE[0], state["current_limit"])
     limited_ts = wait_fired(tc, RULE_LIMITED)
     tc.assert_eq(0, get_last_run(tc)[RULE_NOT_LIMITED])

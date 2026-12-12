@@ -42,14 +42,6 @@ tfutil.create_parent_module(__file__, 'software')
 
 from tinkerforge_util.colored import red, green, blue, purple, gray
 
-try:
-    from software.src.modules.meters.generated.meter_value_id import MeterValueID
-except:
-    prepare_path = Path(__file__).parent / "../src/modules/meters/prepare.py"
-    with tfutil.ChangedDirectory(prepare_path.parent):
-        subprocess.check_call(["uv", "run", prepare_path])
-    from software.src.modules.meters.generated.meter_value_id import MeterValueID
-
 type TestFn = Callable[[TestContext], typing.Any]
 
 @dataclass
@@ -96,11 +88,13 @@ AUTOMATION_HTTP_GET_POST_PUT = 4
 
 
 def make_automation_http_trigger(url_suffix: str, method: int = AUTOMATION_HTTP_GET_POST_PUT, payload: str = '') -> list[JSON]:
-    return [18, {'method': method, 'url_suffix': url_suffix, 'payload': payload}]
+    from software.src.modules.automation.generated.automation_trigger_id_enum import AutomationTriggerID
+    return [AutomationTriggerID.HTTP, {'method': method, 'url_suffix': url_suffix, 'payload': payload}]
 
 
 def make_automation_print_action(message: str) -> list[JSON]:
-    return [1, {'message': message}]
+    from software.src.modules.automation.generated.automation_action_id_enum import AutomationActionID
+    return [AutomationActionID.PRINT, {'message': message}]
 
 
 def make_automation_task(trigger: list[JSON], action: list[JSON], delay: int = 0) -> dict[str, JSON]:
@@ -250,20 +244,18 @@ class TestContext:
         if not self._serial_port:
             return False
 
-        with ESP32ROM(self._serial_port) as esp:
-            esp.connect()
-            part_table = esptool.cmds.read_flash(esp, 0x8000, 0x1000)
-            target = parttool.ParttoolTarget(part_table)
+        with esptool.cmds.connect_with_retries(self._serial_port, 115200, "esp32", max_retries=3) as esp, ExitStack() as stack:
+            stack.callback(esptool.cmds.reset_chip, esp)
 
-            for p in target.partition_table:
-                if p.type == parttool.DATA_TYPE and p.subtype == parttool.SUBTYPES[parttool.DATA_TYPE]['spiffs']:
-                    partition_offset = p.offset
-                    partition_size = p.size
+            esp.change_baud(2000000)
 
-            if partition_offset is None or partition_size is None:
-                raise Exception("Failed to get spiffs partition offset or size from partition table!")
+            esptool.cmds.attach_flash(esp)
 
-            esptool.cmds.erase_region(esp, partition_offset, 8192)
+            # Hardcode partition offset for now.
+            partition_offset = 0xc90000
+
+            esptool.cmds.erase_region(esp, partition_offset, 8192, force=True)
+
         return True
 
     def enable_digest_auth(self, user, password):
@@ -325,7 +317,11 @@ class TestContext:
                             return result
                 except HTTPError as e:
                     e.msg += ":" + e.read().decode('utf-8')
-                    exc = e
+                    # Non-redirect HTTP errors imply that this schema/port combination works.
+                    if e.code == 307:
+                        exc = e
+                    else:
+                        raise
                 except URLError as e:
                     if exc is None or not isinstance(e.reason, ConnectionRefusedError):
                         exc = e
@@ -337,13 +333,20 @@ class TestContext:
             if not verify_cert:
                 ssl._create_default_https_context = old_default_context
 
-    def factory_reset(self):
-        self.check_device_health()
 
-        if self._serial_port:
-            self._erase_littlefs_header()
-        else:
-            self.api('factory_reset', {"do_i_know_what_i_am_doing": True})
+    def factory_reset(self, skip_health_check=True) -> typing.Literal['api', 'usb']:
+        if not skip_health_check:
+            self.check_device_health()
+
+        try:
+            self.api('factory_reset', {"do_i_know_what_i_am_doing": True}, timeout=10)
+            return 'api'
+        except:
+            if self._serial_port:
+                self._erase_littlefs_header()
+                return 'usb'
+            raise
+
 
     def wait_for_reboot(self, pre_reboot_delay=10):
         time.sleep(pre_reboot_delay)
@@ -633,6 +636,73 @@ class TestContext:
         separator = ' ' if isinstance(error, _IECStateMismatch) else '\n'
         return f"{error}{separator}{message}"
 
+    def _evse_meter_voltages(self) -> list[float] | None:
+        """Return L1-L3 voltages from the EVSE's own meter, not an external meter."""
+        from software.src.modules.meters.generated.meter_class_id_enum import MeterClassID
+        from software.src.modules.meters.generated.meter_value_id import MeterValueID
+
+        def meter_detected() -> bool:
+            if self.api('evse/hardware_configuration/energy_meter_type') != 0:
+                return True
+            # Give the Bricklet time to detect a meter before treating it as absent.
+            self.assert_ge(30_000, self.api('evse/low_level_state/uptime'))
+            return False
+
+        slot = 0
+        while True:
+            try:
+                config = self.api(f'meters/{slot}/config')
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                if self.wait_for(meter_detected, timeout=35, poll_delay=1):
+                    # The Bricklet has a meter, but no slot exposes its voltages.
+                    # Allow the full 10-second fallback interval plus API update time.
+                    time.sleep(11)
+                return None
+            if config[0] == MeterClassID.EVSE_V2:
+                break
+            slot += 1
+
+        def get_voltages() -> list[float] | None:
+            value_ids = self.api(f'meters/{slot}/value_ids')
+            if not value_ids and not meter_detected():
+                return None
+
+            values = self.api(f'meters/{slot}/values')
+            self.assert_eq(len(value_ids), len(values))
+            voltages = []
+            for value_id in (MeterValueID.VoltageL1N, MeterValueID.VoltageL2N, MeterValueID.VoltageL3N):
+                self.assert_in(value_ids, value_id)
+                voltage = values[value_ids.index(value_id)]
+                self.assert_ne(None, voltage)
+                voltages.append(voltage)
+            return voltages
+
+        return self.wait_for(get_voltages, timeout=35, poll_delay=1)
+
+    def wait_for_evse_phases_settled(self) -> None:
+        """Wait for the EVSE's single-phase supply fallback and any resulting switch."""
+        if self.api('evse/hardware_configuration/evse_version') < 20:
+            return  # EVSE 1.x does not report phase control.
+
+        connected_voltage = 180.0
+        voltages = self._evse_meter_voltages()
+        l1_only = voltages is not None and voltages[0] > connected_voltage and all(v <= connected_voltage for v in voltages[1:])
+        if l1_only:
+            # The Bricklet starts its 10-second timer after it has read the meter.
+            self.wait_for(lambda: self.assert_eq(1, self.api('evse/phases_connected/phases')), timeout=30, poll_delay=1)
+
+        def check() -> None:
+            state = self.api('evse/low_level_state')
+            self.assert_eq(0, state['phases_state'])
+            self.assert_eq(state['phases_requested'], state['phases_current'])
+            if l1_only:
+                self.assert_eq(1, state['phases_current'])
+
+        # A phase switch after the contactor was switched on can disconnect CP for about a minute.
+        self.wait_for(check, timeout=90, poll_delay=1)
+
     def unplug_test_vehicle(self, testbox: TestBox, *, disconnect_timeout: float = 10) -> None:
         self.require_modules('evse_common', 'charge_tracker')
         testbox.set_cp('A')
@@ -829,7 +899,7 @@ class TestContext:
     def find_free_meter_slot(self) -> int:
         """Return the first unused meter slot, or -1 if all slots are occupied."""
         self.require_modules('meters')
-        meter_class_none = 0
+        from software.src.modules.meters.generated.meter_class_id_enum import MeterClassID
         slot = 0
         while True:
             try:
@@ -838,7 +908,7 @@ class TestContext:
                 if error.code == 404:
                     return -1
                 raise
-            if config[0] == meter_class_none:
+            if config[0] == MeterClassID.NONE:
                 return slot
             slot += 1
 
@@ -1021,7 +1091,37 @@ class TestContext:
     #         raise
 
 
-def _run_test(tc: TestContext, name: str, fn: TestFn | None, force_skip: bool) -> typing.Literal['skipped', 'skip_called', 'failed', 'errored', 'finished']:
+def _reset_before_suite(tc: TestContext, suite: TestSuiteInfo) -> bool:
+    tc._wait_for_start()
+    tc._notify_test_start(f"{suite.module}/{suite.suite}/suite_factory_reset")
+
+    try:
+        reset_method = tc.factory_reset(skip_health_check=True)
+
+        reboot_start = time.monotonic()
+        if reset_method == 'usb':
+            tc.wait_for_reboot(pre_reboot_delay=60)
+        else:
+            tc.wait_for_reboot()
+
+        tc.check_device_health()
+        if tc.api("info/modules").get("evse_common", False):
+            if reset_method == 'usb':
+                tc.wait_for(lambda: tc.assert_lt(int((time.monotonic() - reboot_start) * 1000), tc.api("evse/low_level_state/uptime")), timeout=65)
+            tc.wait_for(lambda: tc.assert_gt(60000, tc.api("evse/low_level_state/uptime")), timeout=65)
+
+    except Exception as e:
+        tc._notify_test_error(error=str(e), tb=traceback.format_exc())
+        return False
+
+    tc._notify_test_success()
+    return True
+
+
+def _run_test(
+    tc: TestContext, name: str, fn: TestFn | None, force_skip: bool,
+    *, skip_reason: str = "Preceding setup or teardown not finished",
+) -> typing.Literal['skipped', 'skip_called', 'failed', 'errored', 'finished']:
     if tc._args.list_tests:
         if fn is not None:
             tc._wait_for_start()
@@ -1040,7 +1140,7 @@ def _run_test(tc: TestContext, name: str, fn: TestFn | None, force_skip: bool) -
             tc._restore_suite()
 
         if force_skip:
-            tc._notify_test_skipped(reason=f"Preceding setup or teardown not finished")
+            tc._notify_test_skipped(reason=skip_reason)
             return 'skipped'
 
         if fn is not None:
@@ -1090,6 +1190,7 @@ def run_testsuite(l: dict[str, typing.Any]):
     parser.add_argument("--tty")
     parser.add_argument("--brickd")
     parser.add_argument("--list-tests", action='store_true')
+    parser.add_argument("--no-factory-reset", action='store_true', help="Skip the factory reset and 60-second wait before the suite")
     parser.add_argument("--no-shuffle", action='store_true')
     args = parser.parse_args()
 
@@ -1122,6 +1223,12 @@ def run_testsuite(l: dict[str, typing.Any]):
 
     if not args.no_shuffle:
         random.shuffle(suite.tests)
+
+    reset_suite = not args.list_tests and not args.no_factory_reset
+    if reset_suite and not _reset_before_suite(tc, suite):
+        for t in suite.tests:
+            _run_test(tc, t.name, t.fn, force_skip=True, skip_reason="Suite factory reset failed")
+        sys.exit(1)
 
     run = [
         'suite_setup',
