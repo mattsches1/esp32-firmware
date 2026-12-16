@@ -348,19 +348,17 @@ class TestContext:
             raise
 
 
-    def wait_for_reboot(self, pre_reboot_delay=10):
+    def wait_for_reboot(self, pre_reboot_delay=10, bootup_timeout=30):
         time.sleep(pre_reboot_delay)
 
         # Wait for the host to be responsive
 
-        BOOTUP_TIMEOUT = 30
-
-        for retry in range(BOOTUP_TIMEOUT):
+        for retry in range(bootup_timeout):
             try:
                 self.api('info/version', timeout=1)
                 break
             except Exception as e:
-                if retry < BOOTUP_TIMEOUT - 1:
+                if retry < bootup_timeout - 1:
                     time.sleep(1)
                     continue
                 raise
@@ -1098,17 +1096,15 @@ def _reset_before_suite(tc: TestContext, suite: TestSuiteInfo) -> bool:
     try:
         reset_method = tc.factory_reset(skip_health_check=True)
 
-        reboot_start = time.monotonic()
-        if reset_method == 'usb':
-            tc.wait_for_reboot(pre_reboot_delay=60)
+        if reset_method == 'usb' and tc.get_testbox().is_secure_boot_enabled():
+            # USB factory reset destroyed the SBv2 cache. Wait for it to regenerate.
+            tc.wait_for_reboot(pre_reboot_delay=10, bootup_timeout=60)
         else:
             tc.wait_for_reboot()
 
         tc.check_device_health()
         if tc.api("info/modules").get("evse_common", False):
-            if reset_method == 'usb':
-                tc.wait_for(lambda: tc.assert_lt(int((time.monotonic() - reboot_start) * 1000), tc.api("evse/low_level_state/uptime")), timeout=65)
-            tc.wait_for(lambda: tc.assert_gt(60000, tc.api("evse/low_level_state/uptime")), timeout=65)
+            tc.wait_for_evse_phases_settled()
 
     except Exception as e:
         tc._notify_test_error(error=str(e), tb=traceback.format_exc())

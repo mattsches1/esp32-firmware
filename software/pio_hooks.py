@@ -1002,6 +1002,7 @@ def handle_build_cache():
         build_cache_dir.mkdir(parents=True, exist_ok=True)
         env.CacheDir(str(build_cache_dir))
 
+
 def main():
     if env.IsCleanTarget():
         remove_all_generated_files()
