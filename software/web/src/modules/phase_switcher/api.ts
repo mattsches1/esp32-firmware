@@ -9,7 +9,8 @@ export interface state {
 export interface config {
     enabled: boolean,
     pause_time: number,
-    enable_cp_disconnect: boolean
+    enable_cp_disconnect: boolean,
+    reset_global_current_on_disconnect: boolean
 }
 
 export interface low_level_state {

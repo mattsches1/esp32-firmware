@@ -27,9 +27,13 @@ let x = {
                 "title": "CP-Trennung aktivieren",
                 "description": "Trennt für eine kurze Zeit die CP-Leitung beim Umschalten der Phasen."
             },
+            "reset_global_current_on_disconnect": {
+                "title": "Stromlimit zurücksetzen",
+                "description": "Setzt das über das Webinterface vorgegebene Stromlimit auf den Maximalwert zurück, wenn das Fahrzeug abgesteckt wird."
+            },
             "pause_time" : {
                 "title": "Pausenzeit",
-                "description": "Zeit, für die das Laden bei einer Umschaltung unterbrochen wird"
+                "description": "Zeit, für die das Laden bei einer Umschaltung unterbrochen wird, wenn die CP-Leitung nicht getrennt wird."
             },
 
             "reboot_title": "Neu starten um Konfiguration anzuwenden",

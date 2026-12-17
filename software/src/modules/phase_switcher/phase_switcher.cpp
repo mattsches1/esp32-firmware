@@ -36,8 +36,9 @@ void PhaseSwitcher::pre_setup()
     api_config = Config::Object({
         {"enabled", Config::Bool(true)},
         {"pause_time", Config::Uint(2 * 60, 10, 60 * 60)},
-        {"enable_cp_disconnect", Config::Bool(false)}
-    });
+        {"enable_cp_disconnect", Config::Bool(false)},
+        {"reset_global_current_on_disconnect", Config::Bool(true)}
+   });
 
     api_state = Config::Object({
         {"requested_phases", Config::Uint8(0)},
@@ -86,6 +87,7 @@ void PhaseSwitcher::setup()
 
     enabled = api_config_in_use.get("enabled")->asBool();
     cp_disconnect_enabled = api_config_in_use.get("enable_cp_disconnect")->asBool();
+    reset_global_current_on_disconnect = api_config_in_use.get("reset_global_current_on_disconnect")->asBool();
 
     api.addFeature("phase_switcher");
     if (cp_disconnect_enabled) {
@@ -268,6 +270,16 @@ void PhaseSwitcher::filter_command_packet(cm_command_packet *command_packet)
         }
         case SwitchingState::Standby: {
             if (faked_charger_state == CHARGER_STATE_NOT_PLUGGED_IN) {
+                uint16_t global_current = api.getState("evse/global_current", false)->get("current")->asUint();
+                if (reset_global_current_on_disconnect && global_current != 32000) {
+                    logger.printfln("Resetting global current limit");
+                    String error = api.callCommand("evse/global_current_update", Config::ConfUpdateObject{{
+                        {"current", 32000}
+                    }});
+                    if (!error.isEmpty()) {
+                        logger.printfln("Resetting global current limit failed; error=%s", error.c_str());
+                    }
+                }
                 quick_charging_active = false;
                 switching_state = SwitchingState::Inactive;
                 logger.printfln("Car unplugged, going to inactive state");

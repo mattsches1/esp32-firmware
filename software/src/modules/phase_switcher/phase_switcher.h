@@ -123,11 +123,11 @@ private:
     bool allocated_current_after_last_disconnect = true;
     bool cp_disconnect_enabled;
     bool skip_cp_disconnect = false;
+    bool reset_global_current_on_disconnect = false;
     uint8_t faked_iec61851_state = 255;
     uint8_t faked_charger_state = 255;
 
     bool cp_disconnect_requested = false;
-
     bool quick_charging_active;
 
     micros_t last_state_change = 0_us;

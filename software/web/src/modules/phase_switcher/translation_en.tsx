@@ -24,12 +24,16 @@ let x = {
             "phase_switcher_enabled_desc": "Automatically switch phases depending on the available power",
 
             "enable_cp_disconnect" : {
-                "title": "Enable CP Disconnect",
+                "title": "Enable CP disconnect",
                 "description": "Disconnects the CP line for a short time when switching phases."
+            },
+            "reset_global_current_on_disconnect": {
+                "title": "Reset current limit",
+                "description": "Resets the current limit entered on the web interface to the maximum value when the car is unplugged."
             },
             "pause_time" : {
                 "title": "Pause time",
-                "description": "Time for which the charging is interrupted when switching phases"
+                "description": "Time for which the charging is interrupted when switching phases without disconnecting the CP line."
             },
 
             "reboot_title": "Restart to apply configuration",
