@@ -129,7 +129,6 @@ private:
     bool cp_disconnect_requested = false;
 
     bool quick_charging_active;
-    uint8_t charge_mode_before_quick_charging;
 
     micros_t last_state_change = 0_us;
     micros_t next_state_change_after;

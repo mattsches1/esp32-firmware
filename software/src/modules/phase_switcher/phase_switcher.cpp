@@ -257,8 +257,6 @@ void PhaseSwitcher::filter_command_packet(cm_command_packet *command_packet)
 
     SwitchingState old_state = switching_state;
 
-    // FIXME: refactor to only keep packet modifications here and in filter_state_packet() and move the state machine to a 
-    //        separate function that is called from main task
     switch(switching_state) {
         case SwitchingState::Inactive: {
             if (faked_charger_state != CHARGER_STATE_NOT_PLUGGED_IN) {
@@ -270,15 +268,7 @@ void PhaseSwitcher::filter_command_packet(cm_command_packet *command_packet)
         }
         case SwitchingState::Standby: {
             if (faked_charger_state == CHARGER_STATE_NOT_PLUGGED_IN) {
-                if (quick_charging_active) {
-                    String error = api.callCommand("power_manager/charge_mode_update", Config::ConfUpdateObject{{
-                        {"mode", charge_mode_before_quick_charging}
-                    }});
-                    if (!error.isEmpty()) {
-                        logger.printfln("Restoring charge mode after quick charging failed; error=%s", error.c_str());
-                    }
-                    quick_charging_active = false;
-                }
+                quick_charging_active = false;
                 switching_state = SwitchingState::Inactive;
                 logger.printfln("Car unplugged, going to inactive state");
             } else if (requested_phases_pending != 0) {
@@ -544,9 +534,7 @@ void PhaseSwitcher::start_quick_charging()
         logger.printfln("Quick charging request ignored because charger is in error state");
     } else {
         logger.printfln("Quick charging requested, setting charge mode to Fast");
-        charge_mode_before_quick_charging = api.getState("power_manager/charge_mode", false)->get("mode")->asUint();
-        if (debug) logger.printfln("  Charge mode before quick charging: %d", charge_mode_before_quick_charging);
-        String error = api.callCommand("power_manager/charge_mode_update", Config::ConfUpdateObject{{
+        String error = api.callCommand("evse/charge_mode_update", Config::ConfUpdateObject{{
             {"mode", static_cast<uint8_t>(ConfigChargeMode::Fast)}
         }});
         if (error.isEmpty()) {
