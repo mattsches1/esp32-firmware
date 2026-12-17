@@ -157,19 +157,28 @@ export class PhaseSwitcher extends ConfigComponent<"phase_switcher/config", {sta
 
             <SubPage.Config id="phase_switcher_config_form" isDirty={this.isDirty()} onSave={this.save} onDirtyChange={this.setDirty}>
                 <FormRow label={__("phase_switcher.content.phase_switcher_enabled")}>
-                    <Switch desc={__("phase_switcher.content.phase_switcher_enabled_desc")} checked={state.enabled} onClick={this.toggle("enabled")} />
+                    <Switch desc={__("phase_switcher.content.phase_switcher_enabled_desc")} 
+                        checked={state.enabled} 
+                        onClick={this.toggle("enabled")} />
                 </FormRow>
-                <div>
-                    <FormRow label={__("phase_switcher.content.enable_cp_disconnect.title")} >
-                        <Switch desc={__("phase_switcher.content.enable_cp_disconnect.description")}
-                            checked={state.enable_cp_disconnect}
-                            onClick={() => {
-                                        let enable_cp_disconnect = !state.enable_cp_disconnect;
-                                        this.setState({enable_cp_disconnect: enable_cp_disconnect});
-                                    }}
-                            />
-                    </FormRow>
-                </div>
+                <FormRow label={__("phase_switcher.content.enable_cp_disconnect.title")} >
+                    <Switch desc={__("phase_switcher.content.enable_cp_disconnect.description")}
+                        checked={state.enable_cp_disconnect}
+                        onClick={() => {
+                                    let enable_cp_disconnect = !state.enable_cp_disconnect;
+                                    this.setState({enable_cp_disconnect: enable_cp_disconnect});
+                                }}
+                        />
+                </FormRow>
+                <FormRow label={__("phase_switcher.content.reset_global_current_on_disconnect.title")} >
+                    <Switch desc={__("phase_switcher.content.reset_global_current_on_disconnect.description")}
+                        checked={state.reset_global_current_on_disconnect}
+                        onClick={() => {
+                                    let reset_global_current_on_disconnect = !state.reset_global_current_on_disconnect;
+                                    this.setState({reset_global_current_on_disconnect: reset_global_current_on_disconnect});
+                                }}
+                        />
+                </FormRow>
                 <Collapse in={(!state.enable_cp_disconnect)}>
                     <div>
                         <FormRow label={__("phase_switcher.content.pause_time.title")} label_muted={__("phase_switcher.content.pause_time.description")}>
