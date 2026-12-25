@@ -275,7 +275,7 @@
 - Wrap status popup on narrow screens
 - Update timezone database
 
-2026-12-15: 2.14.0 (<unknown>)
+2026-12-15: 2.14.0 (36e7147d)
 - Add all energy meters to "ELTAKO Wallbox" Modbus TCP register set (Registers 30000+)
 - Add Modbus TCP meter support: SolarEdge inverter, EcoFlow PowerOcean [Plus] / OCEAN 2 / Stream [AC] 5000 inverter, Phoenix Contact EMpro energy meter
 - Add Modbus TCP battery support: SolarEdge inverter
@@ -327,3 +327,11 @@
 - Show currently running stage on LED when executing reset via front button
 - Add short delay before testing DC fault protector after vehicle unplug (through EVSE 2.0 Bricklet firmware 2.2.28)
 - Fix LED animation glitch (through EVSE 2.0 Bricklet firmware 2.2.28)
+
+2026-12-21: 2.15.0 (<unknown>)
+- Modbus TCP Server: Add SunSpec model 213 register table for the charger's energy meter
+- Modbus TCP: Fix Fox ESS H3 Pro energy values, based on Fox ESS H3 Pro Manager version
+- SunSpec: Read the configured byte order for float values directly from KOSTAL inverters
+- RCT Power: Improve robustness of communication
+- Automation: Remove the obsolete "Default" option from the charge-mode switching action
+- Fix the charge-mode migration to carry over the previous default if no charge mode is already saved

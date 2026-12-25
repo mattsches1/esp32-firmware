@@ -486,10 +486,10 @@ class Stage3:
         time.sleep(0.4)
         c = self.try_action('20A', lambda device: device.get_color()).c
 
-        if 1100 <= c <= 1500:
+        if 700 <= c <= 3000:
             return 'stainless', c
 
-        if 200 <= c <= 600:
+        if 200 <= c <= 400:
             return 'powder', c
 
         return 'unknown', c
@@ -500,10 +500,10 @@ class Stage3:
         time.sleep(0.4)
         c = self.try_action('20B', lambda device: device.get_color()).c
 
-        if 1450 <= c <= 1600:
+        if 1200 <= c <= 1800:
             return 'meter', c
 
-        if 200 <= c <= 500:
+        if 360 <= c <= 440:
             return 'no_meter', c
 
         return 'unknown', c
@@ -1164,12 +1164,18 @@ class Stage3:
 
             if state == 'C':
                 self.verify_voltages(['L1', 'L2', 'L3'], missing_type2_voltage_cb=functools.partial(clear_contactor, 0))
-                if (e := self.get_contactor_state_function()) != (3 if is_warp2 else 0b11011):
-                    fatal_error(f"EVSE reports contactor state {e}. Is an auxillary contact broken?")
+                time.sleep(1) # Give EVSE some time to read back the aux contact state.
+                if (err := self.get_evse_error_function()) != 0 or (e := self.get_contactor_state_function()) != (3 if is_warp2 else 0b11011):
+                    fatal_error(f"EVSE reports contactor state {e} (evse error {err}; expected 0). Is an auxillary contact broken?")
             else:
                 self.verify_voltages(p_type2=[], p_meter=['L1', 'L2', 'L3'])
-                if (e := self.get_contactor_state_function()) != (1 if is_warp2 else 0b10000):
-                    fatal_error(f"EVSE reports contactor state {e}. Is an auxillary contact stuck?")
+                time.sleep(1) # Give EVSE some time to read back the aux contact state.
+                if state == 'D':
+                    expected_error = 5
+                else:
+                    expected_error = 0
+                if (err := self.get_evse_error_function()) != expected_error or (e := self.get_contactor_state_function()) != (1 if is_warp2 else 0b10000):
+                    fatal_error(f"EVSE reports contactor state {e} (evse error {err}; expected {expected_error}). Is an auxillary contact stuck?")
 
             self.verify_evse_not_crashed()
 

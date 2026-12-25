@@ -349,15 +349,14 @@ void ChargeLimits::setup_ev_meter_soc(uint32_t slot)
         }
 
         const MeterValueID soc_vid = MeterValueID::StateOfCharge;
-        uint32_t soc_index = UINT32_MAX;
+        Meters::Index soc_index = Meters::UNKNOWN_INDEX;
         meters.fill_index_cache(slot, 1, &soc_vid, &soc_index);
 
-        if (soc_index == UINT32_MAX) {
+        if (soc_index == Meters::UNKNOWN_INDEX) {
             return EventResult::OK;
         }
 
         ev_meter_slot = slot;
-        ev_meter_soc_index = soc_index;
         ev_meter_has_soc = true;
 
         return EventResult::Deregister;

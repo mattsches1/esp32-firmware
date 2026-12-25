@@ -31,11 +31,15 @@
 #define RESOLVE_TIMEOUT 1_min
 #define UPDATE_TIMEOUT 1_min
 
+#if defined(BOARD_HAS_PSRAM)
 #define trace(fmt, ...) \
     do { \
         meters_sun_spec.trace_timestamp(); \
         logger.tracefln_plain(meters_sun_spec.trace_buffer_index, fmt __VA_OPT__(,) __VA_ARGS__); \
     } while (0)
+#else
+#define trace(fmt, ...) do {} while (0)
+#endif
 
 static MeterLocation get_model_fixed_location(uint16_t model_id)
 {
@@ -95,7 +99,6 @@ MeterClassID MeterSunSpec::get_class() const
 
 void MeterSunSpec::setup(Config *ephemeral_config)
 {
-    snprintf(print_prefix, sizeof(print_prefix), "Meter %lu: ", slot);
     snprintf(trace_prefix, sizeof(trace_prefix), "m%lur ", slot);
 
     host              = ephemeral_config->get("host")->asString();
@@ -126,7 +129,7 @@ void MeterSunSpec::setup(Config *ephemeral_config)
             read_allowed = false;
 
             if (deadline_elapsed(last_update + UPDATE_TIMEOUT)) {
-                logger.printfln("Last update occurred too long ago, reconnecting to %s:%u", host.c_str(), port);
+                logger.printfln_meter("Last update occurred too long ago, reconnecting to %s:%u", host.c_str(), port);
                 force_reconnect();
                 return;
             }
@@ -171,11 +174,6 @@ void MeterSunSpec::connect_callback(TFGenericTCPClientConnectResult result, TFGe
 
     last_connect = now_us();
     last_update = now_us();
-
-    if (phase_voltage_check_state != PhaseVoltageCheckState::Disabled) {
-        logger.printfln_meter("Checking phase voltages for float-is-le32 quirk again");
-        phase_voltage_check_state = PhaseVoltageCheckState::Pending;
-    }
 
     resolve_start();
 }
@@ -258,27 +256,21 @@ void MeterSunSpec::read_done()
           generic_read_request.start_address,
           generic_read_request.register_count);
 
+#if defined(BOARD_HAS_PSRAM)
     char data_buf[125 * 4 + 1]; // 4 nibble per register for 125 registers plus \n
     size_t data_buf_used = hexdump(generic_read_request.data, generic_read_request.register_count, data_buf, ARRAY_SIZE(data_buf), HexdumpCase::Lower);
     data_buf[data_buf_used] = '\n';
     ++data_buf_used;
 
     logger.trace_plain(meters_sun_spec.trace_buffer_index, data_buf, data_buf_used);
+#endif
 
     if (!values_declared) {
         size_t registers_to_read = generic_read_request.register_count;
 
-        if (!model_parser->detect_values(slot, generic_read_request.data, quirks, &registers_to_read, phase_voltage_indices)) {
+        if (!model_parser->detect_values(slot, generic_read_request.data, quirks, &registers_to_read)) {
             logger.printfln_meter("Detecting values of model %hu failed", model_id);
             return;
-        }
-
-        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_indices); ++i) {
-            if (phase_voltage_indices[i] != UINT32_MAX) {
-                logger.printfln_meter("Checking phase voltages for float-is-le32 quirk");
-                phase_voltage_check_state = PhaseVoltageCheckState::Pending;
-                break;
-            }
         }
 
         values_declared = true;
@@ -302,43 +294,6 @@ void MeterSunSpec::read_done()
         auto inconsistency = errors->get("inconsistency");
         inconsistency->updateUint(inconsistency->asUint() + 1);
         return;
-    }
-
-    if (phase_voltage_check_state == PhaseVoltageCheckState::Pending) {
-        bool parse_again = false;
-
-        for (size_t i = 0; i < ARRAY_SIZE(phase_voltage_indices); ++i) {
-            if (phase_voltage_indices[i] == UINT32_MAX) {
-                continue;
-            }
-
-            float value = values[phase_voltage_indices[i]];
-
-            if (value < -5 || value > 280) {
-                logger.printfln_meter("Enabling float-is-le32 quirk due to abnormal L%zu-N voltage value: %.1f V", i + 1, static_cast<double>(value));
-                quirks |= SUN_SPEC_QUIRKS_FLOAT_IS_LE32;
-                parse_again = true;
-            }
-            else if (value > 100) {
-                logger.printfln_meter("Check for float-is-le32 quirk completed due to normal L%zu-N voltage value: %.1f V", i + 1, static_cast<double>(value));
-            }
-            else {
-                continue; // phase voltage in no-mans-land, cannot decide
-            }
-
-            phase_voltage_check_state = PhaseVoltageCheckState::Finished;
-            break;
-        }
-
-        if (phase_voltage_check_state != PhaseVoltageCheckState::Finished) {
-            return;
-        }
-
-        if (parse_again && !model_parser->parse_values(values, generic_read_request.data, quirks)) {
-            auto inconsistency = errors->get("inconsistency");
-            inconsistency->updateUint(inconsistency->asUint() + 1);
-            return;
-        }
     }
 
     last_update = now_us();
@@ -385,7 +340,7 @@ void MeterSunSpec::resolve_start()
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsuggest-attribute=format"
 #endif
-    resolver = SunSpecResolver::create(print_prefix,
+    resolver = SunSpecResolver::create(event_log_message_prefix,
                                        [this](const char *fmt, va_list args) { logger.vprintfln(fmt, args); },
                                        trace_prefix,
                                        [](const char *fmt, va_list args) { meters_sun_spec.trace_timestamp(); logger.vtracefln_plain(meters_sun_spec.trace_buffer_index, fmt, args); },
@@ -422,6 +377,8 @@ void MeterSunSpec::resolve_result(SunSpecResolverCommonModel *common_model, uint
 
     quirks = 0;
 
+    bool read_kostal_byte_order = false;
+
     if (sun_spec_is_kostal(common_model->Mn)) {
         bool acc32_is_int32 = true;
 
@@ -435,6 +392,12 @@ void MeterSunSpec::resolve_result(SunSpecResolverCommonModel *common_model, uint
                 // KOSTAL fixed this bug in version 2.6.0
                 acc32_is_int32 = false;
             }
+        }
+        else {
+            // KOSTAL inverters allow to configure the byte order of float values
+            // and also apply it to the SunSpec registers. the configured byte order
+            // is reported in register 5
+            read_kostal_byte_order = true;
         }
 
         if (acc32_is_int32) {
@@ -469,7 +432,7 @@ void MeterSunSpec::resolve_result(SunSpecResolverCommonModel *common_model, uint
     }
     else if (strcmp(common_model->Mn, "Fronius") == 0) {
         if (model_id >= 200 && model_id < 300 && location == MeterLocation::Load) {
-            // in the Fronius world model import is posivtive and export is negative,
+            // in the Fronius world model import is positive and export is negative,
             // the same as in our world model. but in the Fronius world model loads
             // are viewed from the perspective of the inverter, not viewed from the
             // perspective of the load itself. this means that a load that is importing
@@ -485,5 +448,67 @@ void MeterSunSpec::resolve_result(SunSpecResolverCommonModel *common_model, uint
         logger.printfln_meter("Enabling SunSpec quirks mode 0x%02lx for %s device", quirks, common_model->Mn);
     }
 
+    if (read_kostal_byte_order) {
+        read_kostal_byte_order_start(start_address);
+        return;
+    }
+
     read_start(start_address, model_parser->get_interesting_registers_count());
+}
+
+void MeterSunSpec::read_kostal_byte_order_start(uint16_t start_address)
+{
+    if (shared_client == nullptr || shared_client->get_connection_status() != TFGenericTCPClientConnectionStatus::Connected) {
+        return; // reading will be restarted by the automatic reconnect
+    }
+
+    static_cast<TFModbusTCPSharedClient *>(shared_client)->transact(device_address,
+                                                                    TFModbusTCPFunctionCode::ReadHoldingRegisters,
+                                                                    5,
+                                                                    1,
+                                                                    &kostal_byte_order,
+                                                                    2_s,
+    [this, start_address](TFModbusTCPClientTransactionResult result, const char *error_message) {
+        if (result != TFModbusTCPClientTransactionResult::Success) {
+            trace("m%lu a5 c1 e%lu", slot, static_cast<uint32_t>(result));
+
+            if (result == TFModbusTCPClientTransactionResult::NotConnected
+             || result == TFModbusTCPClientTransactionResult::Aborted) {
+                // reading will be restarted by the automatic reconnect
+                return;
+            }
+
+            logger.printfln_meter("Could not read KOSTAL byte order from register 5: %s (%d)%s%s",
+                                  get_tf_modbus_tcp_client_transaction_result_name(result),
+                                  static_cast<int>(result),
+                                  error_message != nullptr ? " / " : "",
+                                  error_message != nullptr ? error_message : "");
+
+            if (result != TFModbusTCPClientTransactionResult::ModbusIllegalFunction
+             && result != TFModbusTCPClientTransactionResult::ModbusIllegalDataAddress) {
+                if (result == TFModbusTCPClientTransactionResult::Timeout) {
+                    record_timeout();
+                }
+
+                resolve_start_delayed();
+                return;
+            }
+
+            // register 5 is not available, assume the device follows the SunSpec standard
+            logger.printfln_meter("Assuming big-endian (ABCD) byte order for KOSTAL device");
+        }
+        else {
+            trace("m%lu a5 c1 v%u", slot, kostal_byte_order);
+
+            if (kostal_byte_order == 0) {
+                logger.printfln_meter("Enabling float-is-le32 quirk for KOSTAL device configured for little-endian (CDAB) byte order");
+                quirks |= SUN_SPEC_QUIRKS_FLOAT_IS_LE32;
+            }
+            else if (kostal_byte_order != 1) {
+                logger.printfln_meter("KOSTAL device reports unknown byte order %u, assuming big-endian (ABCD)", kostal_byte_order);
+            }
+        }
+
+        read_start(start_address, model_parser->get_interesting_registers_count());
+    });
 }

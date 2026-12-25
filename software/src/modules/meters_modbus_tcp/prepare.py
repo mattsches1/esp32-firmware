@@ -100,6 +100,13 @@ with open('meter_modbus_tcp.h', 'r') as f:
             METER_MODBUS_TCP_REGISTER_BUFFER_SIZE = int(m.group(1))
             break
 
+# value indices are stored as uint8_t, the values 0xFC to 0xFF are reserved for special markers
+VALUE_INDEX_MAX = 0xFB
+
+if meters_max_values_per_meter - 1 > VALUE_INDEX_MAX:
+    print(f'Error: meters_max_values_per_meter {meters_max_values_per_meter} is too big for uint8_t value indices')
+    sys.exit(1)
+
 for module in modules:
     for display_name in module.display_names:
         display_names[display_name[0]] = display_name[1]
@@ -239,15 +246,35 @@ for spec in specs:
     for variant_spec in spec.get('variants', [None]):
         spec_name = util.FlavoredName(spec['name'].format(variant=variant_spec)).get()
         table_id = util.FlavoredName(spec['table_id'].format(variant=variant_spec)).get()
+        virtual_meter = None
 
         if 'virtual_meter' in spec:
-            virtual_meters.setdefault(table_id, []).append((util.FlavoredName(spec['virtual_meter']).get(), spec_name, spec['fixed_location']))
+            virtual_meter = spec['virtual_meter']
 
-        if spec['selection'] == 'secondary' and 'virtual_meter' in spec:
+            if isinstance(virtual_meter, dict):
+                if variant_spec == None:
+                    print(f'Error: {spec_name.space} has virtual_meter variant without variants')
+                    sys.exit(1)
+
+                virtual_meter = virtual_meter.get(variant_spec)
+
+            if virtual_meter != None:
+                virtual_meters.setdefault(table_id, []).append((util.FlavoredName(virtual_meter).get(), spec_name, spec['fixed_location']))
+
+        selection = spec['selection']
+
+        if isinstance(selection, dict):
+            if variant_spec == None:
+                print(f'Error: {spec_name.space} has selection variant without variants')
+                sys.exit(1)
+
+            selection = selection[variant_spec]
+
+        if selection == 'secondary' and virtual_meter != None:
             print(f'Error: {spec_name.space} has virtual_meter while having secondary selection')
             sys.exit(1)
 
-        if spec['selection'] == 'primary' and 'virtual_meter' not in spec:
+        if selection == 'primary' and virtual_meter == None:
             for i, line in enumerate(list(table_lookup_cases)):
                 table_lookup_cases[i] = line.replace(f'table = &{table_id.under}_table;', f'table = &{spec_name.under}_table;')
 
@@ -266,6 +293,7 @@ for spec in specs:
         value_ids_raw = []
         value_ids = []
         value_index = []
+        value_index_is_identity = True
         f32_negative_max_as_nan = 'true' if spec.get('f32_negative_max_as_nan', False) else 'false'
         current_index = 0
         pv_voltage_values = []
@@ -434,10 +462,13 @@ for spec in specs:
 
             if value['value_id'] == 'VALUE_ID_META':
                 value_index.append('    VALUE_INDEX_META,')
+                value_index_is_identity = False
             elif value['value_id'] == 'VALUE_ID_DEBUG':
                 value_index.append('    VALUE_INDEX_DEBUG,')
+                value_index_is_identity = False
             elif value['value_id'] == 'VALUE_ID_GAP_FILLER':
                 value_index.append('    VALUE_INDEX_GAP_FILLER,')
+                value_index_is_identity = False
             else:
                 if value['value_id'] in value_ids_raw:
                     print(f'Error: Value {spec_name.space} / {value["name"]} has duplicate ID {value["value_id"]}')
@@ -481,21 +512,30 @@ for spec in specs:
         if len(value_ids) > 0:
             specs_cpp.append(f'static const MeterValueID {spec_name.under}_ids[] = {{\n{"\n".join(value_ids)}\n}};')
 
-        specs_cpp.append(f'static const uint32_t {spec_name.under}_index[] = {{\n{"\n".join(value_index)}\n}};')
+        if not value_index_is_identity:
+            specs_cpp.append(f'static const uint8_t {spec_name.under}_index[] = {{\n{"\n".join(value_index)}\n}};')
 
         specs_cpp.append(f'extern const MeterModbusTCP::TableSpec {spec_name.under}_table = {{\n'
-                         f'    MeterLocation::{spec['fixed_location']},\n'
-                         f'    {spec_name.under}_specs,\n'
-                         f'    ARRAY_SIZE({spec_name.under}_specs),\r')
+                         f'    {spec_name.under}_specs,\r')
 
         if len(value_ids) > 0:
-            specs_cpp.append(f'    {spec_name.under}_ids,\n'
-                             f'    ARRAY_SIZE({spec_name.under}_ids),\r')
+            specs_cpp.append(f'    {spec_name.under}_ids,\r')
         else:
-            specs_cpp.append('    nullptr,\n'
-                             '    0,\r')
+            specs_cpp.append('    nullptr, // no IDs\r')
 
-        specs_cpp.append(f'    {spec_name.under}_index,\n'
+        if value_index_is_identity:
+            specs_cpp.append('    nullptr, // identity mapping\r')
+        else:
+            specs_cpp.append(f'    {spec_name.under}_index,\r')
+
+        specs_cpp.append(f'    ARRAY_SIZE({spec_name.under}_specs),\r')
+
+        if len(value_ids) > 0:
+            specs_cpp.append(f'    ARRAY_SIZE({spec_name.under}_ids),\r')
+        else:
+            specs_cpp.append('    0, // no IDs\r')
+
+        specs_cpp.append(f'    MeterLocation::{spec['fixed_location']},\n'
                          f'    {f32_negative_max_as_nan},\n'
                           '};')
 
@@ -628,9 +668,9 @@ h += '#pragma once\n\n'
 h += '#include "config.h"\n'
 h += '#include "../meter_modbus_tcp.h"\n'
 h += '#include "meter_modbus_tcp_table_id.enum.h"\n\n'
-h += '#define VALUE_INDEX_META       0xFFFFFFFEu\n'
-h += '#define VALUE_INDEX_DEBUG      0xFFFFFFFDu\n'
-h += '#define VALUE_INDEX_GAP_FILLER 0xFFFFFFFCu\n'
+h += '#define VALUE_INDEX_META       0xFEu\n'
+h += '#define VALUE_INDEX_DEBUG      0xFDu\n'
+h += '#define VALUE_INDEX_GAP_FILLER 0xFCu\n'
 h += '#define VALUE_INDEX_CUT_OFF    VALUE_INDEX_GAP_FILLER\n\n'
 h += f'#define START_ADDRESS_VIRTUAL_BASE {START_ADDRESS_VIRTUAL_BASE}\n\n'
 h += 'void get_meter_modbus_tcp_table_prototypes(std::vector<ConfUnionPrototype<MeterModbusTCPTableID>> *table_prototypes);\n\n'
@@ -716,11 +756,11 @@ for spec_name, values in calculations.items():
         calculate_values_inc += f'\n    // {value[0]["name"]}\n'
 
         for i, input_ in enumerate(value[1]):
-            calculate_values_inc += f'    {"" if v == 0 and i == 0 else "else "}if (spec->start_address == {spec_name.camel}Address::{input_["_address_name"].replace(" ", "")}) {{\n'
+            calculate_values_inc += f'    {"" if v == 0 and i == 0 else "else "}if (start_address == {spec_name.camel}Address::{input_["_address_name"].replace(" ", "")}) {{\n'
             calculate_values_inc += f'        {spec_name.under}.{input_["_address_name"].lower().replace(" ", "_")} = value;\n'
             calculate_values_inc +=  '    }\n'
 
-        calculate_values_inc += f'    else if (spec->start_address == {spec_name.camel}Address::{value[0]["_address_name"].replace(" ", "")}) {{\n'
+        calculate_values_inc += f'    else if (start_address == {spec_name.camel}Address::{value[0]["_address_name"].replace(" ", "")}) {{\n'
 
         if value[0]['value_id'] == 'VoltagePVAvg':
             calculate_values_inc += '        float voltage_sum = 0.0f;\n'

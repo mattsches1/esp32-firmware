@@ -136,12 +136,8 @@ static float acc32_to_float(uint32_t val, int32_t sunssf)
     return static_cast<float>(u.u32) * get_sun_spec_scale_factor(sunssf);
 }
 
-bool MetersSunSpecParser160::detect_values(uint32_t slot, const uint16_t *const register_data, uint32_t quirks, size_t *registers_to_read, uint32_t phase_voltage_indices[3])
+bool MetersSunSpecParser160::detect_values(uint32_t slot, const uint16_t *const register_data, uint32_t quirks, size_t *registers_to_read)
 {
-    phase_voltage_indices[0] = UINT32_MAX;
-    phase_voltage_indices[1] = UINT32_MAX;
-    phase_voltage_indices[2] = UINT32_MAX;
-
     if (!is_valid(register_data)) {
         return false;
     }
@@ -156,10 +152,10 @@ bool MetersSunSpecParser160::detect_values(uint32_t slot, const uint16_t *const 
         break;
 
     case Mode::FroniusGEN24Plus:
-        // Fronius GEN24 Plus maps its battery charing/discharging at MPPT 3 and 4 that need
+        // Fronius GEN24 Plus maps its battery charging/discharging at MPPT 3 and 4 that need
         // to be ignored. Fronius GEN24 and Fronius GEN24 Plus have the same manufacturer and
-        // model in the SunSpec Common model, so they cannot be distiguished by that. Instead
-        // we use the actual MPPT count to distiguish them. Fronius GEN24 has two actual MPPT.
+        // model in the SunSpec Common model, so they cannot be distinguished by that. Instead
+        // we use the actual MPPT count to distinguish them. Fronius GEN24 has two actual MPPT.
         // Fronius GEN24 Plus reports four in total, but only has two actual MPPT too.
         if (block->N == 4) {
             mppt_count = 2;
@@ -168,10 +164,10 @@ bool MetersSunSpecParser160::detect_values(uint32_t slot, const uint16_t *const 
         break;
 
     case Mode::FroniusVertoPlus:
-        // Fronius Verto Plus maps its battery charing/discharging at MPPT 4 and 5 that need
+        // Fronius Verto Plus maps its battery charging/discharging at MPPT 4 and 5 that need
         // to be ignored. Fronius Verto and Fronius Verto Plus have the same manufacturer and
-        // model in the SunSpec Common model, so they cannot be distiguished by that. Instead
-        // we use the actual MPPT count to distiguish them. Fronius Verto has three or four
+        // model in the SunSpec Common model, so they cannot be distinguished by that. Instead
+        // we use the actual MPPT count to distinguish them. Fronius Verto has three or four
         // actual MPPT, depending on the exact model. Fronius Verto Plus reports five in total,
         // but only has three actual MPPT.
         if (block->N == 5) {
@@ -251,7 +247,6 @@ bool MetersSunSpecParser160::is_model_length_supported(uint32_t model_length)
     return model_length >= (MODEL_160_REGISTER_COUNT - 2) && ((model_length - (MODEL_160_REGISTER_COUNT - 2)) % MODEL_160_MPPT_REGISTER_COUNT) == 0;
 }
 
-[[gnu::const]]
 uint32_t MetersSunSpecParser160::get_interesting_registers_count()
 {
     return MODEL_160_REGISTER_COUNT + mppt_count * MODEL_160_MPPT_REGISTER_COUNT;

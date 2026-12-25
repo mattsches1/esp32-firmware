@@ -79,6 +79,8 @@ public:
 
     bool vehicle_connected = false;
 
+    bool update_in_progress() const { return flash_firmware_in_progress || install_firmware_in_progress; }
+
     bool erase_other_partition(String &msg, PartitionEraseType erase_type);
 
     void handle_index_data(const void *data, size_t data_len);
@@ -89,6 +91,7 @@ public:
     int change_update_partition_to_invalid(const char *reason, bool silent = false);
 
 private:
+    void boot_other_partition(const char *other_partition_label, String &errmsg);
     int change_partition_ota_state_from_to(const esp_partition_t *partition, esp_ota_img_states_t expected_ota_state, esp_ota_img_states_t new_ota_state, const char *reason, bool silent);
     bool is_vehicle_blocking_update() const;
 #if signature_sodium_public_key_length != 0
@@ -102,6 +105,7 @@ private:
     void report_flash_firmware_progress_http_thread(bool force = false);
     void update_install_state();
     bool sbv2_sign_app(uint8_t *scratch_buffer, size_t scratch_buffer_len);
+    bool firmware_protects_keys() const;
 
     ConfigRoot config;
     ConfigRoot state;
@@ -127,6 +131,7 @@ private:
         uint8_t fw_version_beta = 0; // since firmware info version 2, before it's 0xFF
         char product_id[61] = {}; // since firmware info version 3, before it's 0xFF
         uint8_t padded_application_sha256sum[32] = {}; // since firmware info version 4, before it's 0xFF
+        uint8_t key_protection_version = 0; // since firmware info version 5, before it's 0xFF
     };
 
     BlockReader<firmware_info_t> firmware_info;
@@ -147,13 +152,13 @@ private:
 #endif
 
     String update_url;
-    AsyncHTTPSClient https_client;
     int cert_id = -1;
-    char index_buf[64 + 1];
+    AsyncHTTPSClient https_client;
     size_t index_buf_used;
+    size_t application_len;
+    size_t padded_application_len;
+    char index_buf[64 + 1];
     bool check_for_update_in_progress = false;
     bool install_firmware_in_progress = false;
     bool mark_update_partition_invalid = true;
-    size_t application_len;
-    size_t padded_application_len;
 };
