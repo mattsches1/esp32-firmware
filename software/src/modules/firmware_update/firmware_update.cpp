@@ -309,6 +309,7 @@ void FirmwareUpdate::pre_setup()
         {"check_state", Config::Enum(CheckState::Idle)},
         {"update_version", Config::Str("", 0, SEMANTIC_VERSION_MAX_STRING_LENGTH)},
         {"running_partition", Config::Str("", 0, 16)},
+        {"validation_deadline", Config::Uptime()},
         {"app0_state", Config::Uint32(ESP_OTA_IMG_ERROR)},
         {"app0_version", Config::Str("", 0, SEMANTIC_VERSION_MAX_STRING_LENGTH)},
         {"app1_state", Config::Uint32(ESP_OTA_IMG_ERROR)},
@@ -367,6 +368,12 @@ void FirmwareUpdate::setup()
     read_app_partition_state();
 
     if (enable_rollback) {
+        // Use the info/keep_alive clock so the countdown survives browser reloads.
+        const String &running = state.get("running_partition")->asString();
+        if ((running == "app0" && state.get("app0_state")->asUint() == ESP_OTA_IMG_PENDING_VERIFY) ||
+            (running == "app1" && state.get("app1_state")->asUint() == ESP_OTA_IMG_PENDING_VERIFY)) {
+            state.get("validation_deadline")->updateUptime(now_us() + VALIDATE_FIRMWARE_DELAY);
+        }
         task_scheduler.scheduleOnce([this]() {
             change_running_partition_from_pending_verify_to_valid("delayed validate");
         }, VALIDATE_FIRMWARE_DELAY);
@@ -381,6 +388,13 @@ static void install_state_to_json_error(InstallState state, TFJsonSerializer *js
     json_ptr->addMemberNumber("error", static_cast<uint8_t>(state));
     json_ptr->endObject();
     json_ptr->end();
+}
+
+bool FirmwareUpdate::firmware_protects_keys() const
+{
+    return firmware_info.block_found
+        && firmware_info.block.version >= 5
+        && static_cast<int>(firmware_info.block.key_protection_version) >= OPTIONS_FIRMWARE_UPDATE_KEY_PROTECTION_VERSION();
 }
 
 #if signature_sodium_public_key_length != 0
@@ -474,6 +488,9 @@ InstallState FirmwareUpdate::check_firmware_info(bool detect_downgrade, bool log
                 json_ptr->addMemberNumber("error", static_cast<uint8_t>(InstallState::Downgrade));
                 json_ptr->addMemberString("firmware_version", fw_version_str);
                 json_ptr->addMemberString("installed_version", build_version_full_str());
+#if signature_sodium_public_key_length != 0 && MODULE_KEY_STORE_AVAILABLE()
+                json_ptr->addMemberBoolean("erases_keys", key_store.has_protected_key() && !firmware_protects_keys());
+#endif
                 json_ptr->endObject();
                 json_ptr->end();
             }
@@ -671,6 +688,9 @@ InstallState FirmwareUpdate::handle_firmware_chunk(size_t chunk_offset, uint8_t 
 
                 json_ptr->addMemberString("expected_publisher", signature_publisher);
                 json_ptr->addMemberNumber("cookie", signature_override_cookie);
+#if MODULE_KEY_STORE_AVAILABLE()
+                json_ptr->addMemberBoolean("erases_keys", key_store.has_protected_key());
+#endif
                 json_ptr->endObject();
                 json_ptr->end();
             }
@@ -680,6 +700,29 @@ InstallState FirmwareUpdate::handle_firmware_chunk(size_t chunk_offset, uint8_t 
         }
 
         logger.printfln("Update signature is valid, published by %s", signature_info.block.publisher);
+
+#if MODULE_KEY_STORE_AVAILABLE()
+        // Older signed firmware could pass the keys on to an unsigned update.
+        if (key_store.has_protected_key() && !firmware_protects_keys()) {
+            signature_override_cookie = esp_random();
+
+            if (signature_override_cookie == 0) {
+                signature_override_cookie = 1;
+            }
+
+            if (json_ptr != nullptr) {
+                json_ptr->addObject();
+                json_ptr->addMemberNumber("error", static_cast<uint8_t>(InstallState::KeyProtectionMissing));
+                json_ptr->addMemberNumber("cookie", signature_override_cookie);
+                json_ptr->addMemberBoolean("erases_keys", true);
+                json_ptr->endObject();
+                json_ptr->end();
+            }
+
+            logger.printfln("Update does not protect keys");
+            return InstallState::KeyProtectionMissing;
+        }
+#endif
 #endif
 
 #ifdef CONFIG_SECURE_BOOT
@@ -712,8 +755,20 @@ static const char *firmware_url_suffix = "_ota.bin";
 static size_t firmware_url_suffix_len = strlen(firmware_url_suffix);
 #endif
 
-static void boot_other_partition(const char *other_partition_label, String &errmsg)
+void FirmwareUpdate::boot_other_partition(const char *other_partition_label, String &errmsg)
 {
+    if (update_in_progress()) {
+        errmsg = "Firmware update in progress";
+        return;
+    }
+
+#if signature_sodium_public_key_length != 0
+    if (signature_override_cookie != 0) {
+        errmsg = "Firmware installation awaiting confirmation";
+        return;
+    }
+#endif
+
     const esp_partition_t *running_partition = esp_ota_get_running_partition();
 
     if (running_partition == nullptr) {
@@ -746,6 +801,18 @@ static void boot_other_partition(const char *other_partition_label, String &errm
         errmsg = string_printf<48>("Other partition not found: %s", other_partition_label);
         return;
     }
+
+#if MODULE_KEY_STORE_AVAILABLE()
+    if (key_store.has_protected_key()) {
+        esp_ota_img_states_t ota_state;
+        // A validated enrollment image can retry its pinned release after rollback.
+        if (esp_ota_get_state_partition(other_partition, &ota_state) != ESP_OK ||
+            (ota_state != ESP_OTA_IMG_VALID && ota_state != ESP_OTA_IMG_ABORTED)) {
+            errmsg = "Other firmware is not ready to boot";
+            return;
+        }
+    }
+#endif
 
     esp_err_t err = esp_ota_set_boot_partition(other_partition);
 
@@ -909,6 +976,14 @@ void FirmwareUpdate::register_urls()
         logger.printfln("Overriding failed signature verification");
 
         signature_override_cookie = 0;
+
+#if MODULE_KEY_STORE_AVAILABLE()
+        if (!key_store.erase_protected_keys()) {
+            Update.abort();
+            errmsg = "Could not erase protected keys";
+            return;
+        }
+#endif
 
 #ifdef CONFIG_SECURE_BOOT
         if (!sbv2_sign_app(nullptr, 0)) {
@@ -1277,7 +1352,11 @@ int FirmwareUpdate::change_running_partition_from_pending_verify_to_valid(const 
         return -1;
     }
 
-    return change_partition_ota_state_from_to(running_partition, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID, reason, silent);
+    const int result = change_partition_ota_state_from_to(running_partition, ESP_OTA_IMG_PENDING_VERIFY, ESP_OTA_IMG_VALID, reason, silent);
+    if (result > 0) {
+        state.get("validation_deadline")->updateUptime(0_us);
+    }
+    return result;
 }
 
 int FirmwareUpdate::change_running_partition_from_pending_verify_to_new(const char *reason, bool silent)
@@ -1953,13 +2032,13 @@ void FirmwareUpdate::update_install_state()
     auto progress = install_state.get("progress");
 
     origin->updateEnum(InstallOrigin::FlashFirmware);
-    origin->set_updated(0xFF);
+    origin->set_updated(API_BACKEND_FLAG_ALL);
 
     state_->updateEnum(flash_firmware_state);
-    state_->set_updated(0xFF);
+    state_->set_updated(API_BACKEND_FLAG_ALL);
 
     progress->updateEnum(flash_firmware_progress);
-    progress->set_updated(0xFF);
+    progress->set_updated(API_BACKEND_FLAG_ALL);
 }
 
 #ifdef CONFIG_SECURE_BOOT

@@ -31,11 +31,15 @@ let x = {
             "downgrade_title": "Firmware downgrade",
             "downgrade_body": /*SFN*/(firmware_version: string, installed_version: string) => `Firmware file contains a downgrade to version ${firmware_version}. Installed is version ${installed_version}.`/*NF*/,
             "confirm_downgrade": "Downgrade firmware",
+            "upload_firmware": "Upload firmware",
             "signature_verify_failed_title": "Signature mismatch",
             "signature_verify_failed_body": /*FFN*/(actual_publisher: string, expected_publisher: string) =>
                 <>The firmware file was <strong>not</strong> published by <span class="text-success">{expected_publisher}</span>
                 {actual_publisher == null ? <> and is <strong>not</strong> to be trusted</> : <>, but supposedly by <span class="text-danger">{actual_publisher}</span> instead</>}!
                 The publisher <span class="text-success">{expected_publisher}</span> does <strong>not</strong> warrant the security and functionality of this unknown firmware!</>/*NF*/,
+            "key_protection_missing_title": "Firmware without key protection",
+            "key_protection_missing_body": <>This older firmware does not support device key protection.</>,
+            "erases_keys_warning": <><strong>Warning: The charger’s private keys will be permanently erased before this firmware is installed. This will make the associated certificates unusable. The charger will no longer be able to communicate with the vehicle via ISO 15118-20.</strong> Reinstalling the current firmware will not restore the keys.</>,
             "abort_update": "Abort",
             "confirm_override": "Install firmware anyway",
             "check_for_update": "Check for update",
@@ -90,6 +94,7 @@ let x = {
             "install_state_29": "Signature info in firmware file is corrupted (checksum error)",
             "install_state_30": "Application in firmware file is corrupted (checksum error)",
             "install_state_31": "Secure Boot signature generation failed",
+            "install_state_32": "This firmware does not support key protection. It cannot be installed automatically, only manually by uploading a firmware file",
             "build_time": /*SFN*/(build_time: string) => `created ${build_time}`/*NF*/,
             "publisher": /*SFN*/(publisher: string) => `by ${publisher}`/*NF*/,
             "install_failed": "Install failed"

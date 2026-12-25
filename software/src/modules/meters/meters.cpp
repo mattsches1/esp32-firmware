@@ -23,6 +23,7 @@
 #include "generated/module_dependencies.h"
 #include "meter_class_none.h"
 #include "generated/comparator.enum.h"
+#include "generated/meter_generators.h"
 #include "generated/meter_value_imexdiff.h"
 #include "tools.h"
 #include "tools/malloc.h"
@@ -35,8 +36,6 @@
 // The code is this file contains several casts to a type defined by a macro, which may result in useless casts.
 #pragma GCC diagnostic ignored "-Wuseless-cast"
 #endif
-
-static MeterGeneratorNone meter_generator_none;
 
 static inline float get_value_from_concat_values(size_t index, size_t base_values_length, const float *base_values, float *extra_values)
 {
@@ -229,11 +228,6 @@ void Meters::pre_setup()
         init_uint32_array(meter_slot.index_cache_currents,      INDEX_CACHE_CURRENT_COUNT,       UINT32_MAX);
     }
 
-    generators = static_cast<decltype(generators)>(malloc(offsetof(generators_t, gs) + METER_CLASS_ID_COUNT * sizeof(generators->gs[0])));
-    generators->count = 0;
-
-    register_meter_generator(MeterClassID::None, &meter_generator_none);
-
 #if MODULE_AUTOMATION_AVAILABLE()
     automation.register_action(
         AutomationActionID::MeterReset,
@@ -265,13 +259,13 @@ void Meters::pre_setup()
 void Meters::setup()
 {
     // Create config prototypes, depending on available generators.
-    ConfUnionPrototype<MeterClassID> *config_prototypes = perm_new_array<ConfUnionPrototype<MeterClassID>>(generators->count, DRAM);
+    ConfUnionPrototype<MeterClassID> *config_prototypes = perm_new_array<ConfUnionPrototype<MeterClassID>>(METER_GENERATOR_COUNT, DRAM);
 
-    for (uint32_t i = 0; i < generators->count; i++) {
-        const generator_t *generator = generators->gs + i;
+    for (size_t i = 0; i < METER_GENERATOR_COUNT; i++) {
+        const MeterGeneratorEntry &entry = meter_generators[i];
         config_prototypes[i] = {
-            generator->meter_class_id,
-            *(generator->generator->get_config_prototype())
+            entry.meter_class_id,
+            *(entry.generator->get_config_prototype())
         };
     }
 
@@ -291,12 +285,18 @@ void Meters::setup()
         }
 
         // Initialize config.
-        meter_slot.config_union = Config::Union(
-            *get_generator_for_class(meter_class)->get_config_prototype(),
-            meter_class,
-            config_prototypes,
-            static_cast<uint8_t>(generators->count)
-        );
+        meter_slot.config_union = ConfigRoot{
+            Config::Union(
+                *get_generator_for_class(meter_class)->get_config_prototype(),
+                meter_class,
+                config_prototypes,
+                METER_GENERATOR_COUNT
+            ),
+            [this](Config &cfg, ConfigSource source) -> String {
+                MeterClassID update_meter_class = cfg.getTag<MeterClassID>();
+                return get_generator_for_class(update_meter_class)->validate_config(*static_cast<Config *>(cfg.get()), source);
+            }
+        };
 
         // Load config.
         api.restorePersistentConfig(get_path(slot, Meters::PathType::Config), &meter_slot.config_union);
@@ -326,10 +326,10 @@ void Meters::setup()
         // The updated flag is still set from restoring the config.
         // Clear it to detect changes made by the meter setup function
         // that might patch the location
-        meter_slot.config_union.clear_updated(0xFF);
+        meter_slot.config_union.clear_updated(API_BACKEND_FLAG_ALL);
         meter->setup(static_cast<Config *>(meter_slot.config_union.get()));
 
-        if (meter_slot.config_union.was_updated(0xFF)) {
+        if (meter_slot.config_union.was_updated(API_BACKEND_FLAG_ALL)) {
             api.writeConfig(get_path(slot, Meters::PathType::Config), &meter_slot.config_union);
         }
 
@@ -343,10 +343,6 @@ void Meters::setup()
         meter_slot.meter = meter;
     }
 
-    // The generators aren't used anymore at the moment.
-    free(generators);
-    generators = nullptr;
-
     task_scheduler.scheduleUncancelable([this](){
         micros_t now = now_us();
         uint32_t current_history_slot = (now / minutes_t{HISTORY_MINUTE_INTERVAL}).as<uint32_t>();
@@ -357,7 +353,6 @@ void Meters::setup()
         bool valid_samples[OPTIONS_METERS_MAX_SLOTS()];
         const bool have_ws_client = ws.haveActiveClient();
 #endif
-
 
         for (uint32_t slot = 0; slot < OPTIONS_METERS_MAX_SLOTS(); slot++) {
             MeterSlot &meter_slot = this->meter_slots[slot];
@@ -557,54 +552,23 @@ void Meters::pre_reboot()
     }
 }
 
-void Meters::register_meter_generator(MeterClassID meter_class, IMeterGenerator *generator)
-{
-    for (size_t i = 0; i < generators->count; i++) {
-        const generator_t *gen = generators->gs + i;
-
-        MeterClassID known_class = gen->meter_class_id;
-        if (meter_class == known_class) {
-            logger.printfln("Tried to register meter generator for already registered meter class %lu.", static_cast<uint32_t>(meter_class));
-            return;
-        }
-    }
-
-    assert(generators->count < METER_CLASS_ID_COUNT);
-
-    generator_t *gen = generators->gs + generators->count;
-    gen->meter_class_id = meter_class;
-    gen->generator = generator;
-    generators->count++;
-}
-
 IMeterGenerator *Meters::get_generator_for_class(MeterClassID meter_class)
 {
-    for (size_t i = 0; i < generators->count; i++) {
-        const generator_t *gen = generators->gs + i;
+    for (size_t i = 0; i < METER_GENERATOR_COUNT; i++) {
+        const MeterGeneratorEntry &entry = meter_generators[i];
 
-        MeterClassID known_class = gen->meter_class_id;
-        if (meter_class == known_class) {
-            return gen->generator;
+        if (meter_class == entry.meter_class_id) {
+            return entry.generator;
         }
-    }
-
-    if (meter_class == MeterClassID::None) {
-        logger.printfln("No generator for dummy meter available. This is probably fatal.");
-        return nullptr;
     }
 
     logger.printfln("No generator for meter class %lu.", static_cast<uint32_t>(meter_class));
-    return get_generator_for_class(MeterClassID::None);
+    return &meter_generator_none;
 }
 
 IMeter *Meters::new_meter_of_class(MeterClassID meter_class, uint32_t slot, Config *state, Config *errors)
 {
-    IMeterGenerator *generator = get_generator_for_class(meter_class);
-
-    if (!generator)
-        return nullptr;
-
-    return generator->new_meter(slot, state, errors);
+    return get_generator_for_class(meter_class)->new_meter(slot, state, errors);
 }
 
 IMeter *Meters::get_meter(uint32_t slot)
@@ -828,7 +792,7 @@ MeterValueAvailability Meters::get_values(uint32_t slot, const Config **values, 
     }
 }
 
-MeterValueAvailability Meters::get_values_with_cache(uint32_t slot, float *values, const uint32_t *index_cache, size_t value_count, micros_t max_age)
+MeterValueAvailability Meters::get_values_with_cache(uint32_t slot, float *values, const Index *index_cache, size_t value_count, micros_t max_age)
 {
     if (slot >= OPTIONS_METERS_MAX_SLOTS()) {
         return MeterValueAvailability::Unavailable;
@@ -838,19 +802,19 @@ MeterValueAvailability Meters::get_values_with_cache(uint32_t slot, float *value
     const uint32_t meter_value_count = static_cast<uint32_t>(meter_slot.values.count());
 
     for (size_t i = 0; i < value_count; i++) {
-        uint32_t index = index_cache[i];
+        Index index = index_cache[i];
 
-        if (index == UINT32_MAX) {
+        if (index == UNKNOWN_INDEX) {
             values[i] = NAN;
         } else if (index < meter_value_count) {
             values[i] = meter_slot.values.get(index)->asFloat();
         } else {
-            uint32_t extra_value_index = index - meter_value_count;
+            Index extra_value_index = static_cast<Meters::Index>(index - meter_value_count);
 
             if (extra_value_index < meter_slot.extra_value_id_count) {
                 values[i] = get_extended_value(&meter_slot.values, &(meter_slot.extra_value_ids[extra_value_index]));
             } else {
-                logger.printfln_meter("Attempted to get index %lu via cache but have only %lu values and %u extra values", index, meter_value_count, meter_slot.extra_value_id_count);
+                logger.printfln_meter("Attempted to get index %lu via cache but have only %lu values and %u extra values", static_cast<uint32_t>(index), meter_value_count, meter_slot.extra_value_id_count);
                 values[i] = NAN;
                 return MeterValueAvailability::Unavailable;
             }
@@ -864,9 +828,9 @@ MeterValueAvailability Meters::get_values_with_cache(uint32_t slot, float *value
     }
 }
 
-MeterValueAvailability Meters::get_value_by_index(uint32_t slot, uint32_t index, float *value_out, micros_t max_age)
+MeterValueAvailability Meters::get_value_by_index(uint32_t slot, Index index, float *value_out, micros_t max_age)
 {
-    if (slot >= OPTIONS_METERS_MAX_SLOTS() || index == UINT32_MAX) {
+    if (slot >= OPTIONS_METERS_MAX_SLOTS() || index == UNKNOWN_INDEX) {
         *value_out = NAN;
         return MeterValueAvailability::Unavailable;
     }
@@ -877,7 +841,7 @@ MeterValueAvailability Meters::get_value_by_index(uint32_t slot, uint32_t index,
     if (index < value_count) {
         *value_out = meter_slot.values.get(index)->asFloat();
     } else {
-        uint32_t extra_value_index = index - value_count;
+        Index extra_value_index = static_cast<Index>(index - value_count);
 
         if (extra_value_index < meter_slot.extra_value_id_count) {
             *value_out = get_extended_value(&meter_slot.values, &(meter_slot.extra_value_ids[extra_value_index]));
@@ -1377,13 +1341,16 @@ void Meters::declare_value_ids(uint32_t slot, const MeterValueID new_value_ids[]
     }
 }
 
-bool Meters::get_cached_power_index(uint32_t slot, uint32_t *index)
+bool Meters::get_cached_power_index(uint32_t slot, Index *index)
 {
-    *index = meter_slots[slot].index_cache_single_values[INDEX_CACHE_POWER];
-    return *index != UINT32_MAX;
+    uint32_t idx = meter_slots[slot].index_cache_single_values[INDEX_CACHE_POWER];
+    bool result = idx != UINT32_MAX;
+
+    *index = result ? static_cast<Index>(idx) : UNKNOWN_INDEX;
+    return result;
 }
 
-void Meters::fill_index_cache(uint32_t slot, size_t find_value_count, const MeterValueID find_value_ids[], uint32_t index_cache[])
+void Meters::fill_index_cache(uint32_t slot, size_t find_value_count, const MeterValueID find_value_ids[], Index index_cache[])
 {
     if (slot >= OPTIONS_METERS_MAX_SLOTS()) {
         logger.printfln_meter("Tried to fill an index cache for non-existent slot");
@@ -1405,7 +1372,7 @@ void Meters::fill_index_cache(uint32_t slot, size_t find_value_count, const Mete
 
         for (uint32_t vid_i = 0; vid_i < value_id_count; vid_i++) {
             if (value_ids_arr[vid_i] == mvid_to_find) {
-                index_cache[fv_i] = vid_i;
+                index_cache[fv_i] = static_cast<Index>(vid_i);
                 goto mvid_found;
             }
         }
@@ -1416,13 +1383,13 @@ void Meters::fill_index_cache(uint32_t slot, size_t find_value_count, const Mete
 
             for (uint32_t evid_i = 0; evid_i < extra_value_id_count; evid_i++) {
                 if (static_cast<MeterValueID>(extra_value_ids[evid_i].value_id) == mvid_to_find) {
-                    index_cache[fv_i] = evid_i + value_id_count;
+                    index_cache[fv_i] = static_cast<Index>(evid_i + value_id_count);
                     goto mvid_found;
                 }
             }
         }
 
-        index_cache[fv_i] = UINT32_MAX;
+        index_cache[fv_i] = UNKNOWN_INDEX;
 
         mvid_found: {}
     }

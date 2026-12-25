@@ -29,6 +29,7 @@
 #include "language.h"
 #include "chunked_response.h"
 #include "tools/allocator.h"
+#include "generated/api_backends.h"
 
 // Will be stored in IRAM -> store uint8_ts in one uint32_t
 struct StateRegistration {
@@ -96,11 +97,11 @@ class IAPIBackend
 public:
     virtual ~IAPIBackend() = default;
 
-    virtual void addCommand(size_t commandIdx, const CommandRegistration &reg) {};
-    virtual void addState(size_t stateIdx, const StateRegistration &reg) {};
-    virtual void addResponse(size_t responseIdx, const ResponseRegistration &reg) {};
-    virtual bool pushStateUpdate(size_t stateIdx, const String &payload, const String &path) { return true; };
-    virtual bool pushRawStateUpdate(const String &payload, const String &path) { return true; };
+    virtual void addCommand(size_t commandIdx, const CommandRegistration &reg) {}
+    virtual void addState(size_t stateIdx, const StateRegistration &reg) {}
+    virtual void addResponse(size_t responseIdx, const ResponseRegistration &reg) {}
+    virtual bool pushStateUpdate(size_t stateIdx, const String &payload, const String &path) { return true; }
+    virtual bool pushRawStateUpdate(const String &payload, const String &path) { return true; }
     enum class WantsStateUpdate {
         // This backend will not send this state update, for example because there is no connection. Clear updated flag.
         No,
@@ -171,20 +172,14 @@ public:
 
     static String getLittleFSConfigPath(const String &path, bool tmp = false);
 
-    size_t registerBackend(IAPIBackend *backend);
+    uint8_t state_update_counter = 0;
 
     std::span<StateRegistration> states;
     std::span<CommandRegistration> commands;
     std::span<ResponseRegistration> responses;
 
-    // There are currently only 4 implementors of IAPIBackend:
-    // event, http, mqtt and ws
-    CoolArray<IAPIBackend *, 4> backends;
-
     ConfigRoot features;
     ConfigRoot version;
-
-    uint8_t state_update_counter = 0;
 
     template<typename T>
     static bool complete_or_prefix_match(const char *in_uri, size_t in_uri_len, const T& api_reg) {
